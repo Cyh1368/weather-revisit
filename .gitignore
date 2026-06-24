@@ -1,0 +1,36 @@
+# secrets — NEVER commit
+.env
+.env.*
+!.env.example
+keys/
+*.pem
+
+# windows zone metadata
+*:Zone.Identifier
+*Zone.Identifier
+
+# runtime / generated data
+events.jsonl
+state.json
+state.json.tmp
+trades.json
+trades.json.tmp
+paper_log.jsonl
+*.out
+*.log
+
+# python / venv
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+
+# editor / agent
+.claude/
+.vscode/
+.idea/
+
+# misc data
+*.csv
+backtest_result*.png
