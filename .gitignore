@@ -34,3 +34,10 @@ env/
 # misc data
 *.csv
 backtest_result*.png
+
+# polymarket runtime
+poly_events.jsonl
+poly_state.json
+poly_state.json.tmp
+poly_trades.json
+poly_trades.json.tmp
