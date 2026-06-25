@@ -19,6 +19,7 @@ for the full research, backtest, and findings.
 
 ## Components
 
+### Settlement-lag trader (Strategy 1)
 | File | Role |
 |---|---|
 | `weather_trader.py` | Live trader: poll real-time METAR → find guaranteed locks → buy 1 contract when net-of-fee > 0 |
@@ -29,6 +30,16 @@ for the full research, backtest, and findings.
 
 Generated at runtime (gitignored): `events.jsonl` (forensic log), `state.json` (snapshot),
 `trades.json` (trades + settlement P&L).
+
+### Cross-bucket arbitrage scanner (Strategy 2)
+| File | Role |
+|---|---|
+| `arb_scanner.py` | Scans all temp series every 10s for BUY_ALL / SELL_ALL arb; executes when net-after-fee > threshold |
+| `arb_server.py` | Flask dashboard (default port 8098) with heatmap history and fee-adjusted P&L |
+
+Generated at runtime (gitignored): `arb_state.json`, `arb_log.jsonl`, `arb_trades.jsonl`.
+
+See [`ARB_SCANNER.md`](ARB_SCANNER.md) for full documentation of the arbitrage strategy, fee model, execution risks, and lessons from live testing.
 
 ## Setup
 
