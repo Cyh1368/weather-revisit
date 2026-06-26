@@ -41,3 +41,6 @@ poly_state.json
 poly_state.json.tmp
 poly_trades.json
 poly_trades.json.tmp
+
+# runtime data dir (snapshots, per-day csv/jsonl)
+data/

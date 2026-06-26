@@ -10,12 +10,13 @@ Runs every 15 seconds. Writes three CSVs per day:
 Goal: accumulate real fill-price-vs-gap data so we can answer whether the
 pre-lock strategy is profitable at actual market quotes.
 """
-import argparse, csv, datetime, os, sys, time, threading, queue
+import argparse, csv, datetime, os, sys, time, threading, queue, json, re
 from zoneinfo import ZoneInfo
 
 import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kalshi_auth import Kalshi
+from forecast import fit_and_predict
 
 # ── Config ────────────────────────────────────────────────────────────────────
 HERE   = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +57,9 @@ SERIES = {
 
 # All unique ICAO stations
 ICAOS = list(set(v[0] for v in SERIES.values()))
+
+# Station -> its HIGH-temperature series (we only forecast the daily high).
+ICAO_TO_HIGH_SERIES = {v[0]: s for s, v in SERIES.items() if not v[2]}
 
 NWS_TXT = "https://tgftp.nws.noaa.gov/data/observations/metar/stations/{icao}.TXT"
 AW_API  = "https://aviationweather.gov/api/data/metar"
@@ -110,6 +114,17 @@ SIGNAL_COLS = [
     "trade_signal",   # 1 if gap<=1 and p>=0.86
     "mins_to_close",  # minutes until market close
 ]
+# Diurnal daily-HIGH forecast, one row per (tick, station) — delta-logged.
+FORECAST_COLS = [
+    "ts_utc", "icao", "series", "event_date",
+    "n_obs", "model",
+    "day_max_f",        # observed running high so far today
+    "predicted_high_f", # model's predicted daily high
+    "high_ci95_f",      # 95% half-width on the predicted high
+    "peak_time_utc",    # predicted time the high is reached
+    "peak_reached",     # 1 if that time is at/behind the latest reading
+    "sigma_f",          # residual std-dev of the fit
+]
 
 _csv_handles = {}
 _csv_writers  = {}
@@ -120,7 +135,8 @@ def _get_writer(kind, date_str):
         path = os.path.join(DATADIR, f"{kind}_{date_str}.csv")
         new = not os.path.exists(path)
         fh = open(path, "a", newline="", buffering=1)  # line-buffered
-        cols = {"prices": PRICE_COLS, "metar": METAR_COLS, "signals": SIGNAL_COLS}[kind]
+        cols = {"prices": PRICE_COLS, "metar": METAR_COLS,
+                "signals": SIGNAL_COLS, "forecasts": FORECAST_COLS}[kind]
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
         if new:
             w.writeheader()
@@ -184,6 +200,54 @@ def fetch_metar_history(icao, hours=3):
 # { icao -> { date -> {"temps": [(obs_ts, F)], "max": int, "min": int} } }
 _day_state = {}
 _last_obs_ts = {}   # icao -> last obs_ts_utc seen (to detect new readings)
+
+
+def seed_day_state_from_csv():
+    """Pre-load today's logged METAR history into _day_state at startup.
+
+    A fresh process otherwise only has the 4-hour AviationWeather backfill, so
+    most stations wouldn't have the ≥6 points the diurnal forecast needs (and a
+    mid-day restart would silently drop the morning curve). The per-day METAR CSV
+    is the small bounded file — safe to read whole on the 2 GB box.
+    """
+    date_str = now_utc().strftime("%Y-%m-%d")
+    path = os.path.join(DATADIR, f"metar_{date_str}.csv")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path) as f:
+            rows = list(csv.DictReader(f))
+    except Exception as e:
+        print(f"  seed: failed to read {path}: {e}", flush=True)
+        return
+    seeded = 0
+    for r in rows:
+        icao = r.get("icao")
+        ots = r.get("obs_ts_utc")
+        if not icao or not ots:
+            continue
+        try:
+            cur_dt = datetime.datetime.fromisoformat(ots)
+            ep = cur_dt.timestamp()
+            f_val = float(r["temp_f"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        _day_state.setdefault(icao, {})
+        for tz_name in set(v[1] for v in SERIES.values() if v[0] == icao):
+            d = cur_dt.astimezone(ZoneInfo(tz_name)).date()
+            ds = _day_state[icao].setdefault(d, {"temps": [], "max": f_val, "min": f_val})
+            if all(abs(t - ep) > 30 for t, _ in ds["temps"]):    # dedupe
+                ds["temps"].append((ep, f_val))
+            break
+        seeded += 1
+    for dd in _day_state.values():
+        for ds in dd.values():
+            if ds["temps"]:
+                ds["temps"].sort()
+                ds["max"] = max(f for _, f in ds["temps"])
+                ds["min"] = min(f for _, f in ds["temps"])
+    print(f"seeded day_state from {os.path.basename(path)}: "
+          f"{seeded} rows across {len(_day_state)} stations", flush=True)
 
 def update_station(icao, ts_utc_str):
     """Fetch current + recent METAR, update _day_state, return list of METAR rows."""
@@ -274,6 +338,22 @@ def fetch_markets(series):
 # ── Main tick ─────────────────────────────────────────────────────────────────
 tick_n = 0
 
+# Cadence / storage tuning (overridden by CLI in main()).
+METAR_INTERVAL_S = 120        # METAR updates ~hourly; poll every 2 min is ample
+HEARTBEAT_S      = 300        # force-write each ticker at least this often
+_last_metar_fetch = 0.0       # epoch seconds of last METAR fetch
+# Delta logging: only append a CSV row when a ticker's key fields change (or the
+# heartbeat elapses).  ~96% of 15s rows were byte-identical duplicates.
+_last_write = {"prices": {}, "signals": {}, "forecasts": {}}   # key -> (key_tuple, epoch)
+
+
+def _delta_should_write(kind, ticker, key, now_epoch):
+    prev = _last_write[kind].get(ticker)
+    if prev is None or prev[0] != key or (now_epoch - prev[1]) >= HEARTBEAT_S:
+        _last_write[kind][ticker] = (key, now_epoch)
+        return True
+    return False
+
 def tick():
     global tick_n
     tick_n += 1
@@ -283,27 +363,32 @@ def tick():
 
     print(f"\n[{t0.strftime('%H:%M:%S')} UTC] tick {tick_n}", flush=True)
 
-    # ── Fetch METAR in parallel ───────────────────────────────────────────────
+    # ── Fetch METAR in parallel (only every METAR_INTERVAL_S) ─────────────────
+    global _last_metar_fetch
     metar_results = {}   # icao -> list of rows
-    metar_q = queue.Queue()
+    if t0.timestamp() - _last_metar_fetch >= METAR_INTERVAL_S:
+        _last_metar_fetch = t0.timestamp()
+        metar_q = queue.Queue()
 
-    def _fetch_metar(icao):
-        rows = update_station(icao, ts_str)
-        metar_q.put((icao, rows))
+        def _fetch_metar(icao):
+            rows = update_station(icao, ts_str)
+            metar_q.put((icao, rows))
 
-    threads = [threading.Thread(target=_fetch_metar, args=(icao,), daemon=True)
-               for icao in ICAOS]
-    for th in threads: th.start()
-    for th in threads: th.join(timeout=12)
+        threads = [threading.Thread(target=_fetch_metar, args=(icao,), daemon=True)
+                   for icao in ICAOS]
+        for th in threads: th.start()
+        for th in threads: th.join(timeout=12)
 
-    while not metar_q.empty():
-        icao, rows = metar_q.get()
-        metar_results[icao] = rows
-        for row in rows:
-            write_row("metar", date_str, row)
-            print(f"  METAR {icao}: {row['temp_f']}°F  "
-                  f"max={row['day_max_f']}°F  min={row['day_min_f']}°F  "
-                  f"obs={row['obs_ts_utc'][11:16]}Z  (new reading)", flush=True)
+        while not metar_q.empty():
+            icao, rows = metar_q.get()
+            metar_results[icao] = rows
+            for row in rows:
+                write_row("metar", date_str, row)
+                print(f"  METAR {icao}: {row['temp_f']}°F  "
+                      f"max={row['day_max_f']}°F  min={row['day_min_f']}°F  "
+                      f"obs={row['obs_ts_utc'][11:16]}Z  (new reading)", flush=True)
+    else:
+        print("  (skipped METAR fetch this tick)", flush=True)
 
     # ── Fetch markets in parallel ─────────────────────────────────────────────
     market_q = queue.Queue()
@@ -326,6 +411,9 @@ def tick():
 
     # ── Write price rows + signal rows ────────────────────────────────────────
     n_prices = n_signals = n_trade_signals = 0
+    w_prices = w_signals = 0             # rows actually written after delta filter
+    now_epoch = t0.timestamp()
+    snap_prices, snap_signals = [], []   # compact this-tick snapshot for the live dashboard
 
     for ticker, m in all_markets.items():
         series  = m["_series"]
@@ -357,7 +445,7 @@ def tick():
         oi_fp       = m.get("open_interest_fp", "")
 
         # Price row
-        write_row("prices", date_str, {
+        price_row = {
             "ts_utc": ts_str, "ticker": ticker, "series": series,
             "event_date": str(event_date), "subtitle": subtitle,
             "cap_strike": cap if cap is not None else "",
@@ -371,8 +459,14 @@ def tick():
             "last_price_c": last_c,
             "prev_yes_bid_c": prev_yb_c, "prev_yes_ask_c": prev_ya_c,
             "status": status, "result": result,
-        })
+        }
+        snap_prices.append(price_row)        # always — feeds the live snapshot
         n_prices += 1
+        price_key = (yes_bid_c, yes_ask_c, no_bid_c, no_ask_c,
+                     volume_fp, oi_fp, status, result)
+        if _delta_should_write("prices", ticker, price_key, now_epoch):
+            write_row("prices", date_str, price_row)
+            w_prices += 1
 
         # Signal row — only for cap contracts (HIGH DEAD_NO) and floor-only (LOW DEAD_NO)
         if not is_low and cap is None:
@@ -414,7 +508,7 @@ def tick():
         if trade_sig:
             n_trade_signals += 1
 
-        write_row("signals", date_str, {
+        signal_row = {
             "ts_utc": ts_str, "ticker": ticker, "series": series,
             "event_date": str(event_date), "subtitle": subtitle,
             "threshold": threshold, "is_low": int(is_low),
@@ -426,21 +520,126 @@ def tick():
             "p_model": round(p, 3) if isinstance(p, float) else "",
             "trade_signal": trade_sig,
             "mins_to_close": mins_to_close,
-        })
+        }
+        snap_signals.append(signal_row)      # always — feeds the live snapshot
+        sig_key = (yes_bid_c, yes_ask_c, no_bid_c, no_ask_c,
+                   round(gap, 1), current_extreme, int(is_locked), trade_sig,
+                   round(p, 3) if isinstance(p, float) else "")
+        if _delta_should_write("signals", ticker, sig_key, now_epoch):
+            write_row("signals", date_str, signal_row)
+            w_signals += 1
+
+    # ── Diurnal daily-HIGH forecast per station ───────────────────────────────
+    # Predict the day's high from today's METAR curve.  Keyed on the *current*
+    # local measurement day (max date in _day_state), so it resets cleanly to the
+    # fresh contract at each local midnight rather than blending across days.
+    snap_forecasts = {}
+    for icao in ICAOS:
+        ds_all = _day_state.get(icao, {})
+        if not ds_all:
+            continue
+        cur_date = max(ds_all)                       # current measurement day
+        day = ds_all[cur_date]
+        fc = fit_and_predict(day.get("temps", []))
+        if fc is None:
+            continue
+        peak_utc = datetime.datetime.fromtimestamp(
+            fc["peak_time_epoch"], datetime.timezone.utc).isoformat()
+        rec = {
+            "ts_utc": ts_str, "icao": icao,
+            "series": ICAO_TO_HIGH_SERIES.get(icao, ""),
+            "event_date": str(cur_date),
+            "n_obs": fc["n"], "model": fc["model"],
+            "day_max_f": day.get("max"),
+            "predicted_high_f": fc["predicted_high"],
+            "high_ci95_f": fc["high_ci95"],
+            "peak_time_utc": peak_utc,
+            "peak_reached": int(fc["peak_reached"]),
+            "sigma_f": fc["sigma"],
+        }
+        # Snapshot entry carries the curve/band too (for the chart overlay).
+        snap_forecasts[icao] = {**rec,
+                                "peak_time_epoch": fc["peak_time_epoch"],
+                                "line": fc["line"], "band": fc["band"]}
+        # Delta-logged: write only when the prediction changes (or heartbeat).
+        fkey = (rec["predicted_high_f"], rec["high_ci95_f"],
+                rec["peak_time_utc"], rec["peak_reached"], rec["n_obs"])
+        if _delta_should_write("forecasts", icao, fkey, now_epoch):
+            write_row("forecasts", date_str, rec)
+
+    # ── Compact snapshot for the live dashboard ───────────────────────────────
+    # Decouples the dashboard from the giant append-only logs: it reads only this
+    # one-tick file (~hundreds of KB) instead of parsing 100s of MB per request.
+    try:
+        # Latest METAR reading per station (small, bounded).
+        snap_metar = []
+        for icao, rows in metar_results.items():
+            ds = _day_state.get(icao, {})
+            # newest day_state entry = today's event date
+            cur = max(ds.items(), key=lambda kv: kv[0])[1] if ds else {}
+            last = rows[-1] if rows else None
+            if last:
+                snap_metar.append({
+                    "icao": icao,
+                    "obs_ts_utc": last["obs_ts_utc"],
+                    "temp_f": last["temp_f"],
+                    "day_max_f": last["day_max_f"],
+                    "day_min_f": last["day_min_f"],
+                    "n_obs_today": last["n_obs_today"],
+                })
+
+        # Bin cutoffs per series, parsed from the contract ticker suffix
+        # (e.g. ...-B88.5 -> 88.5, ...-T88 -> 88, ...-B-2.5 -> -2.5).
+        cutoffs = {}
+        for pr in snap_prices:
+            suf = pr["ticker"].rsplit("-", 1)[-1]
+            num = re.sub(r"^[A-Za-z]+", "", suf)
+            try:
+                cutoffs.setdefault(pr["series"], set()).add(float(num))
+            except ValueError:
+                pass
+
+        snapshot = {
+            "ts_utc": ts_str,
+            "cutoffs": {s: sorted(v) for s, v in cutoffs.items()},
+            "metar": snap_metar,
+            "signals": snap_signals,
+            "prices": snap_prices,
+            "forecasts": snap_forecasts,
+        }
+        tmp = os.path.join(DATADIR, "snapshot.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(snapshot, f)
+        os.replace(tmp, os.path.join(DATADIR, "snapshot.json"))   # atomic
+    except Exception as e:
+        print(f"  snapshot write failed: {e}", flush=True)
 
     elapsed = (now_utc() - t0).total_seconds()
-    print(f"  → prices={n_prices}  signal_rows={n_signals}  "
+    print(f"  → contracts={n_prices} (wrote {w_prices})  "
+          f"signal_rows={n_signals} (wrote {w_signals})  "
           f"trade_signals={n_trade_signals}  elapsed={elapsed:.1f}s", flush=True)
 
 # ── Run loop ──────────────────────────────────────────────────────────────────
 def main():
+    global METAR_INTERVAL_S, HEARTBEAT_S
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=int, default=15, help="seconds between ticks")
+    ap.add_argument("--interval", type=int, default=60,
+                    help="seconds between market ticks (default 60)")
+    ap.add_argument("--metar-interval", type=int, default=120,
+                    help="seconds between METAR fetches (default 120)")
+    ap.add_argument("--heartbeat", type=int, default=300,
+                    help="force-write each ticker at least this often (default 300)")
     ap.add_argument("--once",     action="store_true",  help="single tick then exit")
     args = ap.parse_args()
+    METAR_INTERVAL_S = args.metar_interval
+    HEARTBEAT_S      = args.heartbeat
 
-    print(f"collector started  interval={args.interval}s  datadir={DATADIR}", flush=True)
+    print(f"collector started  interval={args.interval}s  "
+          f"metar_interval={METAR_INTERVAL_S}s  heartbeat={HEARTBEAT_S}s  "
+          f"datadir={DATADIR}", flush=True)
     print(f"tracking {len(SERIES)} series across {len(ICAOS)} stations", flush=True)
+
+    seed_day_state_from_csv()       # warm-start the diurnal forecast with today's history
 
     while True:
         try:
