@@ -179,14 +179,19 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                  f'stroke-width="1.5" stroke-dasharray="5 3" opacity="0.85"/>')
 
     # Latest-observation rule: METAR can be tens of minutes stale, so mark when
-    # the last reading actually was (dim dotted) — distinct from wall-clock now.
+    # the last reading actually was (dim dotted) — distinct from wall-clock now —
+    # and show its age, greyed out once it's >15 min old (possibly outdated).
     if x0 <= t_now <= x1:
         xo = px(t_now)
         obs_hm = datetime.datetime.fromtimestamp(t_now, datetime.timezone.utc).strftime("%H:%M")
+        age_min = round((now_ts - t_now) / 60) if now_ts is not None else None
+        stale = age_min is not None and age_min > 15
+        age_txt = f" · {age_min}m old" if age_min is not None else ""
+        age_col = "#6e7681" if stale else "#c9d1d9"
         p.append(f'<line x1="{xo:.1f}" y1="{T}" x2="{xo:.1f}" y2="{T+ph}" '
                  f'stroke="#6e7681" stroke-width="1" stroke-dasharray="1 3" opacity="0.7"/>')
-        p.append(f'<text x="{xo-2:.1f}" y="{T+ph-3:.1f}" fill="#6e7681" font-size="7" '
-                 f'text-anchor="end" font-family="monospace">obs {obs_hm}Z</text>')
+        p.append(f'<text x="{xo-2:.1f}" y="{T+ph-3:.1f}" fill="{age_col}" font-size="7" '
+                 f'text-anchor="end" font-family="monospace">obs {obs_hm}Z{age_txt}</text>')
 
     # Actual wall-clock "now" rule — typically sits ahead of the last obs, inside
     # the forecast zone, since the latest METAR is already minutes old.
@@ -229,8 +234,11 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     p.append(f'<text x="{L}" y="{H-8}" fill="#8b949e" font-size="9" font-family="monospace">{t_start}Z</text>')
     p.append(f'<text x="{L+pw}" y="{H-8}" fill="#8b949e" font-size="9" text-anchor="end" '
              f'font-family="monospace">{t_end}Z</text>')
-    p.append(f'<text x="{L}" y="11" fill="#c9d1d9" font-size="11" font-weight="bold" '
-             f'font-family="monospace">{CITY.get(icao, icao)}</text>')
+    title = CITY.get(icao, icao)
+    title_txt = (f'<text x="{L}" y="11" fill="#c9d1d9" font-size="11" font-weight="bold" '
+                 f'font-family="monospace" text-decoration="underline">{title}</text>')
+    turl = kalshi_url(ICAO_TO_SERIES.get(icao, ""))
+    p.append(f'<a href="{turl}" target="_blank">{title_txt}</a>' if turl else title_txt)
     p.append(f'<text x="{L+pw}" y="11" fill="#f0883e" font-size="10" text-anchor="end" '
              f'font-family="monospace">max {day_max:g}° / min {day_min:g}°</text>')
     p.append('</svg>')
@@ -417,6 +425,9 @@ def api_data():
     charts, metar_table = build_charts(snap, date_str)
     n_signals = sum(1 for c in contracts if c["trade_signal"] == 1)
 
+    # Latest-observation age per station (minutes), from the METAR table.
+    lag_by_icao = {m["icao"]: m.get("lag_min") for m in metar_table}
+
     # Daily-high forecast summary (computed + logged by the collector each tick).
     forecasts = []
     for icao, f in (snap.get("forecasts", {}) or {}).items():
@@ -426,6 +437,7 @@ def api_data():
             "city": CITY.get(icao, icao),
             "series": f.get("series", ""),
             "kalshi_url": kalshi_url(f.get("series", "")),
+            "obs_age_min": lag_by_icao.get(icao),
             "day_max_f": f.get("day_max_f"),
             "predicted_high_f": f.get("predicted_high_f"),
             "high_ci95_f": f.get("high_ci95_f"),
@@ -498,7 +510,7 @@ HTML = """<!DOCTYPE html>
   &nbsp; <a href="#" id="selnone">deselect all</a> / <a href="#" id="selall2">select all</a></p>
 <table id="ftable"><thead><tr>
   <th><input type="checkbox" id="selall" title="select / deselect all" checked></th>
-  <th class="txt">City</th><th>Series</th><th>Obs max °F</th><th>Pred high °F</th>
+  <th class="txt">City</th><th>Series</th><th>Obs age</th><th>Obs max °F</th><th>Pred high °F</th>
   <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
 
@@ -580,9 +592,13 @@ function renderForecasts(){
     const name = f.kalshi_url
       ? `<a href="${f.kalshi_url}" target="_blank" rel="noopener">${f.city||f.icao}</a>`
       : (f.city||f.icao);
+    const age = f.obs_age_min;
+    const ageStale = age!=null && age>15;
+    const ageCell = `<td style="color:${ageStale?'#6e7681':'#c9d1d9'}">`
+      + `${age==null?'—':age+'m'}</td>`;
     return `<tr><td><input type="checkbox" class="selbox" data-icao="${f.icao}" ${ck}></td>`
       + `<td class="txt"><b>${name}</b></td>`
-      + `<td class="dim">${f.series||''}</td><td>${f.day_max_f??''}</td>`
+      + `<td class="dim">${f.series||''}</td>${ageCell}<td>${f.day_max_f??''}</td>`
       + `<td style="color:#f0883e"><b>${ph}</b></td><td class="dim">${ci}</td>`
       + `<td>${f.peak_z||''}${f.peak_z?'Z':''}</td><td>${st}</td>`
       + `<td class="dim">${f.n_obs??''}</td><td class="txt dim">${f.model||''}</td></tr>`;
