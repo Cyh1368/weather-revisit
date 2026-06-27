@@ -481,9 +481,9 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 let DATA={};
 const $=id=>document.getElementById(id);
 // Chart-selection controls (master checkbox + text links).
-$('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderCharts(); };
-$('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderCharts(); };
-$('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderCharts(); };
+$('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderCharts(); renderModelMarkets(); };
+$('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderCharts(); renderModelMarkets(); };
+$('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderCharts(); renderModelMarkets(); };
 // Badge from MADIS-primary + Synoptic-verification status fields.
 function srcBadge(r){
   if(r.fallback) return '<span class="warn" title="no MADIS coverage; Synoptic fallback">S only</span>';
@@ -540,7 +540,7 @@ function renderForecasts(){
       +`<td class="dim">${f.n_obs??''}</td><td class="txt dim">${f.model||''}</td></tr>`;
   }).join('');
   $('ftable').querySelectorAll('.selbox').forEach(b=>b.onchange=()=>{
-    setSel(b.dataset.icao,b.checked); syncSelAll(); renderCharts();
+    setSel(b.dataset.icao,b.checked); syncSelAll(); renderCharts(); renderModelMarkets();
   });
   syncSelAll();
   $('fcast-meta').textContent=`— ${rows.length} stations`;
@@ -552,9 +552,13 @@ function renderCharts(){
 }
 const MM_THRESH=0.08;
 function renderModelMarkets(){
-  const groups=DATA.model_markets||[];
-  if(!groups.length){ $('mm').innerHTML='<p class="dim">No model distributions yet — '
-    +'stations need ≥6 five-minute obs today.</p>'; $('mm-meta').textContent=''; return; }
+  const all=DATA.model_markets||[];
+  const groups=all.filter(g=>isSel(g.icao));
+  if(!groups.length){
+    $('mm').innerHTML=all.length
+      ?'<p class="dim">No stations selected — tick rows above to show model-vs-market tables.</p>'
+      :'<p class="dim">No model distributions yet — stations need ≥6 five-minute obs today.</p>';
+    $('mm-meta').textContent=''; return; }
   const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
   $('mm').innerHTML=groups.map(g=>{
     const rows=g.rows.map(r=>{

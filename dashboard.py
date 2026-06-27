@@ -514,7 +514,7 @@ def build_model_markets(snap):
         if not dist or not ser:
             continue
         info[ser] = {
-            "dist": {int(k): v for k, v in dist.items()},
+            "dist": {int(k): v for k, v in dist.items()}, "icao": icao,
             "city": CITY.get(icao, icao), "kalshi_url": kalshi_url(ser),
             "event_date": f.get("event_date", ""),
             "pred_hi": f.get("predicted_high_f"), "obs_max": f.get("day_max_f"),
@@ -555,7 +555,8 @@ def build_model_markets(snap):
             })
         rows.sort(key=lambda r: r["sort"])
         out.append({
-            "series": ser, "city": meta["city"], "kalshi_url": meta["kalshi_url"],
+            "series": ser, "icao": meta["icao"],
+            "city": meta["city"], "kalshi_url": meta["kalshi_url"],
             "event_date": meta["event_date"], "pred_hi": meta["pred_hi"],
             "obs_max": meta["obs_max"], "rows": rows,
         })
