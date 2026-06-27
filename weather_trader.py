@@ -37,10 +37,8 @@ AW_HIST  = "https://aviationweather.gov/api/data/metar"  # historical backfill (
 
 # series -> (ICAO settlement station, IANA tz, is_low_temp)
 # Station = "K" + the NWS CLI `issuedby` code from each series' settlement source
-# (NYC is the exception: CLI NYC = Central Park = KNYC, not an airport).
 CITY = {
     # --- daily HIGH temperature ---
-    "KXHIGHNY":    ("KNYC", "America/New_York",    False),
     "KXHIGHCHI":   ("KMDW", "America/Chicago",     False),
     "KXHIGHLAX":   ("KLAX", "America/Los_Angeles", False),
     "KXHIGHDEN":   ("KDEN", "America/Denver",      False),
@@ -62,7 +60,6 @@ CITY = {
     "KXHIGHTBOS":  ("KBOS", "America/New_York",    False),
     # --- daily LOW temperature ---
     "KXLOWTBOS":   ("KBOS", "America/New_York",    True),
-    "KXLOWTNYC":   ("KNYC", "America/New_York",    True),
     "KXLOWTCHI":   ("KMDW", "America/Chicago",     True),
     "KXLOWTDC":    ("KDCA", "America/New_York",    True),
     "KXLOWTLAX":   ("KLAX", "America/Los_Angeles", True),

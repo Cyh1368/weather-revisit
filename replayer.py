@@ -181,7 +181,15 @@ def forecasts_at(day, T):
         obs = [(dt.timestamp(), t) for dt, t in series if dt <= T]
         if len(obs) < 6:
             continue
-        r = forecast.fit_and_predict(obs)
+        # LST midnight ending the climate day — lets the forecast solar-anchor the
+        # diurnal phase and bound the running-max Monte-Carlo, matching the live path.
+        off = asos_temp.ICAO_TO_LST_OFFSET.get(icao, 0)
+        d_lst = datetime.date.fromisoformat(asos_temp.lst_date(icao, T))
+        day_end_epoch = (datetime.datetime.combine(
+            d_lst + datetime.timedelta(days=1), datetime.time(0, 0))
+            - datetime.timedelta(hours=off)).replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        r = forecast.fit_and_predict(obs, day_end_epoch=day_end_epoch)
         if not r:
             continue
         hser = dash.ICAO_TO_SERIES.get(icao, "")

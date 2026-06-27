@@ -1,10 +1,37 @@
-# Forecast upgrades: AR(1) band + daily-high distribution
+# Forecast upgrades: solar-phase anchoring + AR(1) band + daily-high distribution
 
-Two changes to the intraday daily-high model, from the research in
-[`recent-weather-forecast/`](recent-weather-forecast/). They replace the two weakest parts of the
-original harmonic-OLS forecast (see `FORECAST_MODEL.md`): the iid uncertainty band, and the absence
-of a tradeable per-bin probability. Fix #2 from the research (solar-phase anchoring /
-ridge-to-climatology for the morning mean bias) is **not** included here.
+Three changes to the intraday daily-high model, from the research in
+[`recent-weather-forecast/`](recent-weather-forecast/). They replace the three weakest parts of the
+original harmonic-OLS forecast (see `FORECAST_MODEL.md`): the ill-conditioned free-phase mean, the
+iid uncertainty band, and the absence of a tradeable per-bin probability.
+
+## #2 — Solar-phase anchoring of the harmonic mean (`forecast.py`)
+
+**Before:** the diurnal mean was a *free* OLS fit of `a₀ + a₁cos(ω₁t) + b₁sin(ω₁t) [+ 12-h pair]`.
+Over a partial / non-sinusoidal morning that system is ill-conditioned — amplitude and phase are
+nearly unidentified — so the afternoon peak drifts hours late and the extrapolated curve blows up.
+This is the **"afternoon curve still climbing / absurd 150 °F high"** failure: e.g. a cloudy-morning
+day reproduced a predicted high of **176 °F**.
+
+**After:** when local midnight is known (`local_mid = day_end_epoch − 86400`), **both harmonic
+phases are pinned and only their amplitudes are fit**:
+
+- 24-h fundamental peaks at `PEAK_SEC = 15 h` local; 12-h harmonic at `PEAK2_SEC = 14 h` (it peaks
+  ~1 h earlier, encoding the fast-warm / slow-cool asymmetry);
+- `phase_off = t0 − local_mid` maps the relative fit time `t` back to absolute time-of-day, so all
+  the existing range / band / Monte-Carlo logic is untouched;
+- the basis collapses to `p = 2` (fundamental only) or `p = 3` (with the 12-h term) — tiny and
+  well-conditioned, so the fit **cannot run away** while the amplitudes keep the high data-driven.
+
+Pinning the fundamental *alone* is **not** enough (the still-free 12-h pair explodes to 128 °F on a
+smooth partial arc); pinning both is the fix. Falls back to the old free-phase fit when
+`day_end_epoch` is absent. The `model` string gains an `a` suffix when anchored (e.g. `harmonic-3a`).
+
+**Verified:** cloudy-morning explosion gone (176 → smooth 79→85→91→94 as the day fills in);
+real-station predicted-high MAE 0.11–0.48 °F over early-afternoon cutoffs; the forecast line now
+falls in the afternoon at every station except genuinely late-peaking days (e.g. KMDW peaking
+~18:00). Callers: `collector.py` / `live_dashboard.py` already passed `day_end_epoch`;
+`replayer.forecasts_at` now computes LST midnight and passes it too.
 
 ## #1 — AR(1) prediction band (`forecast.py`)
 
@@ -66,11 +93,14 @@ collector-fed dashboard path.
 
 ## Files touched
 
-- `forecast.py` — AR(1) band, `rho1`, `_chol`, `high_dist` Monte-Carlo.
+- `forecast.py` — solar-phase anchoring (both harmonics), AR(1) band, `rho1`, `_chol`, `high_dist`
+  Monte-Carlo.
 - `collector.py` — passes `day_end_epoch` (local midnight), embeds `high_dist` in the snapshot.
 - `dashboard.py` — `yes_prob`, `build_model_markets`, API field + page section.
 - `live_dashboard.py` — LST-midnight `day_end_epoch`, model-markets payload + page section; the
   AR(1) band flows into the existing chart automatically.
+- `replayer.py` — `forecasts_at` now computes LST-midnight `day_end_epoch` so replays anchor (and
+  build the running-max distribution) exactly like the live path.
 
 ## Cost
 

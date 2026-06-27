@@ -42,7 +42,7 @@ MIN_VALID = 4           # ASOS won't compute a 5-min avg with < 4 valid minutes
 # (PHX is MST year-round; everything else is given as its standard offset.)
 ICAO_TO_LST_OFFSET = {
     # Eastern (-5)
-    "KNYC": -5, "KMIA": -5, "KPHL": -5, "KBOS": -5, "KDCA": -5, "KATL": -5,
+    "KMIA": -5, "KPHL": -5, "KBOS": -5, "KDCA": -5, "KATL": -5,
     # Central (-6)
     "KMDW": -6, "KDFW": -6, "KHOU": -6, "KOKC": -6, "KMSP": -6, "KMSY": -6,
     "KSAT": -6, "KAUS": -6,

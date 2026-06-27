@@ -13,6 +13,8 @@ import math, random
 
 W1 = 2 * math.pi / 86400.0      # one cycle / 24 h  (diurnal fundamental)
 W2 = 2 * math.pi / 43200.0      # one cycle / 12 h  (asymmetry harmonic)
+PEAK_SEC = 15.0 * 3600          # local hour the 24-h diurnal fundamental peaks at
+PEAK2_SEC = 14.0 * 3600         # local hour the 12-h asymmetry harmonic peaks at
 Z95 = 1.96
 HORIZON_SEC = 5 * 3600          # how far past the last reading the curve is drawn
 STEP_SEC = 600                  # sampling step for the curve / high search
@@ -69,7 +71,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         peak_time_epoch  float      unix time of the predicted peak
         peak_reached     bool       peak time is at/behind the last reading
         n                int        observations used
-        model            str        "harmonic-3" or "harmonic-5"
+        model            str        "harmonic-{p}" ("a" suffix = solar-anchored)
         sigma            float      residual std-dev of the fit (°F)
         rho1             float      lag-1 residual autocorrelation
         line             [[t,ŷ]]    forecast curve, last reading -> +horizon
@@ -93,13 +95,37 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     span = obs[-1][0]
     use2 = n >= 12 and span >= 6 * 3600        # add 12-h harmonic only when rich
 
+    # Solar-phase anchoring (fixes Gap A — see recent-weather-forecast/01).  A free
+    # OLS fit of cos(W1·t)+sin(W1·t) over a morning-only / non-sinusoidal arc is
+    # ill-conditioned: the diurnal amplitude and phase are nearly unidentified, so
+    # the afternoon peak drifts hours late and the extrapolated curve blows up — the
+    # "afternoon curve still climbing / absurd high" failure.  When local midnight is
+    # known (derived from day_end_epoch) we pin BOTH harmonics' phases and fit only
+    # their AMPLITUDES: the 24-h fundamental peaks at PEAK_SEC and the 12-h harmonic
+    # at PEAK2_SEC (~1 h earlier, encoding the fast-warm / slow-cool asymmetry).  That
+    # makes the system tiny (p = 2 or 3) and well-conditioned, so the curve can no
+    # longer run away, while the amplitudes keep the high data-driven.  (Pinning the
+    # fundamental alone is insufficient — the still-free 12-h pair explodes on a
+    # smooth partial arc.)  ``phase_off`` is the time-of-day of the first observation,
+    # mapping the relative fit time ``t`` back to absolute local time so all the range
+    # / band / Monte-Carlo logic below is unchanged.  Falls back to the old free-phase
+    # fit when local midnight is unknown (no day_end_epoch).
+    local_mid = day_end_epoch - 86400.0 if day_end_epoch is not None else None
+    anchored = local_mid is not None
+    phase_off = (t0 - local_mid) if anchored else 0.0
+
     def basis(t):
-        b = [1.0, math.cos(W1 * t), math.sin(W1 * t)]
-        if use2:
-            b += [math.cos(W2 * t), math.sin(W2 * t)]
+        if anchored:
+            b = [1.0, math.cos(W1 * (t + phase_off - PEAK_SEC))]
+            if use2:
+                b += [math.cos(W2 * (t + phase_off - PEAK2_SEC))]
+        else:
+            b = [1.0, math.cos(W1 * t), math.sin(W1 * t)]
+            if use2:
+                b += [math.cos(W2 * t), math.sin(W2 * t)]
         return b
 
-    p = 5 if use2 else 3
+    p = len(basis(0.0))
     if n <= p:
         return None
 
@@ -225,7 +251,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         "peak_time_epoch": t0 + peak_rel,
         "peak_reached": peak_rel <= t_last + 1,
         "n": n,
-        "model": f"harmonic-{p}",
+        "model": f"harmonic-{p}{'a' if anchored else ''}",
         "sigma": round(sigma, 2),
         "rho1": round(rho1, 3),
         "line": line,

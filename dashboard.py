@@ -16,7 +16,7 @@ Architecture:
 If snapshot.json is missing/stale (e.g. collector not yet redeployed) the API
 falls back to a bounded tail-read of the CSVs so the dashboard still works.
 """
-import csv, os, json, datetime, math
+import csv, os, json, datetime, math, bisect
 from flask import Flask, jsonify, render_template_string
 
 app = Flask(__name__)
@@ -25,7 +25,7 @@ SNAPSHOT = os.path.join(DATADIR, "snapshot.json")
 
 # METAR station ICAO -> Kalshi high-temp series (irregular mapping).
 ICAO_TO_SERIES = {
-    "KMIA": "KXHIGHMIA", "KNYC": "KXHIGHNY",  "KMDW": "KXHIGHCHI",
+    "KMIA": "KXHIGHMIA", "KMDW": "KXHIGHCHI",
     "KPHL": "KXHIGHPHIL","KATL": "KXHIGHTATL","KBOS": "KXHIGHTBOS",
     "KDFW": "KXHIGHTDAL","KDCA": "KXHIGHTDC", "KHOU": "KXHIGHTHOU",
     "KLAS": "KXHIGHTLV", "KMSP": "KXHIGHTMIN","KMSY": "KXHIGHTNOLA",
@@ -36,14 +36,14 @@ ICAO_TO_SERIES = {
 
 # Only a subset of stations also have a LOWEST-temperature market.
 ICAO_TO_LOW_SERIES = {
-    "KNYC": "KXLOWTNYC", "KMDW": "KXLOWTCHI", "KBOS": "KXLOWTBOS",
+    "KMDW": "KXLOWTCHI", "KBOS": "KXLOWTBOS",
     "KDCA": "KXLOWTDC",  "KLAX": "KXLOWTLAX", "KMIA": "KXLOWTMIA",
     "KSFO": "KXLOWTSFO", "KSEA": "KXLOWTSEA", "KPHX": "KXLOWTPHX",
 }
 
 # Station ICAO -> the city name Kalshi uses for its temperature contracts.
 CITY = {
-    "KNYC": "New York City", "KMDW": "Chicago",      "KLAX": "Los Angeles",
+    "KMDW": "Chicago",       "KLAX": "Los Angeles",
     "KDEN": "Denver",        "KMIA": "Miami",        "KAUS": "Austin",
     "KPHL": "Philadelphia",  "KBOS": "Boston",       "KDCA": "Washington DC",
     "KDFW": "Dallas",        "KHOU": "Houston",      "KOKC": "Oklahoma City",
@@ -58,7 +58,7 @@ CITY_BY_SERIES = {ser: CITY.get(ic, ic) for ic, ser in ICAO_TO_SERIES.items()}
 
 
 def kalshi_url(series):
-    """Public Kalshi page for a series ticker (e.g. KXHIGHNY)."""
+    """Public Kalshi page for a series ticker (e.g. KXHIGHCHI)."""
     return f"https://kalshi.com/markets/{series.lower()}" if series else ""
 
 
@@ -109,16 +109,42 @@ def _fmt_age(s):
     return f"{s}s" if s < 90 else f"{round(s/60)}m"
 
 
+def high_bin_label(temp_f, high_cuts):
+    """Short label for the Kalshi HIGH bin a temperature settles in.
+
+    Settlement rounds the daily-high (a continuous rolling-5-min value) to whole
+    °F *first*, using NWS round-half-up, then picks the bin.  HIGH bins are 2°F
+    wide pairs ``[floor, floor+1]``; ``high_cuts`` are those floor strikes (their
+    parity varies by city — Denver floors are odd, Chicago even — so the pair is
+    read from the cuts, never assumed).  Values past the outermost bins fall in
+    the unbounded "or above" / "or below" tails.
+    """
+    if temp_f is None:
+        return ""
+    r = int(math.floor(temp_f + 0.5))          # round half up (NWS CLI convention)
+    floors = sorted(high_cuts)
+    if not floors:
+        return ""
+    if r < floors[0]:
+        return f"≤{floors[0] - 1}°"            # bottom tail ("X or below")
+    if r > floors[-1] + 1:
+        return f"{floors[-1] + 2}°+"           # top tail ("X or above")
+    f = floors[bisect.bisect_right(floors, r) - 1]   # largest floor ≤ r
+    return f"{f}–{f + 1}°"
+
+
 def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                 x_min=None, x_max=None, fc=None, now_ts=None, settled_high=None,
-                data_age_sec=None):
+                data_age_sec=None, hourly_points=None):
     """Inline SVG: temp_f vs time with integer bin-cutoff lines.
 
     high_cuts : lower-edge integers of HIGH bins   -> reached when day_max >= c
     low_cuts  : upper-edge integers of LOW bins    -> reached when day_min <= c
+    hourly_points : optional [(epoch_s, temp_f)] of the official hourly METAR obs,
+        drawn as bigger hollow dots in the series colour over the 5-min line.
     """
     W, H = 440, 210
-    L, R, T, B = 38, 60, 14, 26
+    L, R, T, B = 38, 60, 28, 26   # T leaves room for two header lines (max / pred hi)
     pw, ph = W - L - R, H - T - B
     if not points:
         return f'<svg width="{W}" height="{H}"></svg>'
@@ -142,6 +168,8 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         x1 = x0 + 1
 
     allv = ys + high_cuts + low_cuts + [day_max, day_min]
+    if hourly_points:
+        allv = allv + [v for _, v in hourly_points]
     if settled_high is not None:
         allv = allv + [settled_high]
     if fc_band:
@@ -214,8 +242,6 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         xn = px(now_ts)
         p.append(f'<line x1="{xn:.1f}" y1="{T}" x2="{xn:.1f}" y2="{T+ph}" '
                  f'stroke="#c9d1d9" stroke-width="1" stroke-dasharray="3 2" opacity="0.65"/>')
-        p.append(f'<text x="{xn+2:.1f}" y="{T+9}" fill="#c9d1d9" font-size="7.5" '
-                 f'font-family="monospace">now</text>')
 
     # mark the predicted daily HIGH at the predicted peak time
     if fc:
@@ -225,17 +251,24 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
             ec = "#f0883e"
             xpk = px(pt)
             p.append(f'<circle cx="{xpk:.1f}" cy="{py(ph_v):.1f}" r="3" fill="{ec}"/>')
-            p.append(f'<text x="{xpk:.1f}" y="{py(ph_v)-6:.1f}" fill="{ec}" '
-                     f'font-size="8" text-anchor="middle" font-family="monospace">'
-                     f'pred hi {ph_v:.0f}°</text>')
 
     pts = " ".join(f"{px(t):.1f},{py(v):.1f}" for t, v in zip(xs, ys))
-    p.append(f'<polyline points="{pts}" fill="none" stroke="#58a6ff" stroke-width="2"/>')
+    p.append(f'<polyline points="{pts}" fill="none" stroke="#58a6ff" stroke-width="2" opacity="0.5"/>')
+
+    # official hourly METAR obs: bigger hollow dots in the series colour, scattered
+    # over the 5-min jagged line (same temperature, coarser official cadence).
+    if hourly_points:
+        for t, v in hourly_points:
+            if x0 <= t <= x1 and lo <= v <= hi:
+                p.append(f'<circle cx="{px(t):.1f}" cy="{py(v):.1f}" r="4" fill="none" '
+                         f'stroke="#58a6ff" stroke-width="1.4"/>')
 
     lt, lv = xs[-1], ys[-1]
     p.append(f'<circle cx="{px(lt):.1f}" cy="{py(lv):.1f}" r="3.5" fill="#58a6ff"/>')
-    p.append(f'<text x="{px(lt)-6:.1f}" y="{py(lv)-7:.1f}" fill="#58a6ff" font-size="11" '
-             f'text-anchor="end" font-family="monospace">{lv:g}°</text>')
+    # current temperature, parked in the bottom-right corner rather than beside the
+    # last-obs dot (which crowds the predicted-high marker and obs label there)
+    p.append(f'<text x="{L+pw:.1f}" y="{T+ph-5:.1f}" fill="#58a6ff" font-size="13" '
+             f'font-weight="bold" text-anchor="end" font-family="monospace">{lv:g}°</text>')
 
     # day-max (orange) and, when there's a low market, day-min (cyan) references
     p.append(f'<line x1="{L}" y1="{py(day_max):.1f}" x2="{L+pw}" y2="{py(day_max):.1f}" '
@@ -262,8 +295,22 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                  f'font-family="monospace" text-decoration="underline">{title}</text>')
     turl = kalshi_url(ICAO_TO_SERIES.get(icao, ""))
     p.append(f'<a href="{turl}" target="_blank">{title_txt}</a>' if turl else title_txt)
+
+    # Header line 1: running 5-min max so far + the bin it currently settles, plus
+    # day-min for low markets.  Header line 2: predicted daily high + its bin
+    # (moved up from the in-chart peak marker so both bins read at a glance).
+    mx_bin = high_bin_label(day_max, high_cuts)
+    mx_txt = f"max {day_max:g}° → {mx_bin}" if mx_bin else f"max {day_max:g}°"
+    if low_cuts:
+        mx_txt += f" · min {day_min:g}°"
     p.append(f'<text x="{L+pw}" y="11" fill="#f0883e" font-size="10" text-anchor="end" '
-             f'font-family="monospace">max {day_max:g}° / min {day_min:g}°</text>')
+             f'font-family="monospace">{mx_txt}</text>')
+    ph_v = fc.get("predicted_high_f") if fc else None
+    if ph_v is not None:
+        ph_bin = high_bin_label(ph_v, high_cuts)
+        ph_txt = f"pred hi {ph_v:g}° → {ph_bin}" if ph_bin else f"pred hi {ph_v:g}°"
+        p.append(f'<text x="{L+pw}" y="23" fill="#58a6ff" font-size="10" text-anchor="end" '
+                 f'font-family="monospace">{ph_txt}</text>')
     p.append('</svg>')
     return "".join(p)
 

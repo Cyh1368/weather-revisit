@@ -24,7 +24,6 @@ DATADIR = os.path.join(HERE, "data")
 os.makedirs(DATADIR, exist_ok=True)
 
 SERIES = {
-    "KXHIGHNY":    ("KNYC", "America/New_York",    False),
     "KXHIGHCHI":   ("KMDW", "America/Chicago",     False),
     "KXHIGHLAX":   ("KLAX", "America/Los_Angeles", False),
     "KXHIGHDEN":   ("KDEN", "America/Denver",      False),
@@ -44,7 +43,6 @@ SERIES = {
     "KXHIGHTSATX": ("KSAT", "America/Chicago",     False),
     "KXHIGHTSEA":  ("KSEA", "America/Los_Angeles", False),
     "KXHIGHTSFO":  ("KSFO", "America/Los_Angeles", False),
-    "KXLOWTNYC":   ("KNYC", "America/New_York",    True),
     "KXLOWTCHI":   ("KMDW", "America/Chicago",     True),
     "KXLOWTBOS":   ("KBOS", "America/New_York",    True),
     "KXLOWTDC":    ("KDCA", "America/New_York",    True),

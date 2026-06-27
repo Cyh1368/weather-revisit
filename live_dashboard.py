@@ -1,70 +1,68 @@
 #!/usr/bin/env python3
 """
-Live weather dashboard — port 8099 — Synoptic + MADIS 5-minute sources.
+Live weather dashboard — port 8099 — MADIS HF-ASOS 5-minute source.
 
 Replaces the old hourly-METAR data path for BOTH collection and display:
 
-  * a background thread polls Synoptic (1-min entitlement -> 5-min) AND MADIS
-    HF-ASOS (5-min) every REFRESH_SEC, cross-checks the two, and merges them into
-    one 5-minute temperature series per station (current Local-Standard-Time day);
-  * the merged series is what the charts plot and what the diurnal forecast curve
-    is fit to — so the displayed daily high matches the ASOS/CLI value Kalshi
-    settles on (no more 64-vs-65);
+  * a background thread polls MADIS HF-ASOS (5-min) every REFRESH_SEC and keeps one
+    5-minute temperature series per station (current Local-Standard-Time day);
+  * that series is what the charts plot and what the diurnal forecast curve is fit
+    to — so the displayed daily high matches the ASOS/CLI value Kalshi settles on
+    (no more 64-vs-65);
   * because we re-poll every REFRESH_SEC (< 30 s), the data-freshness age shown
     never exceeds 30 s; a 5-minute obs is "kept" between refreshes and "updated"
     the moment a new 5-minute mark arrives.
-
-Cross-check scheme (per station, per 5-min timestamp):
-  - both sources present & agree (|Δ| ≤ XCHECK_TOL_F)  -> use Synoptic, mark ✓
-  - both present but disagree                          -> use Synoptic, FLAG ⚠ + log
-  - only one present                                   -> use it, mark its letter
-  - neither                                            -> gap
-Synoptic is primary (covers Central Park/KNYC, which MADIS HF lacks); MADIS is the
-independent check and gap-filler.
 
 Kalshi contracts / bin cutoffs / opportunities still come from the collector's
 ``data/snapshot.json`` (kept fresh by sync_live.sh); only the temperature/forecast
 half is replaced.
 
 Persistence (the "data collection"):
-  data/temp5min_<LSTdate>.csv   merged 5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
-  data/temp_src_<LSTdate>.csv   per-source audit        (ts_utc,icao,source,temp_f)
+  data/temp5min_<LSTdate>.csv   5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
 """
 import csv, os, json, time, datetime, threading
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, jsonify, render_template_string
 
 import dashboard as dash
 import forecast
 import asos_temp
-import fetch_synoptic
 import fetch_madis
+import fetch_metar
+import kalshi_auth
 
 app = Flask(__name__)
 DATADIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 SNAPSHOT = os.path.join(DATADIR, "snapshot.json")
 
 STATIONS = sorted(asos_temp.ICAO_TO_LST_OFFSET)
-REFRESH_SEC = 20            # MADIS poll cadence (main source; < 30 s -> age < 30 s)
-SYN_VERIFY_SEC = 600        # Synoptic poll cadence (divergence check only; 10 min)
-SYN_RECENT_MIN = 60         # Synoptic look-back (small -> low service-unit cost)
+REFRESH_SEC = 20            # MADIS poll cadence (< 30 s -> displayed age < 30 s)
 MADIS_HOURS = 2
-XCHECK_TOL_F = 1.5          # |MADIS - Synoptic| above this is flagged as divergence
+METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourly)
+METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
+PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
+
 UTC = datetime.timezone.utc
 
-# Roles: MADIS is the MAIN data source (drives plots/forecast/daily-max and the
-# < 30 s freshness).  Synoptic is pulled every 10 min purely to VERIFY MADIS isn't
-# diverging (the free-tier 5,000 req/month cap rules out polling it every 20 s).
-# Synoptic values are never plotted for a MADIS-covered station; the only
-# exception is a station with NO MADIS coverage at all (e.g. KNYC/Central Park),
-# which falls back to Synoptic so we don't lose that market.
+# Kalshi series we quote: HIGH (model-vs-market + opportunities) and LOW (chart bin
+# edges + contracts).  Fetched live so the dashboard no longer depends on the
+# collector's synced snapshot.json for prices.
+_PRICE_SERIES = ([(s, False) for s in sorted(set(dash.ICAO_TO_SERIES.values()))]
+                 + [(s, True) for s in sorted(set(dash.ICAO_TO_LOW_SERIES.values()))])
+_MONTHS = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+           "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12}
+_KALSHI = None              # lazy Kalshi client (needs .env keys)
 
 # in-memory state, guarded by LOCK
 LOCK = threading.Lock()
 STATE = {
-    "raw": {ic: {} for ic in STATIONS},   # ic -> {minute_epoch: {"S": f, "M": f}}
+    "raw": {ic: {} for ic in STATIONS},   # ic -> {minute_epoch: temp_f}  (MADIS 5-min)
+    "metar": {ic: {} for ic in STATIONS}, # ic -> {obs_epoch: temp_f}     (official hourly)
+    "prices": [],                          # live Kalshi price rows (snapshot-shaped)
     "last_madis": None,                    # epoch of last successful MADIS refresh
-    "last_synoptic": None,                 # epoch of last successful Synoptic verify
+    "last_metar": None,                    # epoch of last successful METAR refresh
+    "last_prices": None,                   # epoch of last successful Kalshi quote refresh
     "errors": [],                          # recent fetch errors
 }
 
@@ -74,86 +72,32 @@ def _minute(ep):
     return int(ep // 60) * 60
 
 
-def merge_station(mad, syn):
-    """MADIS-primary series + Synoptic divergence verification for one station.
-
-    MADIS is the data: the plotted value at each 5-min mark is the MADIS value.
-    Synoptic is only used to (a) compute divergence where both exist, and (b) act
-    as a fallback for a station with NO MADIS coverage at all.  Returns
-    (merged[(epoch,f)], status).
-    """
-    has_m = bool(mad)
-    slots = {}
-    for ep, f in mad:
-        slots.setdefault(_minute(ep), {})["M"] = f
-    for ep, f in syn:
-        slots.setdefault(_minute(ep), {})["S"] = f
-
-    merged, n_both, max_diff, disagree = [], 0, 0.0, 0
-    for ts in sorted(slots):
-        e = slots[ts]
-        if "M" in e and "S" in e:
-            n_both += 1
-            diff = abs(e["M"] - e["S"])
-            max_diff = max(max_diff, diff)
-            if diff > XCHECK_TOL_F:
-                disagree += 1
-            merged.append((ts, e["M"]))               # MADIS is primary
-        elif "M" in e:
-            merged.append((ts, e["M"]))
-        elif "S" in e and not has_m:                  # fallback only if no MADIS at all
-            merged.append((ts, e["S"]))
-        # else: Synoptic point on a MADIS-covered station -> verification only, not plotted
-    status = {
-        "primary": "M" if has_m else ("S" if syn else ""),
-        "fallback": (not has_m and bool(syn)),
-        "verified": n_both > 0,
-        "n_both": n_both, "max_diff": round(max_diff, 2), "disagree": disagree,
-    }
-    return merged, status
-
-
 # ── persistence ──────────────────────────────────────────────────────────────
 def _iso(ep):
     return datetime.datetime.fromtimestamp(ep, UTC).isoformat()
 
 
 def persist():
-    """Write the merged 5-min series + per-source audit for each LST date present."""
-    by_date_merged = {}     # date -> list of rows
-    by_date_src = {}
+    """Write the 5-min series (with per-LST-date running extremes) for each date."""
+    by_date = {}     # date -> list of rows
     with LOCK:
         for ic, slots in STATE["raw"].items():
-            # extremes per LST date for this station
-            merged_pts = []
-            for ts, e in slots.items():
-                v = e.get("S", e.get("M"))
-                merged_pts.append((ts, v))
-            ext = asos_temp.daily_extremes(ic, merged_pts)
+            pts = [(ts, v) for ts, v in slots.items()]
+            ext = asos_temp.daily_extremes(ic, pts)
             for ts in sorted(slots):
-                e = slots[ts]
-                v = e.get("S", e.get("M"))
+                v = slots[ts]
                 d = asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ts, UTC))
                 ed = ext.get(d, {})
-                by_date_merged.setdefault(d, []).append(
+                by_date.setdefault(d, []).append(
                     {"ts_utc": _iso(ts), "icao": ic, "temp5_f": round(v, 2),
                      "day_max5_f": ed.get("max_f_round"), "day_min5_f": ed.get("min_f_round")})
-                for src in ("S", "M"):
-                    if src in e:
-                        by_date_src.setdefault(d, []).append(
-                            {"ts_utc": _iso(ts), "icao": ic,
-                             "source": "synoptic" if src == "S" else "madis",
-                             "temp_f": round(e[src], 2)})
-    for d, rows in by_date_merged.items():
+    for d, rows in by_date.items():
         _write(os.path.join(DATADIR, f"temp5min_{d}.csv"),
                ["ts_utc", "icao", "temp5_f", "day_max5_f", "day_min5_f"], rows)
-    for d, rows in by_date_src.items():
-        _write(os.path.join(DATADIR, f"temp_src_{d}.csv"),
-               ["ts_utc", "icao", "source", "temp_f"], rows)
 
 
 def _write(path, cols, rows):
-    rows.sort(key=lambda r: (r["ts_utc"], r["icao"], r.get("source", "")))
+    rows.sort(key=lambda r: (r["ts_utc"], r["icao"]))
     tmp = path + ".tmp"
     with open(tmp, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -163,47 +107,63 @@ def _write(path, cols, rows):
 
 
 def reload_today():
-    """On startup, repopulate STATE from today's per-source audit CSVs."""
+    """On startup, repopulate STATE from today's 5-min series CSVs."""
     now = datetime.datetime.now(UTC)
     dates = {asos_temp.lst_date(ic, now) for ic in STATIONS}
     for d in dates:
-        path = os.path.join(DATADIR, f"temp_src_{d}.csv")
+        path = os.path.join(DATADIR, f"temp5min_{d}.csv")
         if not os.path.exists(path):
             continue
         with open(path) as f:
             for r in csv.DictReader(f):
                 try:
                     ts = _minute(datetime.datetime.fromisoformat(r["ts_utc"]).timestamp())
-                    v = float(r["temp_f"])
+                    v = float(r["temp5_f"])
                 except (ValueError, KeyError):
                     continue
                 ic = r["icao"]
                 if ic not in STATE["raw"]:
                     continue
-                src = "S" if r["source"] == "synoptic" else "M"
                 # only keep current-LST-day points for this station
                 if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ts, UTC)) \
                         == asos_temp.lst_date(ic, now):
-                    STATE["raw"][ic].setdefault(ts, {})[src] = v
+                    STATE["raw"][ic][ts] = v
 
 
 # ── background refresher ─────────────────────────────────────────────────────
-def _ingest(source_key, fetched):
-    """Merge a {icao: [(epoch,f)]} fetch into STATE['raw'] under 'M' or 'S',
-    keeping only current-LST-day points per station."""
+def _ingest(fetched):
+    """Merge a {icao: [(epoch,f)]} MADIS fetch into STATE['raw'], keeping only
+    current-LST-day points per station."""
     now = datetime.datetime.now(UTC)
     with LOCK:
         for ic in STATIONS:
             today = asos_temp.lst_date(ic, now)
             for ep, f in fetched.get(ic, []):
                 if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) == today:
-                    STATE["raw"][ic].setdefault(_minute(ep), {})[source_key] = f
+                    STATE["raw"][ic][_minute(ep)] = f
 
 
-def refresh_madis():
-    """Main source — pulled every cycle; drives the < 30 s freshness."""
+def _backfill_hours():
+    """Hours back to the earliest station's current-LST-midnight (capped), so a
+    deep fetch can fill the whole day-so-far rather than just the last MADIS_HOURS."""
+    now = datetime.datetime.now(UTC)
+    hrs = 0.0
+    for ic in STATIONS:
+        off = asos_temp.ICAO_TO_LST_OFFSET.get(ic, 0)
+        d_lst = datetime.date.fromisoformat(asos_temp.lst_date(ic, now))
+        mid = (datetime.datetime.combine(d_lst, datetime.time(0, 0))
+               - datetime.timedelta(hours=off)).replace(tzinfo=UTC)
+        hrs = max(hrs, (now - mid).total_seconds() / 3600)
+    return min(25, int(hrs) + 1)
+
+
+def refresh_madis(hours_back=MADIS_HOURS):
+    """The data source.  The steady poll uses the short MADIS_HOURS window (cheap,
+    drives the < 30 s freshness); a larger ``hours_back`` is used once at startup to
+    backfill the morning so the 5-min line spans the whole LST day, not just the
+    last couple of hours."""
     try:
-        mad = fetch_madis.fetch_ticks(STATIONS, hours_back=MADIS_HOURS)
+        mad = fetch_madis.fetch_ticks(STATIONS, hours_back=hours_back)
     except Exception as e:
         with LOCK:
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("madis")] \
@@ -211,7 +171,7 @@ def refresh_madis():
         return False
     if not mad:
         return False
-    _ingest("M", mad)
+    _ingest(mad)
     with LOCK:
         STATE["last_madis"] = time.time()
         STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("madis")]
@@ -219,33 +179,123 @@ def refresh_madis():
     return True
 
 
-def refresh_synoptic():
-    """Verification source — pulled every 10 min only (free-tier quota)."""
+def refresh_metar():
+    """Official hourly METAR — overlaid as hollow dots; polled every few minutes."""
     try:
-        syn = fetch_synoptic.fetch_ticks(STATIONS, recent_min=SYN_RECENT_MIN)
+        obs = fetch_metar.fetch_hourly(STATIONS, hours=METAR_HOURS)
     except Exception as e:
         with LOCK:
-            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("synoptic")] \
-                              + [f"synoptic: {e}"]
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("metar")] \
+                              + [f"metar: {e}"]
         return False
-    if not syn:
+    if not obs:
         return False
-    _ingest("S", syn)
+    now = datetime.datetime.now(UTC)
     with LOCK:
-        STATE["last_synoptic"] = time.time()
-        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("synoptic")]
-    persist()
+        for ic in STATIONS:
+            today = asos_temp.lst_date(ic, now)
+            for ep, f in obs.get(ic, []):
+                if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) == today:
+                    STATE["metar"][ic][ep] = f
+        STATE["last_metar"] = time.time()
+        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("metar")]
+    return True
+
+
+def _dc(val, mult=100):
+    """Kalshi dollar field -> cents number (matches collector's price schema)."""
+    try:
+        return round(float(val) * mult, 2)
+    except (TypeError, ValueError):
+        return ""
+
+
+def _event_date(ticker):
+    code = ticker.split("-")[1]                       # e.g. "26JUN27"
+    return datetime.date(2000 + int(code[:2]), _MONTHS[code[2:5]], int(code[5:]))
+
+
+def _price_rows_for(series, is_low, ts_str):
+    """Fetch one series' open markets and map them to snapshot-shaped price rows."""
+    resp = _KALSHI.req("GET", "/markets",
+                       params={"series_ticker": series, "status": "open", "limit": 40})
+    rows = []
+    for m in resp.get("markets", []):
+        ticker = m.get("ticker")
+        if not ticker:
+            continue
+        try:
+            ev = str(_event_date(ticker))
+        except Exception:
+            ev = ""
+        cap, fl = m.get("cap_strike"), m.get("floor_strike")
+        rows.append({
+            "ts_utc": ts_str, "ticker": ticker, "series": series,
+            "event_date": ev,
+            "subtitle": m.get("yes_sub_title") or m.get("subtitle") or "",
+            "cap_strike": cap if cap is not None else "",
+            "floor_strike": fl if fl is not None else "",
+            "is_low": int(is_low),
+            "yes_bid_c": _dc(m.get("yes_bid_dollars")), "yes_ask_c": _dc(m.get("yes_ask_dollars")),
+            "no_bid_c": _dc(m.get("no_bid_dollars")),   "no_ask_c": _dc(m.get("no_ask_dollars")),
+            "last_price_c": _dc(m.get("last_price_dollars")),
+            "volume_fp": m.get("volume") if m.get("volume") is not None else "",
+            "open_interest_fp": m.get("open_interest") if m.get("open_interest") is not None else "",
+            "status": m.get("status", ""), "result": m.get("result", ""),
+        })
+    return rows
+
+
+def refresh_prices():
+    """Live Kalshi quotes for all displayed series — replaces the stale snapshot."""
+    global _KALSHI
+    try:
+        if _KALSHI is None:
+            _KALSHI = kalshi_auth.Kalshi()
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")] \
+                              + [f"prices: auth {e}"]
+        return False
+    ts_str = datetime.datetime.now(UTC).isoformat()
+    rows = []
+    try:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for part in ex.map(lambda sl: _price_rows_for(sl[0], sl[1], ts_str), _PRICE_SERIES):
+                rows.extend(part)
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")] \
+                              + [f"prices: {e}"]
+        return False
+    if not rows:
+        return False
+    with LOCK:
+        STATE["prices"] = rows
+        STATE["last_prices"] = time.time()
+        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")]
     return True
 
 
 def refresher_loop():
-    last_syn = 0
+    # One deep MADIS backfill to the start of the LST day, so the 5-min line is
+    # complete for stations that were not being collected earlier today; after
+    # that the cheap MADIS_HOURS window keeps it fresh.
+    try:
+        refresh_madis(hours_back=_backfill_hours())
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [f"backfill: {e}"]
+    last_metar = last_prices = 0
     while True:
         try:
             refresh_madis()
-            if time.time() - last_syn >= SYN_VERIFY_SEC:
-                if refresh_synoptic():
-                    last_syn = time.time()
+            if time.time() - last_metar >= METAR_REFRESH_SEC:
+                if refresh_metar():
+                    last_metar = time.time()
+            if time.time() - last_prices >= PRICES_REFRESH_SEC:
+                if refresh_prices():
+                    last_prices = time.time()
         except Exception as e:
             with LOCK:
                 STATE["errors"] = [f"loop: {e}"]
@@ -267,23 +317,26 @@ def build_payload():
     now_ts = now.timestamp()
     with LOCK:
         raw = {ic: dict(slots) for ic, slots in STATE["raw"].items()}
+        metar_raw = {ic: dict(slots) for ic, slots in STATE["metar"].items()}
+        live_prices = list(STATE["prices"])
         last_madis = STATE["last_madis"]
-        last_synoptic = STATE["last_synoptic"]
+        last_prices = STATE["last_prices"]
         errors = list(STATE["errors"])
     refresh_age = round(now_ts - last_madis) if last_madis else None
-    syn_age = round(now_ts - last_synoptic) if last_synoptic else None
+    prices_age = round(now_ts - last_prices) if last_prices else None
 
-    # per-station MADIS-primary series + Synoptic divergence status
-    merged, status = {}, {}
+    # per-station 5-min series (sorted by time)
+    merged = {}
     for ic in STATIONS:
-        mad = sorted((ts, e["M"]) for ts, e in raw[ic].items() if "M" in e)
-        syn = sorted((ts, e["S"]) for ts, e in raw[ic].items() if "S" in e)
-        m, st = merge_station(mad, syn)
+        m = sorted(raw[ic].items())
         if m:
             merged[ic] = m
-            status[ic] = st
 
+    # Kalshi quotes come live from the API; fall back to the synced snapshot's
+    # prices only if the live fetch hasn't succeeded yet.
     snap = load_snapshot()
+    if live_prices:
+        snap = {**snap, "prices": live_prices}
     date_for_cuts = now.strftime("%Y-%m-%d")
     high_map, low_map = dash.integer_cutoffs(snap, date_for_cuts)
 
@@ -328,11 +381,12 @@ def build_payload():
                           "event_date": d_lst.isoformat()}
 
         obs_age = round(now_ts - obs[-1][0])   # time since last MADIS observation
+        hourly = sorted(metar_raw.get(ic, {}).items())   # official hourly METAR overlay
         charts.append({"icao": ic,
                        "svg": dash.build_chart(ic, pts, high_cuts, low_cuts, dmax, dmin,
                                                x_min=gx0, x_max=gx1, fc=fc,
-                                               now_ts=now_ts, data_age_sec=obs_age)})
-        st = status[ic]
+                                               now_ts=now_ts, data_age_sec=obs_age,
+                                               hourly_points=hourly)})
         last_dt = pts[-1][0]
         metar_table.append({
             "icao": ic, "city": dash.CITY.get(ic, ic),
@@ -340,14 +394,10 @@ def build_payload():
             "day_max_f": round(dmax, 1), "day_min_f": round(dmin, 1),
             "obs": last_dt.strftime("%H:%M"), "obs_age_sec": obs_age,
             "n_obs": len(obs),
-            "primary": st["primary"], "fallback": st["fallback"],
-            "verified": st["verified"], "max_diff": st["max_diff"],
-            "disagree": st["disagree"],
         })
 
     for ic, f in fc_map.items():
         pk = f.get("peak_time_utc", "") or ""
-        st = status.get(ic, {})
         forecasts.append({
             "icao": ic, "city": dash.CITY.get(ic, ic), "series": f.get("series", ""),
             "kalshi_url": dash.kalshi_url(f.get("series", "")),
@@ -357,9 +407,6 @@ def build_payload():
             "peak_z": pk[11:16] if len(pk) >= 16 else "",
             "peak_reached": f.get("peak_reached", 0),
             "n_obs": f.get("n_obs"), "model": f.get("model", ""),
-            "primary": st.get("primary", ""), "fallback": st.get("fallback", False),
-            "verified": st.get("verified", False),
-            "max_diff": st.get("max_diff"), "disagree": st.get("disagree", 0),
         })
     forecasts.sort(key=lambda x: x["icao"])
 
@@ -378,19 +425,14 @@ def build_payload():
     model_markets = dash.build_model_markets(
         {"forecasts": snap_fc_full, "prices": snap.get("prices", [])})
 
-    n_disagree = sum(1 for s in status.values() if s["disagree"] > 0)
     obs_ages = [now_ts - m[-1][0] for m in merged.values()]
     return {
         "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "obs_age_sec": round(min(obs_ages)) if obs_ages else None,   # freshest obs
         "refresh_age_sec": refresh_age,                              # poll health
         "refresh_sec": REFRESH_SEC,
-        "syn_age_sec": syn_age,
-        "syn_verify_sec": SYN_VERIFY_SEC,
+        "prices_age_sec": prices_age,                                # Kalshi quote age
         "n_stations": len(merged),
-        "n_verified": sum(1 for s in status.values() if s["verified"]),
-        "n_fallback": sum(1 for s in status.values() if s["fallback"]),
-        "n_disagree": n_disagree,
         "errors": errors,
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
         "contracts": contracts, "opportunities": opportunities,
@@ -429,21 +471,18 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   table.mm-t tr.mm-sell td{background:#3a1418;color:#f85149;font-weight:bold}
 </style></head><body>
 <div class="header">
-  <h1>Weather Live <span class="dim" style="font-size:0.6em">MADIS 5-min (main) · Synoptic verify (10 min)</span></h1>
+  <h1>Weather Live <span class="dim" style="font-size:0.6em">MADIS HF-ASOS 5-min</span></h1>
   <span class="dim" id="status">loading…</span>
 </div>
 
 <h2>Predicted daily high <span class="dim" id="fcast-meta"></span></h2>
-<p class="legend">MADIS is the data source; forecast re-fit to its 5-minute series.
-  <b>Src</b>: <span class="yes">✓ MADIS</span> = Synoptic verified, agrees;
-  <span class="no">⚠ M≠S</span> = Synoptic diverges (&gt;1.5°F); <span class="dim">MADIS</span> = not yet
-  re-verified; <span class="warn">S only</span> = no MADIS coverage (Synoptic fallback).
+<p class="legend">MADIS HF-ASOS 5-minute series; forecast re-fit to it.
   <b>± is the 95% interval</b>; <span class="yes">✓ peaked</span> = predicted peak time passed.
   &nbsp; Tick a row to show its live chart below.
   &nbsp; <a href="#" id="selnone">deselect all</a> / <a href="#" id="selall2">select all</a></p>
 <table id="ftable"><thead><tr>
   <th><input type="checkbox" id="selall" title="select / deselect all" checked></th>
-  <th class="txt">City</th><th>Series</th><th>Src</th><th>5min max °F</th><th>Pred high °F</th>
+  <th class="txt">City</th><th>Series</th><th>5min max °F</th><th>Pred high °F</th>
   <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
 
@@ -457,7 +496,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 
 <h2>Temperature charts <span class="dim" style="font-size:0.7em">merged 5-min series; forecast fit to it</span></h2>
 <p class="legend">
-  <b style="color:#58a6ff">━ 5-min temp °F</b> &nbsp;|&nbsp;
+  <b style="color:#58a6ff">━ 5-min temp °F</b> &nbsp;|&nbsp; <b style="color:#58a6ff">○ official hourly METAR</b> &nbsp;|&nbsp;
   <b style="color:#d29922">┄ HIGH bin edge</b> &nbsp;|&nbsp; <b style="color:#a371f7">┄ LOW bin edge</b> &nbsp;|&nbsp;
   <b style="color:#3fb950">┄ reached</b> &nbsp;|&nbsp; <b style="color:#f0883e">━ day max</b> &nbsp;|&nbsp;
   <b style="color:#58a6ff">┄ forecast</b> + <b style="color:#58a6ff">95% band</b> &nbsp;<b style="color:#f0883e">● pred high</b>
@@ -474,7 +513,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <h2>Latest obs (5-min) <span class="dim" id="metar-meta"></span></h2>
 <table id="mtable"><thead><tr>
   <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>Day max</th><th>Day min</th>
-  <th>Obs (Z)</th><th>Age</th><th>Src</th><th>Δ S-M</th><th>n</th>
+  <th>Obs (Z)</th><th>Age</th><th>n</th>
 </tr></thead><tbody></tbody></table>
 
 <script>
@@ -484,27 +523,18 @@ const $=id=>document.getElementById(id);
 $('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderCharts(); renderModelMarkets(); };
 $('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderCharts(); renderModelMarkets(); };
 $('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderCharts(); renderModelMarkets(); };
-// Badge from MADIS-primary + Synoptic-verification status fields.
-function srcBadge(r){
-  if(r.fallback) return '<span class="warn" title="no MADIS coverage; Synoptic fallback">S only</span>';
-  if(r.primary!=='M') return '<span class="dim">—</span>';
-  if(r.disagree>0) return `<span class="no" title="Synoptic diverges by ${r.max_diff}°F">⚠ M≠S</span>`;
-  if(r.verified) return '<span class="yes" title="Synoptic verified, agrees">✓ MADIS</span>';
-  return '<span class="dim" title="awaiting next 10-min Synoptic check">MADIS</span>';
-}
 function fmtAge(s){ if(s==null) return '?'; return s<90?s+'s':Math.round(s/60)+'m'; }
 function renderStatus(){
   const o=DATA.obs_age_sec;            // time since newest MADIS observation
   const oCls=o==null?'dim':(o>900?'stale':(o<600?'fresh':'warn'));
   const poll=DATA.refresh_age_sec;
   let e=DATA.errors&&DATA.errors.length?` <span class="no">[${DATA.errors.join('; ')}]</span>`:'';
+  const pa=DATA.prices_age_sec;
+  const paCls=pa==null?'no':(pa>120?'warn':'dim');
   $('status').innerHTML=`newest obs <span class="${oCls}">${o==null?'?':fmtAge(o)} ago</span> `
     +`<span class="dim">(MADIS 5-min · poll ${poll==null?'?':poll}s/${DATA.refresh_sec}s)</span> &nbsp;|&nbsp; `
-    +`Synoptic check <span class="dim">${fmtAge(DATA.syn_age_sec)} ago</span> &nbsp;|&nbsp; `
-    +`${DATA.n_stations} stns · <span class="yes">verified:${DATA.n_verified}</span> · `
-    +`<span class="${DATA.n_disagree?'no':'dim'}">diverge:${DATA.n_disagree}</span>`
-    +(DATA.n_fallback?` · <span class="warn">S-only:${DATA.n_fallback}</span>`:'')
-    +` &nbsp;|&nbsp; ${DATA.now}${e}`;
+    +`Kalshi quotes <span class="${paCls}">${pa==null?'—':fmtAge(pa)+' ago'}</span> &nbsp;|&nbsp; `
+    +`${DATA.n_stations} stns &nbsp;|&nbsp; ${DATA.now}${e}`;
 }
 // Chart selection: persist the DESELECTED set, so stations default to selected
 // (including any that appear later).
@@ -534,7 +564,7 @@ function renderForecasts(){
     const ck=isSel(f.icao)?'checked':'';
     return `<tr><td><input type="checkbox" class="selbox" data-icao="${f.icao}" ${ck}></td>`
       +`<td class="txt"><b>${name}</b></td><td class="dim">${f.series||''}</td>`
-      +`<td>${srcBadge(f)}</td><td>${f.day_max_f??''}</td>`
+      +`<td>${f.day_max_f??''}</td>`
       +`<td style="color:#f0883e"><b>${ph}</b></td><td class="dim">${ci}</td>`
       +`<td>${f.peak_z||''}${f.peak_z?'Z':''}</td><td>${st}</td>`
       +`<td class="dim">${f.n_obs??''}</td><td class="txt dim">${f.model||''}</td></tr>`;
@@ -599,8 +629,6 @@ function renderMetar(){
     +`<td>${m.temp_f??''}</td><td class="warn">${m.day_max_f??''}</td><td style="color:#58a6ff">${m.day_min_f??''}</td>`
     +`<td class="dim">${m.obs}Z</td>`
     +`<td class="${m.obs_age_sec!=null&&m.obs_age_sec>900?'stale':'dim'}">${m.obs_age_sec==null?'':fmtAge(m.obs_age_sec)}</td>`
-    +`<td>${srcBadge(m)}</td>`
-    +`<td class="${m.disagree?'no':'dim'}">${m.max_diff==null?'':m.max_diff+'°'}</td>`
     +`<td class="dim">${m.n_obs??''}</td></tr>`).join('');
   $('metar-meta').textContent=`— ${(DATA.metar||[]).length} stations`;
 }
@@ -620,8 +648,9 @@ def index():
 
 def start_background():
     reload_today()
-    refresh_madis()                     # prime main source before first request
-    refresh_synoptic()                  # one verification pass at startup
+    refresh_madis()                     # prime the data source before first request
+    refresh_metar()                     # prime the official hourly-METAR overlay
+    refresh_prices()                    # prime live Kalshi quotes
     threading.Thread(target=refresher_loop, daemon=True).start()
 
 

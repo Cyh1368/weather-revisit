@@ -30,7 +30,7 @@ IEM_DAILY = "https://mesonet.agron.iastate.edu/api/1/daily.json"
 
 # ICAO -> (IEM station id, IEM network) for the daily-summary reconciliation.
 ICAO_TO_IEM = {
-    "KNYC": ("NYC", "NY_ASOS"), "KMIA": ("MIA", "FL_ASOS"),
+    "KMIA": ("MIA", "FL_ASOS"),
     "KMDW": ("MDW", "IL_ASOS"), "KPHL": ("PHL", "PA_ASOS"),
     "KBOS": ("BOS", "MA_ASOS"), "KDCA": ("DCA", "VA_ASOS"),
     "KATL": ("ATL", "GA_ASOS"), "KDFW": ("DFW", "TX_ASOS"),
