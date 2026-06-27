@@ -44,3 +44,11 @@ poly_trades.json.tmp
 
 # runtime data dir (snapshots, per-day csv/jsonl)
 data/
+
+# arb scanner runtime
+arb_log.jsonl
+arb_state.json
+poly_arb_log.jsonl
+poly_arb_state.json
+poly_arb_trades.jsonl
+monitor_claude_log.txt

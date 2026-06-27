@@ -32,7 +32,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EVENTS = os.path.join(HERE, "events.jsonl")
 STATE  = os.path.join(HERE, "state.json")
 TRADES = os.path.join(HERE, "trades.json")
-AW = "https://aviationweather.gov/api/data/metar"   # real-time METAR, no key
+NWS_TXT = "https://tgftp.nws.noaa.gov/data/observations/metar/stations/{icao}.TXT"  # raw NWS, ~0s lag
+AW_HIST  = "https://aviationweather.gov/api/data/metar"  # historical backfill (hours>1)
 
 # series -> (ICAO settlement station, IANA tz, is_low_temp)
 # Station = "K" + the NWS CLI `issuedby` code from each series' settlement source
@@ -115,31 +116,73 @@ class MetarFeed:
         self.s = requests.Session()
         self.s.headers["User-Agent"] = "weather-trader research"
 
+    @staticmethod
+    def _parse_tgroup(raw):
+        """Extract temp °C (tenths precision) from METAR T-group e.g. T02610133 → 26.1."""
+        for tok in raw.split():
+            if len(tok) == 9 and tok[0] == "T" and tok[1] in "01" and tok[5] in "01":
+                sign = -1 if tok[1] == "1" else 1
+                return sign * int(tok[2:5]) / 10.0
+        return None
+
+    @staticmethod
+    def _parse_nws_txt(text):
+        """Parse raw NWS .TXT file → (obs_dt_utc, temp_C) or raise."""
+        lines = [l.strip() for l in text.strip().splitlines() if l.strip()]
+        if len(lines) < 2:
+            raise ValueError("unexpected NWS TXT format")
+        # Line 0: "YYYY/MM/DD HH:MM"
+        obs_dt = datetime.datetime.strptime(lines[0], "%Y/%m/%d %H:%M").replace(
+            tzinfo=datetime.timezone.utc)
+        raw = lines[1]
+        t = MetarFeed._parse_tgroup(raw)
+        if t is None:
+            raise ValueError(f"no T-group in: {raw}")
+        return obs_dt, t, raw
+
     def fetch(self, icao, tz):
         """Return dict: local_date -> {'temps':[(dt,F)], 'ext_max':int, 'ext_min':int,
-        'latest_dt':dt, 'latest_F':int, 'n':int}."""
+        'latest_dt':dt, 'latest_F':int, 'n':int}.
+
+        Strategy: fetch current obs from raw NWS .TXT (zero propagation lag), then
+        backfill today's history from aviationweather.gov so the daily extreme is accurate."""
         z = ZoneInfo(tz)
-        last_exc = None
+        by = {}
+
+        # 1) Historical backfill via aviationweather.gov (hours=30 gives today + yesterday)
+        try:
+            r = self.s.get(AW_HIST,
+                           params={"ids": icao, "format": "json", "hours": 30, "taf": "false"},
+                           timeout=20)
+            r.raise_for_status()
+            for o in r.json():
+                t = o.get("temp"); ts = o.get("obsTime")
+                if t is None or ts is None: continue
+                dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).astimezone(z)
+                F = int(t * 9 / 5 + 32 + 0.5)
+                d = dt.date()
+                by.setdefault(d, {"temps": []})["temps"].append((dt, F))
+        except Exception:
+            pass  # backfill failed; raw obs below still runs
+
+        # 2) Current obs from raw NWS .TXT — zero propagation lag, overwrites stale API entry
         for attempt in range(3):
             try:
-                r = self.s.get(AW, params={"ids": icao, "format": "json", "hours": 30, "taf": "false"}, timeout=30)
+                r = self.s.get(NWS_TXT.format(icao=icao), timeout=10)
                 r.raise_for_status()
-                obs = r.json()
+                obs_dt, t_c, _ = MetarFeed._parse_nws_txt(r.text)
+                F = int(t_c * 9 / 5 + 32 + 0.5)
+                dt = obs_dt.astimezone(z)
+                d = dt.date()
+                by.setdefault(d, {"temps": []})
+                # replace any existing entry at this exact minute
+                by[d]["temps"] = [(x, f) for x, f in by[d]["temps"] if x != dt]
+                by[d]["temps"].append((dt, F))
                 break
             except Exception as e:
-                last_exc = e
-                time.sleep(2 * (attempt + 1))
-        else:
-            raise last_exc
-        by = {}
-        for o in obs:
-            t = o.get("temp"); ts = o.get("obsTime")
-            if t is None or ts is None: continue
-            dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).astimezone(z)
-            F = int(t * 9 / 5 + 32 + 0.5)  # traditional round-half-up, matches NWS CLI
-            d = dt.date()
-            by.setdefault(d, {"temps": []})
-            by[d]["temps"].append((dt, F))
+                if attempt == 2: raise
+                time.sleep(1)
+
         for d, v in by.items():
             v["temps"].sort()
             fs = [f for _, f in v["temps"]]
@@ -299,6 +342,17 @@ class Trader:
                        "decision": None, "reason": None}
 
                 if lock_type is None:
+                    # For not-locked contracts, show the expected buy side/price only when
+                    # the market has already pre-priced it near the lock value (buy@ > 90).
+                    # This avoids showing misleading prices for the "active" bucket
+                    # (where the temperature currently sits and YES is correctly priced high).
+                    if is_low:
+                        exp_side = "yes" if kind == "le" else "no"
+                    else:
+                        exp_side = "yes" if kind == "ge" else "no"
+                    exp_price = ya if exp_side == "yes" else (100 - yb)
+                    if exp_price > 90:
+                        mon.update({"own_side": exp_side, "buy_price": exp_price})
                     mon["decision"] = "monitor"
                     mon["reason"] = "no_obs" if margin_or_reason is None else "not_locked"
                     snapshot["monitored"].append(mon); continue
@@ -387,11 +441,17 @@ class Trader:
                 log_event("order_unfilled", ticker=tk, response=resp)
                 print(f"   FOK unfilled {tk} (liquidity gone) — will retry next tick", flush=True)
         except Exception as e:
-            rec["status"] = "ERROR"; rec["error"] = str(e)
-            self.trades[tk] = rec
-            save_json(TRADES, self.trades)
-            log_event("order_error", ticker=tk, error=str(e))
-            print(f"   !!! ORDER ERROR {tk}: {e}", flush=True)
+            err = str(e)
+            # FOK insufficient volume = liquidity gone, not a real error — retry next tick
+            if "fill_or_kill_insufficient_resting_volume" in err:
+                log_event("order_unfilled", ticker=tk, error=err)
+                print(f"   FOK unfilled {tk} (no resting volume) — will retry next tick", flush=True)
+            else:
+                rec["status"] = "ERROR"; rec["error"] = err
+                self.trades[tk] = rec
+                save_json(TRADES, self.trades)
+                log_event("order_error", ticker=tk, error=err)
+                print(f"   !!! ORDER ERROR {tk}: {err}", flush=True)
 
     def _sleep_until_next_tick(self):
         """Sleep until the next interval-second boundary UTC."""
@@ -423,7 +483,7 @@ class Trader:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true", help="ARM: place real 1-contract orders")
-    ap.add_argument("--interval", type=int, default=60, help="seconds between ticks (default 60)")
+    ap.add_argument("--interval", type=int, default=30, help="seconds between ticks (default 30)")
     ap.add_argument("--margin", type=int, default=1, help="min degrees F of lock slack (bad-tick guard)")
     ap.add_argument("--maxprice", type=int, default=99, help="max buy price in cents")
     ap.add_argument("--once", action="store_true", help="single tick then exit")
