@@ -435,8 +435,11 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <b>Src</b>: <span class="yes">✓ MADIS</span> = Synoptic verified, agrees;
   <span class="no">⚠ M≠S</span> = Synoptic diverges (&gt;1.5°F); <span class="dim">MADIS</span> = not yet
   re-verified; <span class="warn">S only</span> = no MADIS coverage (Synoptic fallback).
-  <b>± is the 95% interval</b>; <span class="yes">✓ peaked</span> = predicted peak time passed.</p>
+  <b>± is the 95% interval</b>; <span class="yes">✓ peaked</span> = predicted peak time passed.
+  &nbsp; Tick a row to show its live chart below.
+  &nbsp; <a href="#" id="selnone">deselect all</a> / <a href="#" id="selall2">select all</a></p>
 <table id="ftable"><thead><tr>
+  <th><input type="checkbox" id="selall" title="select / deselect all" checked></th>
   <th class="txt">City</th><th>Series</th><th>Src</th><th>5min max °F</th><th>Pred high °F</th>
   <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
@@ -474,6 +477,10 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <script>
 let DATA={};
 const $=id=>document.getElementById(id);
+// Chart-selection controls (master checkbox + text links).
+$('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderCharts(); };
+$('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderCharts(); };
+$('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderCharts(); };
 // Badge from MADIS-primary + Synoptic-verification status fields.
 function srcBadge(r){
   if(r.fallback) return '<span class="warn" title="no MADIS coverage; Synoptic fallback">S only</span>';
@@ -494,6 +501,24 @@ function renderStatus(){
     +(DATA.n_fallback?` · <span class="warn">S-only:${DATA.n_fallback}</span>`:'')
     +` &nbsp;|&nbsp; ${DATA.now}${e}`;
 }
+// Chart selection: persist the DESELECTED set, so stations default to selected
+// (including any that appear later).
+let deselected=new Set(JSON.parse(localStorage.getItem('deselectedIcaos')||'[]'));
+function isSel(icao){ return !deselected.has(icao); }
+function persistSel(){ localStorage.setItem('deselectedIcaos',JSON.stringify([...deselected])); }
+function setSel(icao,on){ on?deselected.delete(icao):deselected.add(icao); persistSel(); }
+function setAllSel(on){
+  deselected.clear();
+  if(!on) (DATA.forecasts||[]).forEach(f=>deselected.add(f.icao));
+  persistSel();
+}
+function syncSelAll(){
+  const rows=DATA.forecasts||[];
+  const nSel=rows.filter(f=>isSel(f.icao)).length;
+  const box=$('selall');
+  box.checked=nSel>0;
+  box.indeterminate=nSel>0&&nSel<rows.length;
+}
 function renderForecasts(){
   const rows=(DATA.forecasts||[]).slice().sort((a,b)=>(a.city||'').localeCompare(b.city||''));
   $('ftable').querySelector('tbody').innerHTML=rows.map(f=>{
@@ -501,15 +526,25 @@ function renderForecasts(){
     const ci=f.high_ci95_f==null?'':'±'+f.high_ci95_f.toFixed(1);
     const st=f.peak_reached?'<span class="yes">✓ peaked</span>':'<span class="warn">→ rising</span>';
     const name=f.kalshi_url?`<a href="${f.kalshi_url}" target="_blank">${f.city||f.icao}</a>`:(f.city||f.icao);
-    return `<tr><td class="txt"><b>${name}</b></td><td class="dim">${f.series||''}</td>`
+    const ck=isSel(f.icao)?'checked':'';
+    return `<tr><td><input type="checkbox" class="selbox" data-icao="${f.icao}" ${ck}></td>`
+      +`<td class="txt"><b>${name}</b></td><td class="dim">${f.series||''}</td>`
       +`<td>${srcBadge(f)}</td><td>${f.day_max_f??''}</td>`
       +`<td style="color:#f0883e"><b>${ph}</b></td><td class="dim">${ci}</td>`
       +`<td>${f.peak_z||''}${f.peak_z?'Z':''}</td><td>${st}</td>`
       +`<td class="dim">${f.n_obs??''}</td><td class="txt dim">${f.model||''}</td></tr>`;
   }).join('');
+  $('ftable').querySelectorAll('.selbox').forEach(b=>b.onchange=()=>{
+    setSel(b.dataset.icao,b.checked); syncSelAll(); renderCharts();
+  });
+  syncSelAll();
   $('fcast-meta').textContent=`— ${rows.length} stations`;
 }
-function renderCharts(){ $('charts').innerHTML=(DATA.charts||[]).map(c=>c.svg).join(''); }
+function renderCharts(){
+  const sel=(DATA.charts||[]).filter(c=>isSel(c.icao));
+  $('charts').innerHTML=sel.length?sel.map(c=>c.svg).join('')
+    :'<p class="dim">No stations selected — tick rows above to show charts.</p>';
+}
 const MM_THRESH=0.08;
 function renderModelMarkets(){
   const groups=DATA.model_markets||[];
