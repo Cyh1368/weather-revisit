@@ -104,6 +104,11 @@ HORIZON_SEC = 5 * 3600          # how far past the last reading every chart proj
 
 
 # ── SVG temperature chart ────────────────────────────────────────────────────
+def _fmt_age(s):
+    """Human-readable age: raw seconds under 90s, else whole minutes."""
+    return f"{s}s" if s < 90 else f"{round(s/60)}m"
+
+
 def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                 x_min=None, x_max=None, fc=None, now_ts=None, settled_high=None,
                 data_age_sec=None):
@@ -191,13 +196,12 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     if x0 <= t_now <= x1:
         xo = px(t_now)
         obs_hm = datetime.datetime.fromtimestamp(t_now, datetime.timezone.utc).strftime("%H:%M")
-        if data_age_sec is not None:        # show data-refresh freshness, not obs-time age
+        if data_age_sec is not None:        # explicit obs-age supplied by caller
             age_sec = round(data_age_sec)
-            stale = age_sec > 30
         else:
             age_sec = round(now_ts - t_now) if now_ts is not None else None
-            stale = age_sec is not None and age_sec > 900
-        age_txt = f" · {age_sec}s old" if age_sec is not None else ""
+        stale = age_sec is not None and age_sec > 900   # >15 min ⇒ possibly outdated
+        age_txt = f" · {_fmt_age(age_sec)} old" if age_sec is not None else ""
         age_col = "#6e7681" if stale else "#c9d1d9"
         p.append(f'<line x1="{xo:.1f}" y1="{T}" x2="{xo:.1f}" y2="{T+ph}" '
                  f'stroke="#6e7681" stroke-width="1" stroke-dasharray="1 3" opacity="0.7"/>')

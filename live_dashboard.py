@@ -327,17 +327,18 @@ def build_payload():
                           "high_dist": r.get("high_dist"),
                           "event_date": d_lst.isoformat()}
 
+        obs_age = round(now_ts - obs[-1][0])   # time since last MADIS observation
         charts.append({"icao": ic,
                        "svg": dash.build_chart(ic, pts, high_cuts, low_cuts, dmax, dmin,
                                                x_min=gx0, x_max=gx1, fc=fc,
-                                               now_ts=now_ts, data_age_sec=refresh_age)})
+                                               now_ts=now_ts, data_age_sec=obs_age)})
         st = status[ic]
         last_dt = pts[-1][0]
         metar_table.append({
             "icao": ic, "city": dash.CITY.get(ic, ic),
             "temp_f": round(pts[-1][1], 1),
             "day_max_f": round(dmax, 1), "day_min_f": round(dmin, 1),
-            "obs": last_dt.strftime("%H:%M"),
+            "obs": last_dt.strftime("%H:%M"), "obs_age_sec": obs_age,
             "n_obs": len(obs),
             "primary": st["primary"], "fallback": st["fallback"],
             "verified": st["verified"], "max_diff": st["max_diff"],
@@ -378,9 +379,11 @@ def build_payload():
         {"forecasts": snap_fc_full, "prices": snap.get("prices", [])})
 
     n_disagree = sum(1 for s in status.values() if s["disagree"] > 0)
+    obs_ages = [now_ts - m[-1][0] for m in merged.values()]
     return {
         "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "refresh_age_sec": refresh_age,
+        "obs_age_sec": round(min(obs_ages)) if obs_ages else None,   # freshest obs
+        "refresh_age_sec": refresh_age,                              # poll health
         "refresh_sec": REFRESH_SEC,
         "syn_age_sec": syn_age,
         "syn_verify_sec": SYN_VERIFY_SEC,
@@ -471,7 +474,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <h2>Latest obs (5-min) <span class="dim" id="metar-meta"></span></h2>
 <table id="mtable"><thead><tr>
   <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>Day max</th><th>Day min</th>
-  <th>Obs (Z)</th><th>Src</th><th>Δ S-M</th><th>n</th>
+  <th>Obs (Z)</th><th>Age</th><th>Src</th><th>Δ S-M</th><th>n</th>
 </tr></thead><tbody></tbody></table>
 
 <script>
@@ -491,10 +494,12 @@ function srcBadge(r){
 }
 function fmtAge(s){ if(s==null) return '?'; return s<90?s+'s':Math.round(s/60)+'m'; }
 function renderStatus(){
-  const a=DATA.refresh_age_sec, fresh=a!=null&&a<30;
+  const o=DATA.obs_age_sec;            // time since newest MADIS observation
+  const oCls=o==null?'dim':(o>900?'stale':(o<600?'fresh':'warn'));
+  const poll=DATA.refresh_age_sec;
   let e=DATA.errors&&DATA.errors.length?` <span class="no">[${DATA.errors.join('; ')}]</span>`:'';
-  $('status').innerHTML=`MADIS updated <span class="${fresh?'fresh':'stale'}">${a==null?'?':a}s ago</span> `
-    +`<span class="dim">(poll ${DATA.refresh_sec}s)</span> &nbsp;|&nbsp; `
+  $('status').innerHTML=`newest obs <span class="${oCls}">${o==null?'?':fmtAge(o)} ago</span> `
+    +`<span class="dim">(MADIS 5-min · poll ${poll==null?'?':poll}s/${DATA.refresh_sec}s)</span> &nbsp;|&nbsp; `
     +`Synoptic check <span class="dim">${fmtAge(DATA.syn_age_sec)} ago</span> &nbsp;|&nbsp; `
     +`${DATA.n_stations} stns · <span class="yes">verified:${DATA.n_verified}</span> · `
     +`<span class="${DATA.n_disagree?'no':'dim'}">diverge:${DATA.n_disagree}</span>`
@@ -588,7 +593,9 @@ function renderMetar(){
   $('mtable').querySelector('tbody').innerHTML=(DATA.metar||[]).map(m=>
     `<tr><td class="txt"><b>${m.city||m.icao}</b></td><td class="txt dim">${m.icao}</td>`
     +`<td>${m.temp_f??''}</td><td class="warn">${m.day_max_f??''}</td><td style="color:#58a6ff">${m.day_min_f??''}</td>`
-    +`<td class="dim">${m.obs}Z</td><td>${srcBadge(m)}</td>`
+    +`<td class="dim">${m.obs}Z</td>`
+    +`<td class="${m.obs_age_sec!=null&&m.obs_age_sec>900?'stale':'dim'}">${m.obs_age_sec==null?'':fmtAge(m.obs_age_sec)}</td>`
+    +`<td>${srcBadge(m)}</td>`
     +`<td class="${m.disagree?'no':'dim'}">${m.max_diff==null?'':m.max_diff+'°'}</td>`
     +`<td class="dim">${m.n_obs??''}</td></tr>`).join('');
   $('metar-meta').textContent=`— ${(DATA.metar||[]).length} stations`;
