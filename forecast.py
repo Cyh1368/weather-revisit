@@ -9,13 +9,15 @@ reached — off the fitted curve.  See FORECAST_MODEL.md for the full write-up.
 
 Pure Python (no numpy) to stay memory-light on the 2 GB collector box.
 """
-import math
+import math, random
 
 W1 = 2 * math.pi / 86400.0      # one cycle / 24 h  (diurnal fundamental)
 W2 = 2 * math.pi / 43200.0      # one cycle / 12 h  (asymmetry harmonic)
 Z95 = 1.96
 HORIZON_SEC = 5 * 3600          # how far past the last reading the curve is drawn
 STEP_SEC = 600                  # sampling step for the curve / high search
+SIM_STEP_SEC = 900              # Monte-Carlo step for the daily-high distribution
+N_SIMS = 2500                   # paths per daily-high distribution
 
 
 def _solve(A, b):
@@ -39,7 +41,23 @@ def _solve(A, b):
     return x, Ainv
 
 
-def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC):
+def _chol(M):
+    """Lower-triangular Cholesky factor L (L·Lᵀ = M) for a small SPD matrix."""
+    n = len(M)
+    L = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            s = sum(L[i][k] * L[j][k] for k in range(j))
+            if i == j:
+                d = M[i][i] - s
+                L[i][j] = math.sqrt(d) if d > 0 else 0.0
+            else:
+                L[i][j] = (M[i][j] - s) / L[j][j] if L[j][j] > 1e-12 else 0.0
+    return L
+
+
+def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
+                    day_end_epoch=None, n_sims=N_SIMS):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
     ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
@@ -53,8 +71,16 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC):
         n                int        observations used
         model            str        "harmonic-3" or "harmonic-5"
         sigma            float      residual std-dev of the fit (°F)
+        rho1             float      lag-1 residual autocorrelation
         line             [[t,ŷ]]    forecast curve, last reading -> +horizon
         band             [[t,lo,hi]] 95% prediction band over the same span
+        high_dist        {int:p}    P(daily high == k °F), or None
+
+    The band is an AR(1) prediction interval: it starts narrow right after the
+    last reading (the current anomaly is known) and fans out to the residual
+    spread, with the central line carrying that anomaly forward (persistence
+    correction).  ``high_dist`` is a running-max Monte-Carlo over the rest of the
+    day, computed only when ``day_end_epoch`` (local midnight, unix) is supplied.
     """
     if not temps:
         return None
@@ -89,47 +115,109 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC):
     if beta is None:
         return None
 
-    sse = sum((y - sum(beta[i] * bx[i] for i in range(p))) ** 2
-              for t, y in obs for bx in (basis(t),))
+    fitted = [sum(beta[i] * bx[i] for i in range(p)) for t, y in obs for bx in (basis(t),)]
+    resid = [y - fh for (t, y), fh in zip(obs, fitted)]
+    sse = sum(r * r for r in resid)
     dof = n - p
     sigma = math.sqrt(sse / dof) if dof > 0 else 0.0
-
-    def predict(t):
-        bx = basis(t)
-        yhat = sum(beta[i] * bx[i] for i in range(p))
-        q = sum(bx[a] * sum(XtXinv[a][c] * bx[c] for c in range(p)) for a in range(p))
-        se = sigma * math.sqrt(max(0.0, 1.0 + q))
-        return yhat, se
-
     t_last = obs[-1][0]
 
-    # Forecast curve + band for plotting (last reading -> +horizon).
+    # Residual AR(1) / Ornstein-Uhlenbeck structure.  Intraday temperature
+    # residuals are strongly autocorrelated, so the classic iid band is the wrong
+    # shape.  Estimate a lag-1 autocorrelation, turn it into a correlation time
+    # ``tau``, and carry the last residual forward: the band then starts narrow at
+    # the last reading and fans out to the residual spread, and the central line
+    # is persistence-corrected.  A non-positive autocorrelation collapses to the
+    # near-iid behaviour (tau small -> the fan-out term saturates immediately).
+    e_last = resid[-1]
+    num = sum(resid[i] * resid[i - 1] for i in range(1, n))
+    den = sum(resid[i - 1] ** 2 for i in range(1, n))
+    rho1 = num / den if den > 1e-9 else 0.0
+    rho1 = max(1e-3, min(0.999, rho1))
+    diffs = [obs[i][0] - obs[i - 1][0] for i in range(1, n)]
+    dt_med = sorted(diffs)[len(diffs) // 2] if diffs else 3600.0
+    tau = -dt_med / math.log(rho1)              # >0; small rho1 -> fast fan-out
+
+    def predict_mean(t):
+        bx = basis(t)
+        return sum(beta[i] * bx[i] for i in range(p)), bx
+
+    def se_at(t):
+        yhat, bx = predict_mean(t)
+        q = sum(bx[a] * sum(XtXinv[a][c] * bx[c] for c in range(p)) for a in range(p))
+        delta = max(0.0, t - t_last)
+        fan = 1.0 - math.exp(-2.0 * delta / tau)     # AR(1) residual fan-out
+        return yhat, sigma * math.sqrt(max(0.0, fan + q))
+
+    def center_at(t):
+        yhat, _ = predict_mean(t)
+        delta = t - t_last
+        corr = e_last * math.exp(-delta / tau) if delta >= 0 else 0.0
+        return yhat + corr                           # persistence-corrected mean
+
+    # Forecast curve + AR(1) band for plotting (last reading -> +horizon).
     steps = max(1, int(horizon_sec // step_sec))
     line, band = [], []
     for i in range(steps + 1):
         tt = t_last + horizon_sec * i / steps
-        yhat, se = predict(tt)
-        line.append([t0 + tt, round(yhat, 2)])
-        band.append([t0 + tt, round(yhat - Z95 * se, 2), round(yhat + Z95 * se, 2)])
+        c = center_at(tt)
+        _, se = se_at(tt)
+        line.append([t0 + tt, round(c, 2)])
+        band.append([t0 + tt, round(c - Z95 * se, 2), round(c + Z95 * se, 2)])
 
-    # Daily high = max of the fitted curve over the whole day so far + horizon.
+    # Daily high = max of the fitted mean curve over the whole day so far + horizon.
     gsteps = max(1, int((span + horizon_sec) // step_sec))
-    hi_v = hi_t = hi_se = None
+    hi_v = hi_t = None
     for i in range(gsteps + 1):
         tt = (span + horizon_sec) * i / gsteps
-        yhat, se = predict(tt)
+        yhat, _ = predict_mean(tt)
         if hi_v is None or yhat > hi_v:
-            hi_v, hi_t, hi_se = yhat, tt, se
+            hi_v, hi_t = yhat, tt
 
     obs_max = max(f for _, f in obs)
     if obs_max >= hi_v:                          # already peaked above the fit
         peak_rel = max(obs, key=lambda q: q[1])[0]
         predicted_high = obs_max
-        peak_se = predict(peak_rel)[1]
     else:
         peak_rel = hi_t
         predicted_high = hi_v
-        peak_se = hi_se
+    peak_se = se_at(peak_rel)[1]
+
+    # Daily-high distribution via running-max Monte-Carlo (the contracts settle on
+    # a binned integer max, which is an order statistic, not a Gaussian draw).
+    # Each path carries TWO sources of uncertainty: (a) a coherent draw of the fit
+    # coefficients β* ~ N(β, σ²(XᵀX)⁻¹) — the amplitude/phase uncertainty that
+    # dominates early in the day and shifts the whole afternoon together; and
+    # (b) the AR(1) residual noise on top.  We take max(running_max, peak) each
+    # path and round to integer °F; the max() lock collapses the spread to ~0 as
+    # the realised peak is approached.  Only runs when the caller passes the local
+    # day-end epoch (it knows each station's timezone).
+    high_dist = None
+    if day_end_epoch is not None:
+        sim_end = day_end_epoch - t0                  # to local midnight
+        if sim_end > t_last:
+            nsteps = max(1, min(160, int((sim_end - t_last) / SIM_STEP_SEC)))
+            dt = (sim_end - t_last) / nsteps
+            bvecs = [basis(t_last + dt * i) for i in range(1, nsteps + 1)]
+            L = _chol(XtXinv)                         # coeff-covariance factor / σ
+            rho = math.exp(-dt / tau)
+            sd_inn = sigma * math.sqrt(max(0.0, 1.0 - rho * rho))
+            counts = {}
+            for _ in range(n_sims):
+                z = [random.gauss(0.0, 1.0) for _ in range(p)]
+                bstar = [beta[a] + sigma * sum(L[a][k] * z[k] for k in range(a + 1))
+                         for a in range(p)]
+                e, pk = e_last, obs_max
+                for bv in bvecs:
+                    m = sum(bstar[a] * bv[a] for a in range(p))
+                    e = rho * e + random.gauss(0.0, sd_inn)
+                    v = m + e
+                    if v > pk:
+                        pk = v
+                k = int(round(pk))
+                counts[k] = counts.get(k, 0) + 1
+            inv = 1.0 / n_sims
+            high_dist = {k: round(c * inv, 4) for k, c in sorted(counts.items())}
 
     return {
         "predicted_high": round(predicted_high, 1),
@@ -139,6 +227,8 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC):
         "n": n,
         "model": f"harmonic-{p}",
         "sigma": round(sigma, 2),
+        "rho1": round(rho1, 3),
         "line": line,
         "band": band,
+        "high_dist": high_dist,
     }

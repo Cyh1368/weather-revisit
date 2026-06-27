@@ -540,7 +540,15 @@ def tick():
             continue
         cur_date = max(ds_all)                       # current measurement day
         day = ds_all[cur_date]
-        fc = fit_and_predict(day.get("temps", []))
+        # Local midnight ending the measurement day — bounds the running-max
+        # Monte-Carlo that builds the daily-high distribution.
+        hser = ICAO_TO_HIGH_SERIES.get(icao)
+        tz = SERIES[hser][1] if hser else next(
+            (v[1] for v in SERIES.values() if v[0] == icao), "UTC")
+        day_end_epoch = datetime.datetime.combine(
+            cur_date + datetime.timedelta(days=1), datetime.time(0, 0),
+            tzinfo=ZoneInfo(tz)).timestamp()
+        fc = fit_and_predict(day.get("temps", []), day_end_epoch=day_end_epoch)
         if fc is None:
             continue
         peak_utc = datetime.datetime.fromtimestamp(
@@ -557,10 +565,12 @@ def tick():
             "peak_reached": int(fc["peak_reached"]),
             "sigma_f": fc["sigma"],
         }
-        # Snapshot entry carries the curve/band too (for the chart overlay).
+        # Snapshot entry carries the curve/band + daily-high distribution too
+        # (for the chart overlay and the model-vs-market table).
         snap_forecasts[icao] = {**rec,
                                 "peak_time_epoch": fc["peak_time_epoch"],
-                                "line": fc["line"], "band": fc["band"]}
+                                "line": fc["line"], "band": fc["band"],
+                                "high_dist": fc.get("high_dist")}
         # Delta-logged: write only when the prediction changes (or heartbeat).
         fkey = (rec["predicted_high_f"], rec["high_ci95_f"],
                 rec["peak_time_utc"], rec["peak_reached"], rec["n_obs"])

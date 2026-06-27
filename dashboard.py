@@ -53,6 +53,10 @@ CITY = {
 }
 
 
+# Kalshi HIGH series ticker -> city name (reverse of ICAO_TO_SERIES via CITY).
+CITY_BY_SERIES = {ser: CITY.get(ic, ic) for ic, ser in ICAO_TO_SERIES.items()}
+
+
 def kalshi_url(series):
     """Public Kalshi page for a series ticker (e.g. KXHIGHNY)."""
     return f"https://kalshi.com/markets/{series.lower()}" if series else ""
@@ -101,7 +105,8 @@ HORIZON_SEC = 5 * 3600          # how far past the last reading every chart proj
 
 # ── SVG temperature chart ────────────────────────────────────────────────────
 def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
-                x_min=None, x_max=None, fc=None, now_ts=None):
+                x_min=None, x_max=None, fc=None, now_ts=None, settled_high=None,
+                data_age_sec=None):
     """Inline SVG: temp_f vs time with integer bin-cutoff lines.
 
     high_cuts : lower-edge integers of HIGH bins   -> reached when day_max >= c
@@ -132,6 +137,8 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         x1 = x0 + 1
 
     allv = ys + high_cuts + low_cuts + [day_max, day_min]
+    if settled_high is not None:
+        allv = allv + [settled_high]
     if fc_band:
         allv = allv + [b[1] for b in fc_band] + [b[2] for b in fc_band]
     lo = min(allv) - 2
@@ -184,9 +191,13 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     if x0 <= t_now <= x1:
         xo = px(t_now)
         obs_hm = datetime.datetime.fromtimestamp(t_now, datetime.timezone.utc).strftime("%H:%M")
-        age_min = round((now_ts - t_now) / 60) if now_ts is not None else None
-        stale = age_min is not None and age_min > 15
-        age_txt = f" · {age_min}m old" if age_min is not None else ""
+        if data_age_sec is not None:        # show data-refresh freshness, not obs-time age
+            age_sec = round(data_age_sec)
+            stale = age_sec > 30
+        else:
+            age_sec = round(now_ts - t_now) if now_ts is not None else None
+            stale = age_sec is not None and age_sec > 900
+        age_txt = f" · {age_sec}s old" if age_sec is not None else ""
         age_col = "#6e7681" if stale else "#c9d1d9"
         p.append(f'<line x1="{xo:.1f}" y1="{T}" x2="{xo:.1f}" y2="{T+ph}" '
                  f'stroke="#6e7681" stroke-width="1" stroke-dasharray="1 3" opacity="0.7"/>')
@@ -228,6 +239,14 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     if low_cuts:
         p.append(f'<line x1="{L}" y1="{py(day_min):.1f}" x2="{L+pw}" y2="{py(day_min):.1f}" '
                  f'stroke="#39c5cf" stroke-width="1" opacity="0.4"/>')
+
+    # settled daily HIGH (authoritative CLI / reconciled max) — bold green rule.
+    if settled_high is not None and lo <= settled_high <= hi:
+        ys_ = py(settled_high)
+        p.append(f'<line x1="{L}" y1="{ys_:.1f}" x2="{L+pw}" y2="{ys_:.1f}" '
+                 f'stroke="#3fb950" stroke-width="1.5" opacity="0.9"/>')
+        p.append(f'<text x="{L+pw+3}" y="{ys_-2:.1f}" fill="#3fb950" font-size="7.5" '
+                 f'font-family="monospace">settled {settled_high:g}°</text>')
 
     t_start = datetime.datetime.fromtimestamp(x0, datetime.timezone.utc).strftime("%H:%M")
     t_end = datetime.datetime.fromtimestamp(x1, datetime.timezone.utc).strftime("%H:%M")
@@ -300,12 +319,15 @@ def build_contracts(snap):
             "city": pr.get("series", "").replace("KXHIGH", "").replace("KXLOW", ""),
             "subtitle": pr.get("subtitle", ""),
             "is_low": int(to_num(pr.get("is_low")) or 0),
+            "floor_strike": to_num(pr.get("floor_strike")),
+            "cap_strike": to_num(pr.get("cap_strike")),
             "yes_bid": yb, "yes_ask": ya, "no_bid": nb, "no_ask": na,
             "favored": favored, "fav_ask": fav_ask, "fav_prob": fav_prob,
             "margin": margin,
             "volume": to_num(pr.get("volume_fp")),
             "oi": to_num(pr.get("open_interest_fp")),
             "last": to_num(pr.get("last_price_c")),
+            "event_date": pr.get("event_date", ""),
             "status": pr.get("status", ""), "result": pr.get("result", ""),
             # signal-derived (may be absent for non-cap contracts)
             "threshold": to_num(s.get("threshold")),
@@ -406,6 +428,137 @@ def build_charts(snap, date_str):
     return charts, metar_table
 
 
+def build_opportunities(snap, contracts, date_str):
+    """Surface HIGH contracts the forecast says are out of reach.
+
+    The 95% prediction band's highest point (top of the shaded region, often
+    larger than the central predicted-high and at a different time) is the upper
+    bound on where the day's max could plausibly land.  A HIGH bin whose *lower*
+    bound (floor_strike) sits at/above that band top should resolve NO — so any
+    non-trivial YES price on it is a potential mispricing worth a look.
+    """
+    forecasts = snap.get("forecasts", {}) or {}
+    # series ticker -> top of the 95% band (max upper-edge over the curve)
+    band_top = {}
+    for icao, f in forecasts.items():
+        ser = f.get("series") or ICAO_TO_SERIES.get(icao)
+        band = f.get("band") or []
+        if not ser or not band:
+            continue
+        try:
+            band_top[ser] = max(b[2] for b in band)
+        except (IndexError, TypeError, ValueError):
+            continue
+
+    opps = []
+    for c in contracts:
+        if c["is_low"]:                              # high-temp forecast only
+            continue
+        if c["event_date"] and c["event_date"] != date_str:
+            continue                                 # band only bounds today's max
+        ser = c["series"]
+        fb = band_top.get(ser)
+        fl = c["floor_strike"]
+        if fb is None or fl is None or fl < fb:
+            continue
+        # price = cost to take the favored (NO) side; YES ask is the mispricing.
+        opps.append({
+            "ticker": c["ticker"], "series": ser,
+            "city": CITY_BY_SERIES.get(ser, ser),
+            "kalshi_url": kalshi_url(ser),
+            "subtitle": c["subtitle"],
+            "floor_strike": fl, "cap_strike": c["cap_strike"],
+            "band_top_f": round(fb, 1),
+            "gap_f": round(fl - fb, 1),
+            "yes_bid": c["yes_bid"], "yes_ask": c["yes_ask"],
+            "no_bid": c["no_bid"], "no_ask": c["no_ask"],
+            "last": c["last"], "volume": c["volume"], "oi": c["oi"],
+        })
+    return opps
+
+
+def yes_prob(dist, floor, cap):
+    """Model P(YES) for a HIGH bin, summing the daily-high distribution.
+
+    Kalshi HIGH contracts come in three shapes, identified by which strike is set:
+      * both floor & cap  -> "F° to C°"      YES iff floor <= high <= cap
+      * cap only          -> "C-1° or below" YES iff high <= cap-1
+      * floor only        -> "F+1° or above" YES iff high >= floor+1
+    """
+    if floor is not None and cap is not None:
+        return sum(p for k, p in dist.items() if floor <= k <= cap)
+    if cap is not None:
+        return sum(p for k, p in dist.items() if k <= cap - 1)
+    if floor is not None:
+        return sum(p for k, p in dist.items() if k >= floor + 1)
+    return None
+
+
+def build_model_markets(snap):
+    """Per-city model-vs-market table for the daily-high bins.
+
+    For each station with a forecast distribution (``high_dist``), pair every
+    HIGH contract for the matching event date with: the market-implied prob
+    (YES mid), the model prob (from the running-max Monte-Carlo), and the edge
+    (model − market).  Grouped by city, one small table each.
+    """
+    fc = snap.get("forecasts", {}) or {}
+    info = {}
+    for icao, f in fc.items():
+        dist = f.get("high_dist")
+        ser = f.get("series")
+        if not dist or not ser:
+            continue
+        info[ser] = {
+            "dist": {int(k): v for k, v in dist.items()},
+            "city": CITY.get(icao, icao), "kalshi_url": kalshi_url(ser),
+            "event_date": f.get("event_date", ""),
+            "pred_hi": f.get("predicted_high_f"), "obs_max": f.get("day_max_f"),
+        }
+
+    by_ser = {}
+    for pr in snap.get("prices", []):
+        ser = pr.get("series", "")
+        if ser not in info:
+            continue
+        if int(to_num(pr.get("is_low")) or 0):
+            continue
+        if pr.get("event_date", "") != info[ser]["event_date"]:
+            continue
+        by_ser.setdefault(ser, []).append(pr)
+
+    out = []
+    for ser, prs in by_ser.items():
+        meta = info[ser]
+        dist = meta["dist"]
+        rows = []
+        for pr in prs:
+            floor, cap = to_int(pr.get("floor_strike")), to_int(pr.get("cap_strike"))
+            mp = yes_prob(dist, floor, cap)
+            if mp is None:
+                continue
+            yb, ya = to_num(pr.get("yes_bid_c")), to_num(pr.get("yes_ask_c"))
+            kp = ((yb + ya) / 200.0) if (yb is not None and ya is not None) else None
+            rows.append({
+                "subtitle": pr.get("subtitle", ""),
+                "sort": floor if floor is not None
+                else (cap - 1 if cap is not None else -999),
+                "kalshi_p": kp, "model_p": round(mp, 4),
+                "misprice": round(mp - kp, 4) if kp is not None else None,
+                "yes_bid": yb, "yes_ask": ya,
+                "ticker": pr.get("ticker", ""),
+                "volume": to_num(pr.get("volume_fp")),
+            })
+        rows.sort(key=lambda r: r["sort"])
+        out.append({
+            "series": ser, "city": meta["city"], "kalshi_url": meta["kalshi_url"],
+            "event_date": meta["event_date"], "pred_hi": meta["pred_hi"],
+            "obs_max": meta["obs_max"], "rows": rows,
+        })
+    out.sort(key=lambda g: g["city"])
+    return out
+
+
 @app.route("/api/data")
 def api_data():
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -423,6 +576,8 @@ def api_data():
 
     contracts = build_contracts(snap)
     charts, metar_table = build_charts(snap, date_str)
+    opportunities = build_opportunities(snap, contracts, date_str)
+    model_markets = build_model_markets(snap)
     n_signals = sum(1 for c in contracts if c["trade_signal"] == 1)
 
     # Latest-observation age per station (minutes), from the METAR table.
@@ -457,6 +612,8 @@ def api_data():
         "charts": charts,
         "contracts": contracts,
         "forecasts": forecasts,
+        "opportunities": opportunities,
+        "model_markets": model_markets,
         "n_contracts": len(contracts),
         "n_signals": n_signals,
     })
@@ -487,13 +644,21 @@ HTML = """<!DOCTYPE html>
   tr:hover td { background:#161b22; }
   tr.signal td { background:#16261a; }
   tr.locked td { opacity:0.55; }
+  .mm-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(270px,1fr)); gap:10px; }
+  .mm-card { border:1px solid #21262d; border-radius:6px; padding:6px 9px; background:#0b0f14; }
+  .mm-h { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:2px; }
+  .mm-h a { color:#fff; text-decoration:none; } .mm-h a:hover { text-decoration:underline; }
+  table.mm-t { margin-top:2px; font-size:0.82em; }
+  table.mm-t th { padding:2px 6px; } table.mm-t td { padding:2px 6px; }
+  table.mm-t tr.mm-buy td  { background:#10301c; color:#3fb950; font-weight:bold; }
+  table.mm-t tr.mm-sell td { background:#3a1418; color:#f85149; font-weight:bold; }
   .pill { padding:1px 7px; border-radius:9px; font-size:0.9em; background:#1c3a22; color:#3fb950; }
   .controls { margin:6px 0; font-size:0.85em; color:#8b949e; }
   select, input { background:#161b22; color:#c9d1d9; border:1px solid #30363d; border-radius:4px;
                   padding:3px 6px; font-family:monospace; }
   .stale { color:#f85149; font-weight:bold; }
-  #ftable td a { color:#fff; text-decoration:none; }
-  #ftable td a:hover { color:#fff; text-decoration:underline; }
+  #ftable td a, #otable td a { color:#fff; text-decoration:none; }
+  #ftable td a:hover, #otable td a:hover { color:#fff; text-decoration:underline; }
 </style>
 </head>
 <body>
@@ -514,6 +679,14 @@ HTML = """<!DOCTYPE html>
   <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
 
+<h2>Model vs market — daily-high bins <span class="dim" id="mm-meta"></span></h2>
+<p class="legend">Per city, each Kalshi daily-high bin with the <b>market-implied probability</b>
+  (YES mid), our <b>model probability</b> from the running-max Monte-Carlo, and the
+  <b>edge</b> = model − market (percentage points). Rows are highlighted when |edge| ≥ 8 pts:
+  <span class="yes">green = model says YES underpriced</span> (buy YES),
+  <span class="no">red = overpriced</span> (buy NO). Click a city for its Kalshi market.</p>
+<div id="mm" class="mm-grid"></div>
+
 <h2>Live temperature charts</h2>
 <p class="legend">
   <b style="color:#58a6ff">━ temp °F</b> &nbsp;|&nbsp;
@@ -526,6 +699,20 @@ HTML = """<!DOCTYPE html>
   <b style="color:#6e7681">┊ last obs</b> &nbsp; <b style="color:#c9d1d9">┊ now</b> (obs is often minutes stale)
 </p>
 <div class="chart-grid" id="charts"></div>
+
+<h2>Potential opportunities <span class="dim" id="opp-meta"></span></h2>
+<p class="legend">HIGH bins whose <b>lower bound (floor strike) ≥ the top of the forecast's
+  95% shaded band</b> — the forecast says the day's max should fall short, so these
+  ought to resolve NO and any meaningful YES price is a candidate mispricing.
+  Click a column to sort (▲ asc / ▼ desc); click a city to open its Kalshi market.</p>
+<table id="otable"><thead><tr>
+  <th class="txt" data-k="city">City</th><th class="txt" data-k="subtitle">Bin</th>
+  <th data-k="floor_strike">Floor °F</th><th data-k="band_top_f">Band top °F</th>
+  <th data-k="gap_f">Gap °F</th>
+  <th data-k="yes_bid">YES bid</th><th data-k="yes_ask">YES ask</th>
+  <th data-k="no_bid">NO bid</th><th data-k="no_ask">NO ask</th>
+  <th data-k="last">Last</th><th data-k="volume">Vol</th>
+</tr></thead><tbody></tbody></table>
 
 <h2>Latest METAR <span class="dim" id="metar-meta"></span></h2>
 <table id="mtable"><thead><tr>
@@ -609,6 +796,83 @@ function renderForecasts(){
   syncSelAll();
   document.getElementById('fcast-meta').textContent = `— ${rows.length} stations`;
 }
+// Opportunities table — sortable; default sort by YES ask (price), ascending.
+let oppSort = JSON.parse(localStorage.getItem('oppSort')||'{"k":"yes_ask","dir":1}');
+function setOppSort(k){
+  if(oppSort.k===k) oppSort.dir*=-1; else oppSort={k,dir:1};
+  localStorage.setItem('oppSort', JSON.stringify(oppSort));
+  renderOpps();
+}
+document.querySelectorAll('#otable th').forEach(th=>{
+  th.style.cursor='pointer';
+  th.onclick=()=>setOppSort(th.dataset.k);
+});
+function renderOpps(){
+  const rows=(DATA.opportunities||[]).slice();
+  const {k,dir}=oppSort;
+  rows.sort((a,b)=>{
+    let x=a[k], y=b[k];
+    if(typeof x==='string'||typeof y==='string'){
+      x=(x??'').toString(); y=(y??'').toString();
+      return dir*x.localeCompare(y);
+    }
+    if(x==null) return 1; if(y==null) return -1;   // nulls last
+    return dir*(x-y);
+  });
+  document.querySelectorAll('#otable th').forEach(th=>{
+    th.classList.toggle('active', th.dataset.k===k);
+    th.textContent=th.textContent.replace(/[ ▲▼]+$/,'')+(th.dataset.k===k?(dir>0?' ▲':' ▼'):'');
+  });
+  const fmt=v=>v==null?'':(Number.isInteger(v)?v:v.toFixed(1));
+  const c=v=>v==null?'—':v;
+  const tb=document.querySelector('#otable tbody');
+  tb.innerHTML = rows.length ? rows.map(o=>{
+    const name=o.kalshi_url
+      ? `<a href="${o.kalshi_url}" target="_blank" rel="noopener">${o.city}</a>` : o.city;
+    return `<tr><td class="txt"><b>${name}</b></td>`
+      + `<td class="txt dim">${o.subtitle||''}</td>`
+      + `<td>${fmt(o.floor_strike)}</td><td class="dim">${fmt(o.band_top_f)}</td>`
+      + `<td class="yes">+${fmt(o.gap_f)}</td>`
+      + `<td>${c(o.yes_bid)}</td><td style="color:#f0883e"><b>${c(o.yes_ask)}</b></td>`
+      + `<td>${c(o.no_bid)}</td><td>${c(o.no_ask)}</td>`
+      + `<td class="dim">${c(o.last)}</td><td class="dim">${o.volume==null?'':o.volume}</td></tr>`;
+  }).join('') : '<tr><td colspan="11" class="dim">No opportunities — every HIGH bin sits within the forecast band.</td></tr>';
+  document.getElementById('opp-meta').textContent=`— ${rows.length} contracts`;
+}
+// Model-vs-market: one small table per city, edge-highlighted.
+const MM_THRESH = 0.08;   // |model − market| to flag a row (probability units)
+function renderModelMarkets(){
+  const groups = DATA.model_markets || [];
+  const host = document.getElementById('mm');
+  if(!groups.length){ host.innerHTML='<p class="dim">No model distributions yet — '
+    + 'stations need ≥6 observations today.</p>';
+    document.getElementById('mm-meta').textContent=''; return; }
+  const pct = v => v==null ? '—' : (100*v).toFixed(0)+'%';
+  host.innerHTML = groups.map(g=>{
+    const rows = g.rows.map(r=>{
+      let edge='—', cls='';
+      if(r.misprice!=null){
+        const e = 100*r.misprice;
+        edge = (e>0?'+':'')+e.toFixed(0);
+        if(Math.abs(r.misprice)>=MM_THRESH) cls = r.misprice>0 ? 'mm-buy' : 'mm-sell';
+      }
+      return `<tr class="${cls}"><td class="txt">${r.subtitle||''}</td>`
+        + `<td>${pct(r.kalshi_p)}</td><td>${pct(r.model_p)}</td><td>${edge}</td></tr>`;
+    }).join('');
+    const name = g.kalshi_url
+      ? `<a href="${g.kalshi_url}" target="_blank" rel="noopener">${g.city}</a>` : g.city;
+    const om = g.obs_max==null ? '' : `max ${g.obs_max}°`;
+    const ph = g.pred_hi==null ? '' : ` · pred ${g.pred_hi.toFixed(0)}°`;
+    return `<div class="mm-card"><div class="mm-h"><b>${name}</b>`
+      + `<span class="dim">${om}${ph}</span></div>`
+      + `<table class="mm-t"><thead><tr><th class="txt">Bin</th><th>Kalshi</th>`
+      + `<th>Model</th><th>Edge</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }).join('');
+  const flagged = groups.reduce((n,g)=>n
+    + g.rows.filter(r=>r.misprice!=null && Math.abs(r.misprice)>=MM_THRESH).length, 0);
+  document.getElementById('mm-meta').textContent =
+    `— ${groups.length} cities, ${flagged} flagged`;
+}
 function renderMetar(){
   const tb = document.querySelector('#mtable tbody');
   tb.innerHTML = (DATA.metar||[]).map(m=>{
@@ -625,12 +889,13 @@ async function refresh(){
   try {
     const r = await fetch('/api/data', {cache:'no-store'});
     DATA = await r.json();
-    renderMeta(); renderForecasts(); renderCharts(); renderMetar();
+    renderMeta(); renderForecasts(); renderModelMarkets();
+    renderCharts(); renderOpps(); renderMetar();
   } catch(e){ document.getElementById('status').innerHTML='<span class="stale">fetch error</span>'; }
 }
 
 refresh();
-setInterval(refresh, 15000);
+setInterval(refresh, 10000);
 </script>
 </body>
 </html>"""
