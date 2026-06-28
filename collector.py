@@ -292,6 +292,29 @@ def update_station(icao, ts_utc_str):
         except Exception as e:
             print(f"  [{icao}] AW backfill failed: {e}", flush=True)
 
+    # 2b) 6-hour-max backfill, run ONCE per station independently of _day_state.
+    # _day_state is usually pre-seeded from the METAR CSV (which has no 1xxxx group),
+    # so the block above is skipped on a normal restart and would never populate the
+    # synoptic maxes; this guarded fetch makes the floor available immediately rather
+    # than only after the next 00/06/12/18Z reading.
+    if icao not in _six_state:
+        _six_state[icao] = {}
+        try:
+            for o in fetch_metar_history(icao, hours=20):
+                ts_epoch = o.get("obsTime")
+                if ts_epoch is None:
+                    continue
+                six_c = parse_6h_max_c(o.get("rawOb", ""))
+                if six_c is None:
+                    continue
+                for tz_name in set(v[1] for v in SERIES.values() if v[0] == icao):
+                    d = datetime.datetime.fromtimestamp(ts_epoch, tz=ZoneInfo(tz_name)).date()
+                    cur6 = _six_state[icao].get(d)
+                    _six_state[icao][d] = six_c if cur6 is None else max(cur6, six_c)
+                    break
+        except Exception as e:
+            print(f"  [{icao}] 6h-max backfill failed: {e}", flush=True)
+
     # 3) Inject current reading into day state (keyed by all relevant local dates)
     added_to_dates = set()
     cur_dt_utc = datetime.datetime.fromisoformat(obs_ts)
