@@ -24,7 +24,7 @@ import csv, os, json, time, datetime, threading
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
-from flask import Flask, jsonify, render_template_string
+from flask import Flask, jsonify, render_template_string, request
 
 import dashboard as dash
 import forecast
@@ -53,6 +53,9 @@ MADIS_HW_F = 0.9            # MADIS 5-min is whole-°C: ±0.9°F measurement ban
 METAR_HW_F = 0.5
 FORECAST_START_HOUR = 6      # don't forecast/signal a new day before 6am wall-clock local
 PEAK_SEARCH_END_HOUR = 18    # search the daily-high peak out to 6pm local (the cap)
+DEFAULT_FIT_START_HOUR = 8   # default fit-window start (local): the stable zone — drops the
+                             # flat overnight plateau and clears the ~05:30-06:30 dawn-edge
+                             # instability (see fit-window start-time study). User can drag earlier.
 WX_MAX_AGE_S = 75 * 60       # ignore present-weather older than this (stale rain)
 # Wall-clock (DST-aware) timezone per station, used ONLY for the 6am wake-up gate.
 # Day BOUNDARIES still use the LST standard offset (settlement-correct); but the
@@ -437,7 +440,13 @@ def load_snapshot():
 
 
 # ── assemble the API payload ─────────────────────────────────────────────────
-def build_payload():
+def build_payload(windows=None):
+    """``windows`` maps icao -> (from_hour, to_hour) in LOCAL time (each 0-23 or None),
+    restricting which observations that station's fit / Monte-Carlo / predicted high
+    use — letting the user drop the stale flat overnight plateau that drags the diurnal
+    fit (and can make it read 'already peaked').  It does NOT change the plotted 5-min
+    line, the running max, or signals' settlement data — only what the forecast fits."""
+    windows = windows or {}
     now = datetime.datetime.now(UTC)
     now_ts = now.timestamp()
     with LOCK:
@@ -498,6 +507,8 @@ def build_payload():
     gx1 = (max(last) + dash.HORIZON_SEC) if last else None
 
     charts, metar_table, fc_map, forecasts = [], [], {}, []
+    tzoff_s = {}
+    fit_default_lo = {}                  # per-station default left edge (8am local, epoch)
     for ic in sorted(merged):
         pts = [(datetime.datetime.fromtimestamp(ts, UTC), v) for ts, v in merged[ic]]
         obs = [(ts, v) for ts, v in merged[ic]]
@@ -521,6 +532,7 @@ def build_payload():
         # noisy forecast (and no signal built from it) appears overnight.  Use the
         # DST-aware wall clock (the ramp follows the sun), not the LST offset.
         local_now = now.astimezone(ZoneInfo(ICAO_TO_TZ.get(ic, "UTC")))
+        tzoff_s[ic] = local_now.utcoffset().total_seconds()   # DST-aware, for bar labels
         awake = local_now.hour >= FORECAST_START_HOUR
         # Cap the daily-high peak search at 6pm local (the high is essentially always
         # in by then) so the predicted high is found at the real afternoon turnover,
@@ -534,6 +546,19 @@ def build_payload():
         fit_hw = [MADIS_HW_F] * len(fit_pts)
         for ep, v in sorted(metar_raw.get(ic, {}).items()):
             fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
+        # Fit window (absolute epochs).  Default left edge = 8am local (the stable zone);
+        # the user can override per station by dragging the bar.  Right edge open = now.
+        # Trims the flat overnight plateau / dawn-edge that destabilise the fit.
+        default_lo = local_now.replace(hour=DEFAULT_FIT_START_HOUR, minute=0,
+                                       second=0, microsecond=0).timestamp()
+        fit_default_lo[ic] = default_lo
+        win_lo, win_hi = windows[ic] if ic in windows else (default_lo, None)
+        if win_lo is not None or win_hi is not None:
+            lo = win_lo if win_lo is not None else float("-inf")
+            hi = win_hi if win_hi is not None else float("inf")
+            kept = [(pt, hw) for pt, hw in zip(fit_pts, fit_hw) if lo <= pt[0] <= hi]
+            fit_pts = [pt for pt, _ in kept]
+            fit_hw = [hw for _, hw in kept]
         # Weather-aware forecast (Levers 1 & 2): cap the remaining afternoon rise and
         # widen the band when it is actively raining/foggy.  Only apply a FRESH wx
         # reading (within WX_MAX_AGE_S) — stale rain that has since stopped must not
@@ -624,6 +649,9 @@ def build_payload():
         "prices_age_sec": prices_age,                                # Kalshi quote age
         "n_stations": len(merged),
         "tz": {ic: asos_temp.ICAO_TO_LST_OFFSET.get(ic, 0) for ic in merged},  # LST offset, for grouping
+        "tzoff_s": tzoff_s,                  # DST-aware UTC offset (s) per station, for fit-bar labels
+        "gx0": gx0, "gx1": gx1, "now_ts": now_ts,   # shared chart x-range + now, for fit-bar alignment
+        "fit_default_lo": fit_default_lo,            # default bar left edge (8am local) per station
         "errors": errors,
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
         "contracts": contracts, "opportunities": opportunities,
@@ -635,7 +663,21 @@ def build_payload():
 
 @app.route("/api/data")
 def api_data():
-    return jsonify(build_payload())
+    # ?win=KDCA:<from_ep>-<to_ep>,...  per-station fit window in absolute unix epochs
+    # (blank bound = open).  Epochs are positive so the single '-' separator is safe.
+    def _ep(x):
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return None
+    windows = {}
+    for part in request.args.get("win", "").split(","):
+        if ":" not in part:
+            continue
+        ic, rng = part.split(":", 1)
+        a, _, b = rng.partition("-")
+        windows[ic] = (_ep(a), _ep(b))
+    return jsonify(build_payload(windows=windows))
 
 
 HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (5-min)</title>
@@ -673,6 +715,20 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
             border-bottom:1px solid #161b22;padding-bottom:10px;margin-bottom:8px}
   .loc-chart{flex:0 0 440px}.loc-chart svg{width:100%;height:auto}
   .loc-mm{flex:1 1 auto;min-width:170px}
+  /* per-station fit-window range bar (dual thumb over local hours 0-24) */
+  .fitbar{position:relative;height:26px;width:342px;margin:1px 0 0 38px}
+  .fitbar .fb-track{position:absolute;left:0;right:0;top:8px;height:4px;background:#21262d;border-radius:2px}
+  .fitbar .fb-fill{position:absolute;top:8px;height:4px;background:#1f6feb;border-radius:2px}
+  .fitbar .fb-now{position:absolute;top:4px;height:12px;width:1px;background:#8b949e;opacity:0.8}
+  /* width/left compensate for the browser thumb inset so thumb centres span [0,100%] */
+  .fitbar input[type=range]{position:absolute;left:-5px;top:2px;width:calc(100% + 10px);
+    height:16px;margin:0;-webkit-appearance:none;appearance:none;background:transparent;pointer-events:none}
+  .fitbar input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;pointer-events:auto;
+    width:10px;height:16px;border-radius:2px;background:#58a6ff;border:1px solid #0d1117;cursor:ew-resize}
+  .fitbar input[type=range]::-moz-range-thumb{pointer-events:auto;width:10px;height:16px;
+    border:1px solid #0d1117;border-radius:2px;background:#58a6ff;cursor:ew-resize}
+  .fitbar .fb-lab{position:absolute;top:13px;left:0;width:100%;text-align:center;
+    font-size:8px;color:#8b949e;font-family:monospace}
   table.mm-t td.txt{white-space:normal}
   table.mm-t td.txt a{color:#fff;text-decoration:none}
   /* bins ruled out by the 6-hour-max floor: struck through + greyed, never flagged */
@@ -688,6 +744,11 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <h1>Weather Live <span class="dim" style="font-size:0.6em">MADIS HF-ASOS 5-min</span></h1>
   <span class="dim" id="status">loading…</span>
 </div>
+<p class="legend">Drag the <b>fit window</b> bar under each chart (local time) to set which
+  observations that station's forecast fit, daily-high simulation &amp; predicted high
+  use — independently per station.  The plotted line, running max &amp; signals are
+  unaffected.  Trim the flat overnight data that can make the fit read
+  &ldquo;already peaked.&rdquo;</p>
 
 <h2>6-hour max <span class="dim" id="six-meta"></span></h2>
 <p class="legend">Settlement-grade continuous maxima from the METAR <b>1xxxx</b> remark (0.1°C,
@@ -886,7 +947,8 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag){
     right=`<div class="mm-h"><b>${cityByIcao[c.icao]||c.icao}</b></div>`
       +`<p class="dim">No daily-high bins yet (needs ≥6 obs &amp; open contracts).</p>`;
   }
-  return `<div class="loc-cell" id="loc-${c.icao}"><div class="loc-chart">${c.svg}</div>`
+  return `<div class="loc-cell" id="loc-${c.icao}"><div class="loc-chart">${c.svg}`
+    +fitBarHTML(c.icao)+`</div>`
     +`<div class="loc-mm">${right}</div></div>`;
 }
 // click a surfaced-opportunity location -> select (if hidden) and scroll to its cell
@@ -943,12 +1005,71 @@ function renderMetar(){
     +`<td class="dim">${m.n_obs??''}</td></tr>`).join('');
   $('metar-meta').textContent=`— ${(DATA.metar||[]).length} stations`;
 }
+// ── per-station fit-window bars, aligned to the chart's [gx0,gx1] x-range ──
+// Window stored as absolute epochs: lo (null=open/start), hi (null=now/live).  Thumbs
+// map linearly over [gx0,gx1] exactly like the chart's x-axis, so they line up pixel
+// for pixel.  Thumbs are capped at "now" (no future data), and the default right thumb
+// sits on the now line.
+const winState={};
+function winOf(ic){ return winState[ic]||(winState[ic]={lo:null,hi:null}); }
+function gxr(){ const a=DATA.gx0,b=DATA.gx1; return (a!=null&&b!=null&&b>a)?[a,b]:null; }
+function frac(ep){ const r=gxr(); return r?Math.max(0,Math.min(1,(ep-r[0])/(r[1]-r[0]))):0; }
+function epAt(f){ const r=gxr(); return r?r[0]+f*(r[1]-r[0]):0; }
+function hhmm(ep,ic){
+  const off=(DATA.tzoff_s&&DATA.tzoff_s[ic])||0, d=new Date((ep+off)*1000);
+  let h=d.getUTCHours(),m=d.getUTCMinutes(),ap=h<12?'am':'pm',h12=(h%12)||12;
+  return h12+(m?':'+String(m).padStart(2,'0'):'')+ap;
+}
+function defLo(ic){ const m=DATA.fit_default_lo; return (m&&m[ic]!=null)?m[ic]:DATA.gx0; }
+function fitBarHTML(ic){
+  const r=gxr(); if(!r) return '';
+  const w=winOf(ic), now=DATA.now_ts, nowF=frac(now);
+  const loEp=w.lo!=null?w.lo:defLo(ic);        // default left edge = 8am local (stable zone)
+  const loF=frac(loEp), hiF=w.hi!=null?frac(w.hi):nowF;
+  return `<div class="fitbar" data-ic="${ic}" title="drag to set this station's fit window">`
+    +`<div class="fb-track"></div>`
+    +`<div class="fb-fill" style="left:${loF*100}%;width:${(hiF-loF)*100}%"></div>`
+    +`<div class="fb-now" style="left:${nowF*100}%"></div>`
+    +`<input type="range" class="fb-lo" min="0" max="1000" step="1" value="${Math.round(loF*1000)}">`
+    +`<input type="range" class="fb-hi" min="0" max="1000" step="1" value="${Math.round(hiF*1000)}">`
+    +`<div class="fb-lab">fit ${hhmm(loEp,ic)}–${w.hi!=null?hhmm(w.hi,ic):'now'}</div></div>`;
+}
+function winParam(){
+  return Object.keys(winState).filter(ic=>{const w=winState[ic];return w.lo!=null||w.hi!=null;})
+    .map(ic=>{const w=winState[ic];
+      return `${ic}:${w.lo!=null?Math.round(w.lo):''}-${w.hi!=null?Math.round(w.hi):''}`;}).join(',');
+}
+let _dragging=false;
+$('loc-rows').addEventListener('input',e=>{
+  const inp=e.target; if(!inp.classList||!(inp.classList.contains('fb-lo')||inp.classList.contains('fb-hi')))return;
+  const bar=inp.closest('.fitbar'); if(!bar)return; const ic=bar.dataset.ic, w=winOf(ic);
+  const loEl=bar.querySelector('.fb-lo'), hiEl=bar.querySelector('.fb-hi');
+  const nowV=Math.round(frac(DATA.now_ts)*1000);
+  let loV=+loEl.value, hiV=+hiEl.value;
+  if(loV>nowV) loV=nowV;                       // can't start in the future
+  if(hiV>nowV) hiV=nowV;                        // can't include the future (cap at now)
+  if(loV>hiV){ if(inp.classList.contains('fb-lo')) hiV=loV; else loV=hiV; }
+  loEl.value=loV; hiEl.value=hiV;
+  w.lo = epAt(loV/1000);                         // always explicit once dragged (far left = all data)
+  w.hi = hiV>=nowV ? null : epAt(hiV/1000);      // at/right of now = live (open)
+  const fill=bar.querySelector('.fb-fill');
+  fill.style.left=(loV/10)+'%'; fill.style.width=((hiV-loV)/10)+'%';
+  bar.querySelector('.fb-lab').textContent='fit '+hhmm(w.lo,ic)+'–'+(w.hi!=null?hhmm(w.hi,ic):'now');
+});
+$('loc-rows').addEventListener('change',e=>{
+  const inp=e.target; if(inp.classList&&(inp.classList.contains('fb-lo')||inp.classList.contains('fb-hi'))) refresh();
+});
+$('loc-rows').addEventListener('pointerdown',e=>{ if(e.target.closest&&e.target.closest('.fitbar'))_dragging=true; });
+window.addEventListener('pointerup',()=>{ _dragging=false; });
 async function refresh(){
-  try{ const r=await fetch('/api/data',{cache:'no-store'}); DATA=await r.json();
+  try{
+    const w=winParam();
+    const r=await fetch('/api/data'+(w?'?win='+encodeURIComponent(w):''),{cache:'no-store'});
+    DATA=await r.json();
     renderStatus();renderSixmax();renderForecasts();renderSurfaced();renderLocations();renderOpps();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
 }
-refresh(); setInterval(refresh,30000);
+refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 </script></body></html>"""
 
 
