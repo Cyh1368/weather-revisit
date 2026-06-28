@@ -53,6 +53,7 @@ MADIS_HW_F = 0.9            # MADIS 5-min is whole-°C: ±0.9°F measurement ban
 METAR_HW_F = 0.5
 FORECAST_START_HOUR = 6      # don't forecast/signal a new day before 6am wall-clock local
 PEAK_SEARCH_END_HOUR = 18    # search the daily-high peak out to 6pm local (the cap)
+WX_MAX_AGE_S = 75 * 60       # ignore present-weather older than this (stale rain)
 # Wall-clock (DST-aware) timezone per station, used ONLY for the 6am wake-up gate.
 # Day BOUNDARIES still use the LST standard offset (settlement-correct); but the
 # "morning ramp has begun" check follows the sun, i.e. real local time — so in summer
@@ -63,6 +64,10 @@ _OFFSET_TO_TZ = {-5: "America/New_York", -6: "America/Chicago",
 ICAO_TO_TZ = {ic: ("America/Phoenix" if ic == "KPHX"
                    else _OFFSET_TO_TZ.get(off, "UTC"))
               for ic, off in asos_temp.ICAO_TO_LST_OFFSET.items()}
+# Short symbol for chart x-axis labels, by LST offset (KPHX is Mountain).
+_OFFSET_TO_TZLABEL = {-5: "ET", -6: "CT", -7: "MT", -8: "PT"}
+ICAO_TO_TZLABEL = {ic: _OFFSET_TO_TZLABEL.get(off, "Z")
+                   for ic, off in asos_temp.ICAO_TO_LST_OFFSET.items()}
 
 UTC = datetime.timezone.utc
 
@@ -81,6 +86,7 @@ STATE = {
     "raw": {ic: {} for ic in STATIONS},   # ic -> {minute_epoch: temp_f}  (MADIS 5-min)
     "metar": {ic: {} for ic in STATIONS}, # ic -> {obs_epoch: temp_f}     (official hourly)
     "sixmax": {ic: {} for ic in STATIONS},# ic -> {obs_epoch: six_c}      (6-hour max, 0.1°C)
+    "wx": {},                              # ic -> {wx, precip_in, visib, ts} (present weather)
     "prices": [],                          # live Kalshi price rows (snapshot-shaped)
     "last_madis": None,                    # epoch of last successful MADIS refresh
     "last_metar": None,                    # epoch of last successful METAR refresh
@@ -243,6 +249,15 @@ def refresh_metar():
                     STATE["metar"][ic][ep] = f
         STATE["last_metar"] = time.time()
         STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("metar")]
+    # present-weather (rain/snow/TS) for the per-chart precipitation indicator
+    try:
+        wx = fetch_metar.fetch_wx(STATIONS)
+        with LOCK:
+            STATE["wx"] = wx
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("wx")] \
+                              + [f"wx: {e}"]
     return True
 
 
@@ -430,6 +445,7 @@ def build_payload():
         raw = {ic: dict(slots) for ic, slots in STATE["raw"].items()}
         metar_raw = {ic: dict(slots) for ic, slots in STATE["metar"].items()}
         six_raw = {ic: dict(slots) for ic, slots in STATE["sixmax"].items()}
+        wx_raw = dict(STATE["wx"])
         live_prices = list(STATE["prices"])
         last_madis = STATE["last_madis"]
         last_sixmax = STATE["last_sixmax"]
@@ -518,20 +534,36 @@ def build_payload():
         fit_hw = [MADIS_HW_F] * len(fit_pts)
         for ep, v in sorted(metar_raw.get(ic, {}).items()):
             fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
+        # Weather-aware forecast (Levers 1 & 2): cap the remaining afternoon rise and
+        # widen the band when it is actively raining/foggy.  Only apply a FRESH wx
+        # reading (within WX_MAX_AGE_S) — stale rain that has since stopped must not
+        # keep suppressing a clearing afternoon.
+        wx_now = wx_raw.get(ic)
+        wx_state = None
+        if wx_now and now_ts - wx_now.get("ts", 0) <= WX_MAX_AGE_S:
+            t_f, td_f = wx_now.get("temp"), wx_now.get("dewp")
+            spread = (t_f - td_f) if isinstance(t_f, (int, float)) \
+                and isinstance(td_f, (int, float)) else None
+            wx_state = fetch_metar.classify_wx(
+                wx_now.get("wx"), wx_now.get("precip_in"), wx_now.get("visib"),
+                spread=spread)
         r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
-                                      halfwidths=fit_hw, peak_end_epoch=peak_end_epoch)
+                                      halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
+                                      wx_state=wx_state)
              if awake and len(fit_pts) >= 6 else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
             fc = {"series": hser or "", "line": r["line"], "band": r["band"],
                   "peak_time_epoch": r["peak_time_epoch"],
-                  "predicted_high_f": r["predicted_high"]}
+                  "predicted_high_f": r["predicted_high"],
+                  "wx_adj": r.get("wx_adj")}
             fc_map[ic] = {**fc, "day_max_f": round(dmax, 1),
                           "high_ci95_f": r["high_ci95"],
                           "peak_time_utc": pk.isoformat(),
                           "peak_reached": int(r["peak_reached"]),
                           "n_obs": r["n"], "model": r["model"],
                           "high_dist": r.get("high_dist"),
+                          "wx_adj": r.get("wx_adj"),
                           "event_date": d_lst.isoformat()}
 
         obs_age = round(now_ts - obs[-1][0])   # time since last MADIS observation
@@ -540,7 +572,10 @@ def build_payload():
                        "svg": dash.build_chart(ic, pts, high_cuts, low_cuts, dmax, dmin,
                                                x_min=gx0, x_max=gx1, fc=fc,
                                                now_ts=now_ts, data_age_sec=obs_age,
-                                               hourly_points=hourly)})
+                                               hourly_points=hourly,
+                                               tz=ZoneInfo(ICAO_TO_TZ.get(ic, "UTC")),
+                                               tz_label=ICAO_TO_TZLABEL.get(ic, "Z"),
+                                               wx=wx_raw.get(ic))})
         last_dt = pts[-1][0]
         metar_table.append({
             "icao": ic, "city": dash.CITY.get(ic, ic),

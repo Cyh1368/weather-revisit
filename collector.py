@@ -17,7 +17,7 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kalshi_auth import Kalshi
 from forecast import fit_and_predict
-from fetch_metar import parse_6h_max_c
+from fetch_metar import parse_6h_max_c, classify_wx, wx_from_raw, dewp_f_from_raw
 
 # ── Config ────────────────────────────────────────────────────────────────────
 HERE   = os.path.dirname(os.path.abspath(__file__))
@@ -199,6 +199,9 @@ def fetch_metar_history(icao, hours=3):
 # { icao -> { date -> {"temps": [(obs_ts, F)], "max": int, "min": int} } }
 _day_state = {}
 _last_obs_ts = {}   # icao -> last obs_ts_utc seen (to detect new readings)
+# icao -> {"wx", "visib", "ts"} present weather parsed from the latest raw METAR,
+# used to make the daily-high forecast weather-aware (Levers 1 & 2).
+_last_wx = {}
 # 6-hour-max (settlement-grade continuous max, 0.1°C) from the METAR 1xxxx group,
 # reported at synoptic hours.  { icao -> { date -> max six_c } }.  Today's max is a
 # hard floor on the daily high used to rule out impossible Kalshi bins.
@@ -265,6 +268,14 @@ def update_station(icao, ts_utc_str):
 
     obs_ts = cur["obs_ts_utc"]
     temp_f = cur["temp_f"]
+
+    # Present weather (rain/fog) + dewpoint for the weather-aware forecast — parsed
+    # straight from the raw METAR body the NWS .TXT already gave us (no extra fetch).
+    # temp_f and dewp form the dewpoint depression T−Td (the recovery sensor).
+    _wx_str, _visib = wx_from_raw(cur.get("raw", ""))
+    _dewp_f = dewp_f_from_raw(cur.get("raw", ""))
+    _last_wx[icao] = {"wx": _wx_str, "visib": _visib, "temp": temp_f, "dewp": _dewp_f,
+                      "ts": datetime.datetime.fromisoformat(obs_ts).timestamp()}
 
     # 2) Backfill from AviationWeather to build today's running max/min accurately
     if icao not in _day_state:
@@ -583,7 +594,17 @@ def tick():
         day_end_epoch = datetime.datetime.combine(
             cur_date + datetime.timedelta(days=1), datetime.time(0, 0),
             tzinfo=ZoneInfo(tz)).timestamp()
-        fc = fit_and_predict(day.get("temps", []), day_end_epoch=day_end_epoch)
+        # Weather-aware (Levers 1 & 2): cap the remaining rise + widen the band when
+        # it is actively raining/foggy, using a FRESH wx reading only (within 75 min).
+        wxs = _last_wx.get(icao)
+        wx_state = None
+        if wxs and now_epoch - wxs["ts"] <= 75 * 60:
+            t_f, td_f = wxs.get("temp"), wxs.get("dewp")
+            sp = (t_f - td_f) if isinstance(t_f, (int, float)) \
+                and isinstance(td_f, (int, float)) else None
+            wx_state = classify_wx(wxs["wx"], None, wxs["visib"], spread=sp)
+        fc = fit_and_predict(day.get("temps", []), day_end_epoch=day_end_epoch,
+                             wx_state=wx_state)
         if fc is None:
             continue
         peak_utc = datetime.datetime.fromtimestamp(
@@ -605,7 +626,8 @@ def tick():
         snap_forecasts[icao] = {**rec,
                                 "peak_time_epoch": fc["peak_time_epoch"],
                                 "line": fc["line"], "band": fc["band"],
-                                "high_dist": fc.get("high_dist")}
+                                "high_dist": fc.get("high_dist"),
+                                "wx_adj": fc.get("wx_adj")}
         # Delta-logged: write only when the prediction changes (or heartbeat).
         fkey = (rec["predicted_high_f"], rec["high_ci95_f"],
                 rec["peak_time_utc"], rec["peak_reached"], rec["n_obs"])

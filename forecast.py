@@ -13,8 +13,6 @@ import math, random
 
 W1 = 2 * math.pi / 86400.0      # one cycle / 24 h  (diurnal fundamental)
 W2 = 2 * math.pi / 43200.0      # one cycle / 12 h  (asymmetry harmonic)
-PEAK_SEC = 15.0 * 3600          # local hour the 24-h diurnal fundamental peaks at
-PEAK2_SEC = 14.0 * 3600         # local hour the 12-h asymmetry harmonic peaks at
 Z95 = 1.96
 # MADIS hfmetar temperature is round-to-nearest whole °C (verified: mean residual
 # vs the 0.1°C T-group ≈ 0 over 79 pairs).  So every reading is uniform over a
@@ -79,7 +77,8 @@ def _chol(M):
 
 def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                     day_end_epoch=None, n_sims=N_SIMS, halfwidths=None,
-                    peak_end_epoch=None, max_remaining_rise=MAX_REMAINING_RISE_F):
+                    peak_end_epoch=None, max_remaining_rise=MAX_REMAINING_RISE_F,
+                    wx_state=None):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
     ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
@@ -91,7 +90,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         peak_time_epoch  float      unix time of the predicted peak
         peak_reached     bool       peak time is at/behind the last reading
         n                int        observations used
-        model            str        "harmonic-{p}" ("a" suffix = solar-anchored)
+        model            str        "harmonic-{p}" (free-phase; p = 3 or 5)
         sigma            float      residual std-dev of the fit (°F)
         rho1             float      lag-1 residual autocorrelation
         line             [[t,ŷ]]    forecast curve, last reading -> +horizon
@@ -103,9 +102,28 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     spread, with the central line carrying that anomaly forward (persistence
     correction).  ``high_dist`` is a running-max Monte-Carlo over the rest of the
     day, computed only when ``day_end_epoch`` (local midnight, unix) is supplied.
+
+    ``wx_state`` (optional) makes the forecast weather-aware: a dict with
+    ``rise_factor`` (scales the remaining-rise ceiling, Lever 1) and
+    ``sigma_factor`` (scales the predictive spread, Lever 2), as produced by
+    ``fetch_metar.classify_wx``.  Active precip/fog caps how far the afternoon can
+    still climb and widens the band; ``None`` (or the identity factors a dry day
+    yields) leaves the model unchanged.  See
+    recent-weather-forecast/08-precipitation-and-weather-effects.md.
     """
     if not temps:
         return None
+    # Weather modulation (Levers 1 & 2).  Default = identity: a dry day, a missing
+    # wx_state, or a stale reading the caller chose not to pass all behave exactly
+    # as before.
+    rise_factor = float(wx_state.get("rise_factor", 1.0)) if wx_state else 1.0
+    sigma_factor = float(wx_state.get("sigma_factor", 1.0)) if wx_state else 1.0
+    # Recovery timescale for the horizon-decaying cap: the rain suppression applies
+    # hard at the last reading and relaxes back toward full headroom over ~tau, so a
+    # clearing afternoon is allowed to recover (a passing shower doesn't cap the whole
+    # day).  Set from T−Td upstream; default ~3 h.  Only matters when rise_factor < 1.
+    tau_h = (wx_state.get("tau_recover_h") if wx_state else None)
+    tau_recover = (tau_h if tau_h else 3.0) * 3600.0
     # Each observation carries a measurement half-width (°F): whole-°C MADIS points
     # are ±Q_HALF_F, hourly METAR points are ±0.5°F (whole-°F resolution — they only
     # *look* 0.1°C; see METAR_HW_F).  Mixing them lets the tighter points pin the
@@ -129,34 +147,22 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     span = obs[-1][0]
     use2 = n >= 12 and span >= 6 * 3600        # add 12-h harmonic only when rich
 
-    # Solar-phase anchoring (fixes Gap A — see recent-weather-forecast/01).  A free
-    # OLS fit of cos(W1·t)+sin(W1·t) over a morning-only / non-sinusoidal arc is
-    # ill-conditioned: the diurnal amplitude and phase are nearly unidentified, so
-    # the afternoon peak drifts hours late and the extrapolated curve blows up — the
-    # "afternoon curve still climbing / absurd high" failure.  When local midnight is
-    # known (derived from day_end_epoch) we pin BOTH harmonics' phases and fit only
-    # their AMPLITUDES: the 24-h fundamental peaks at PEAK_SEC and the 12-h harmonic
-    # at PEAK2_SEC (~1 h earlier, encoding the fast-warm / slow-cool asymmetry).  That
-    # makes the system tiny (p = 2 or 3) and well-conditioned, so the curve can no
-    # longer run away, while the amplitudes keep the high data-driven.  (Pinning the
-    # fundamental alone is insufficient — the still-free 12-h pair explodes on a
-    # smooth partial arc.)  ``phase_off`` is the time-of-day of the first observation,
-    # mapping the relative fit time ``t`` back to absolute local time so all the range
-    # / band / Monte-Carlo logic below is unchanged.  Falls back to the old free-phase
-    # fit when local midnight is unknown (no day_end_epoch).
-    local_mid = day_end_epoch - 86400.0 if day_end_epoch is not None else None
-    anchored = local_mid is not None
-    phase_off = (t0 - local_mid) if anchored else 0.0
-
+    # Free-phase harmonic fit (cos + sin per harmonic, so the PEAK TIME is fit from the
+    # data, not pinned).  We previously anchored both phases to the solar clock (peak at
+    # 15:00) because a free fit over a morning-only arc is ill-conditioned and blows up.
+    # That fix imposed a 3pm peak on every day, systematically biasing early-/late-
+    # peaking days — unacceptable for trading.  We now let the phase float again because
+    # two later guardrails make the morning instability moot: the dashboard SUPPRESSES
+    # the forecast before 6am local (we never trade then), and the per-station sanity
+    # ceiling (obs_max + MAX_REMAINING_RISE_F) bounds any blow-up the free fit produces.
+    # By the afternoon trading window the morning rise + inflection are observed, so the
+    # phase is well-identified; when it isn't yet, the fit's own covariance is large and
+    # the daily-high Monte-Carlo widens accordingly — an honest "don't know yet" rather
+    # than a confidently-wrong 3pm peak.  p = 3 (24-h only) or 5 (with the 12-h harmonic).
     def basis(t):
-        if anchored:
-            b = [1.0, math.cos(W1 * (t + phase_off - PEAK_SEC))]
-            if use2:
-                b += [math.cos(W2 * (t + phase_off - PEAK2_SEC))]
-        else:
-            b = [1.0, math.cos(W1 * t), math.sin(W1 * t)]
-            if use2:
-                b += [math.cos(W2 * t), math.sin(W2 * t)]
+        b = [1.0, math.cos(W1 * t), math.sin(W1 * t)]
+        if use2:
+            b += [math.cos(W2 * t), math.sin(W2 * t)]
         return b
 
     p = len(basis(0.0))
@@ -187,6 +193,13 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     # band — a deceptively smooth day would otherwise claim sub-quantization
     # certainty — so floor the residual std at the quantization std.
     sigma = max(sigma, Q_STD)
+    # Lever 2: present weather (rain/fog) makes the rest of the day genuinely less
+    # predictable, so inflate the PREDICTIVE spread used by the band and the
+    # daily-high Monte-Carlo.  The reported ``sigma`` stays the raw fit residual;
+    # ``sigma_pred`` carries the inflation.  For precip the upper tail it adds is
+    # then clipped by the (lowered) Lever-1 ceiling below, yielding the correct
+    # downside-skewed widening; for fog-only the cap is gentle so both tails widen.
+    sigma_pred = sigma * sigma_factor
     t_last = obs[-1][0]
 
     # Residual AR(1) / Ornstein-Uhlenbeck structure.  Intraday temperature
@@ -214,7 +227,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         q = sum(bx[a] * sum(XtXinv[a][c] * bx[c] for c in range(p)) for a in range(p))
         delta = max(0.0, t - t_last)
         fan = 1.0 - math.exp(-2.0 * delta / tau)     # AR(1) residual fan-out
-        return yhat, sigma * math.sqrt(max(0.0, fan + q))
+        return yhat, sigma_pred * math.sqrt(max(0.0, fan + q))
 
     def center_at(t):
         yhat, _ = predict_mean(t)
@@ -226,18 +239,32 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     # to rise more than this above the running observed max.  obs-anchored, so it self-
     # scales per station and never binds an afternoon fit.  Applied to the drawn curve/
     # band, the predicted high, and the running-max Monte-Carlo so all three agree.
+    # Lever 1 (horizon-decaying): scale the remaining-rise headroom by weather, but
+    # let the cap RELAX with forecast horizon.  At the last reading the cap is tight
+    # (rise_factor × max_rise — rain pins the near term near the wet-bulb); over
+    # ~tau_recover it relaxes back to the full dry-day headroom, so a clearing day can
+    # recover.  A dry day (rise_factor = 1) is the flat ceiling as before — and even
+    # under rain the cap never exceeds obs_max + max_remaining_rise, so the original
+    # morning-blow-up guard is fully preserved.  Floored at obs_max: never fights data.
     obs_max_val = max(y for _, y in obs)
-    ceiling = obs_max_val + max_remaining_rise
+
+    def cap_at(t):
+        if rise_factor >= 1.0:
+            return obs_max_val + max_remaining_rise          # dry: flat, unchanged
+        dt = max(0.0, t - t_last)
+        frac = rise_factor + (1.0 - rise_factor) * (1.0 - math.exp(-dt / tau_recover))
+        return obs_max_val + max_remaining_rise * frac
 
     # Forecast curve + AR(1) band for plotting (last reading -> +horizon).
     steps = max(1, int(horizon_sec // step_sec))
     line, band = [], []
     for i in range(steps + 1):
         tt = t_last + horizon_sec * i / steps
-        c = min(center_at(tt), ceiling)
+        cap = cap_at(tt)
+        c = min(center_at(tt), cap)
         _, se = se_at(tt)
         line.append([t0 + tt, round(c, 2)])
-        band.append([t0 + tt, round(c - Z95 * se, 2), round(min(c + Z95 * se, ceiling), 2)])
+        band.append([t0 + tt, round(c - Z95 * se, 2), round(min(c + Z95 * se, cap), 2)])
 
     # Daily high = max of the fitted mean curve.  The search must run deep enough to
     # actually REACH the afternoon peak, not just the (short) display horizon — early
@@ -266,7 +293,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     else:
         peak_rel = hi_t
         predicted_high = hi_v
-    predicted_high = min(predicted_high, ceiling)     # sanity ceiling (morning blow-ups)
+    predicted_high = min(predicted_high, cap_at(peak_rel))   # decaying sanity ceiling
     peak_se = se_at(peak_rel)[1]
 
     # Daily-high distribution via running-max Monte-Carlo (the contracts settle on
@@ -285,13 +312,14 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
             nsteps = max(1, min(160, int((sim_end - t_last) / SIM_STEP_SEC)))
             dt = (sim_end - t_last) / nsteps
             bvecs = [basis(t_last + dt * i) for i in range(1, nsteps + 1)]
+            caps = [cap_at(t_last + dt * i) for i in range(1, nsteps + 1)]  # decaying cap
             L = _chol(XtXinv)                         # coeff-covariance factor / σ
             rho = math.exp(-dt / tau)
-            sd_inn = sigma * math.sqrt(max(0.0, 1.0 - rho * rho))
+            sd_inn = sigma_pred * math.sqrt(max(0.0, 1.0 - rho * rho))
             counts = {}
             for _ in range(n_sims):
                 z = [random.gauss(0.0, 1.0) for _ in range(p)]
-                bstar = [beta[a] + sigma * sum(L[a][k] * z[k] for k in range(a + 1))
+                bstar = [beta[a] + sigma_pred * sum(L[a][k] * z[k] for k in range(a + 1))
                          for a in range(p)]
                 # The observed running max's true value is uniform over its own
                 # measurement band (±obs_max_hw): ±0.9°F for a whole-°C MADIS peak,
@@ -299,13 +327,13 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                 # — collapsing the high distribution onto that value.
                 e = e_last
                 pk = obs_max + random.uniform(-obs_max_hw, obs_max_hw)
-                for bv in bvecs:
+                for bv, cap in zip(bvecs, caps):
                     m = sum(bstar[a] * bv[a] for a in range(p))
                     e = rho * e + random.gauss(0.0, sd_inn)
-                    v = m + e
+                    v = min(m + e, cap)               # clip at the step's decaying cap
                     if v > pk:
                         pk = v
-                k = int(round(min(pk, ceiling)))      # same sanity ceiling as the high
+                k = int(round(pk))
                 counts[k] = counts.get(k, 0) + 1
             inv = 1.0 / n_sims
             high_dist = {k: round(c * inv, 4) for k, c in sorted(counts.items())}
@@ -316,10 +344,14 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         "peak_time_epoch": t0 + peak_rel,
         "peak_reached": peak_rel <= t_last + 1,
         "n": n,
-        "model": f"harmonic-{p}{'a' if anchored else ''}",
+        "model": f"harmonic-{p}",
         "sigma": round(sigma, 2),
         "rho1": round(rho1, 3),
         "line": line,
         "band": band,
         "high_dist": high_dist,
+        # present-weather adjustment that was applied, for display ("light precip",
+        # "fog/mist", …); None when dry / no wx_state / identity factors.
+        "wx_adj": (wx_state.get("label") if wx_state and
+                   (rise_factor != 1.0 or sigma_factor != 1.0) else None),
     }

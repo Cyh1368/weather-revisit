@@ -49,6 +49,8 @@ See [`01-current-model-and-gaps.md`](01-current-model-and-gaps.md) for a full cr
 | [`05-uncertainty-and-order-statistics.md`](05-uncertainty-and-order-statistics.md) | The daily max as an order statistic, `P(max ≥ c)` with integer rounding, conformal prediction, quantile regression, proper scoring (CRPS/Brier/log/PIT), and why/how uncertainty must collapse as the peak is realized. |
 | [`06-data-sources.md`](06-data-sources.md) | Concrete data-feed landscape: METAR/ASOS settlement mechanics & the °C↔°F rounding trap, observation APIs, HRRR/RTMA/RAP/RRFS, NBM & LAMP station guidance, ensembles, Open-Meteo — ranked for this box. |
 | [`07-recommended-architecture.md`](07-recommended-architecture.md) | The synthesized design: a staged pipeline (solar-anchored/shrunk diurnal mean → AR(1) state-space band → NWP/neighbor anchor → Monte-Carlo running-max → calibration) with concrete, low-memory, pure-Python implementation notes and a phased rollout. |
+| [`08-precipitation-and-weather-effects.md`](08-precipitation-and-weather-effects.md) | How rain/mist/cloud suppress the diurnal amplitude, why the model is currently blind to the already-fetched `wx` data, and a low-risk plan to make the forecast weather-aware via a weather-conditional remaining-rise ceiling + uncertainty inflation. **Levers 1 & 2 implemented.** |
+| [`09-rain-temperature-dynamics.md`](09-rain-temperature-dynamics.md) | Qualitative physics of *how* rain moves the curve — three mechanisms on three timescales (downdraft/cold-pool, evaporative/wet-bulb, cloud-radiative) — answering "whole day vs near-term, and does it recover?" Reframes the doc-08 flat cap as a **horizon-decaying cap driven by the dewpoint-depression recovery sensor**. |
 
 ## One-paragraph executive summary
 

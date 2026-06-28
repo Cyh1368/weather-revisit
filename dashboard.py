@@ -136,10 +136,74 @@ def high_bin_label(temp_f, high_cuts):
     return f"{f}–{f + 1}°"
 
 
+# ── METAR present-weather → plain English ────────────────────────────────────
+_WX_INTENS = {"-": "light", "+": "heavy"}
+_WX_PHEN = {  # phenomena (precip + obscurations + other)
+    "DZ": "drizzle", "RA": "rain", "SN": "snow", "SG": "snow grains",
+    "IC": "ice crystals", "PL": "ice pellets", "GR": "hail", "GS": "small hail",
+    "UP": "unknown precip", "BR": "mist", "FG": "fog", "FU": "smoke",
+    "VA": "volcanic ash", "DU": "dust", "SA": "sand", "HZ": "haze", "PY": "spray",
+    "SQ": "squalls", "FC": "funnel cloud", "SS": "sandstorm", "DS": "duststorm",
+    "PO": "dust whirls",
+}
+_WX_PRECIP = {"DZ", "RA", "SN", "SG", "IC", "PL", "GR", "GS", "UP"}
+
+
+def _decode_wx_group(g):
+    """One METAR weather group (e.g. '-RA', '+TSRA', 'BCFG', 'VCSH') → English."""
+    vicinity = g.startswith("VC")
+    if vicinity:
+        g = g[2:]
+    intens = ""
+    if g[:1] in _WX_INTENS:
+        intens, g = _WX_INTENS[g[:1]], g[1:]
+    toks = [g[i:i + 2] for i in range(0, len(g), 2)]
+    descs = [t for t in toks if t in ("MI", "BC", "PR", "DR", "BL", "SH", "TS", "FZ")]
+    phens = [_WX_PHEN[t] for t in toks if t in _WX_PHEN]
+    pw = " and ".join(phens)
+    if "TS" in descs:
+        s = f"thunderstorm with {pw}" if pw else "thunderstorm"
+    elif "SH" in descs:
+        s = f"{pw} showers" if pw else "showers"
+    elif "FZ" in descs:
+        s = f"freezing {pw}" if pw else "freezing"
+    elif "BC" in descs:
+        s = f"patches of {pw}"
+    elif "MI" in descs:
+        s = f"shallow {pw}"
+    elif "BL" in descs:
+        s = f"blowing {pw}"
+    elif "DR" in descs:
+        s = f"low drifting {pw}"
+    elif "PR" in descs:
+        s = f"partial {pw}"
+    else:
+        s = pw or "weather"
+    if intens:
+        s = f"{intens} {s}"
+    if vicinity:
+        s += " nearby"
+    return s
+
+
+def decode_wx(code):
+    """Full METAR present-weather string (space-separated groups) → English phrase."""
+    groups = [g for g in (code or "").split() if g]
+    return ", ".join(_decode_wx_group(g) for g in groups)
+
+
+def wx_has_precip(code):
+    """True if the present-weather string contains precipitation reaching the ground."""
+    return bool(code) and any(t in code for t in _WX_PRECIP)
+
+
 def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                 x_min=None, x_max=None, fc=None, now_ts=None, settled_high=None,
-                data_age_sec=None, hourly_points=None):
+                data_age_sec=None, hourly_points=None, tz=None, tz_label=None, wx=None):
     """Inline SVG: temp_f vs time with integer bin-cutoff lines.
+
+    Time-axis labels are drawn in ``tz`` (a tzinfo) with the suffix ``tz_label``
+    (e.g. "ET"); when ``tz`` is None they fall back to UTC with a "Z" suffix.
 
     high_cuts : lower-edge integers of HIGH bins   -> reached when day_max >= c
     low_cuts  : upper-edge integers of LOW bins    -> reached when day_min <= c
@@ -154,6 +218,12 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
 
     xs = [p[0].timestamp() for p in points]
     ys = [p[1] for p in points]
+
+    # time-axis labels in local time (tz) with a "ET"-style suffix, else UTC "Z"
+    _axis_tz = tz if tz is not None else datetime.timezone.utc
+    _zlab = (f" {tz_label}" if tz_label else "") if tz is not None else "Z"
+    def _hm(ep):
+        return datetime.datetime.fromtimestamp(ep, _axis_tz).strftime("%H:%M")
 
     fc_line = fc.get("line") if fc else None     # [[t_unix, ŷ], …] from collector
     fc_band = fc.get("band") if fc else None     # [[t_unix, lo, hi], …]
@@ -226,7 +296,7 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     # and show its age, greyed out once it's >15 min old (possibly outdated).
     if x0 <= t_now <= x1:
         xo = px(t_now)
-        obs_hm = datetime.datetime.fromtimestamp(t_now, datetime.timezone.utc).strftime("%H:%M")
+        obs_hm = _hm(t_now)
         if data_age_sec is not None:        # explicit obs-age supplied by caller
             age_sec = round(data_age_sec)
         else:
@@ -237,7 +307,7 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         p.append(f'<line x1="{xo:.1f}" y1="{T}" x2="{xo:.1f}" y2="{T+ph}" '
                  f'stroke="#6e7681" stroke-width="1" stroke-dasharray="1 3" opacity="0.7"/>')
         p.append(f'<text x="{xo-2:.1f}" y="{T+ph-3:.1f}" fill="{age_col}" font-size="7" '
-                 f'text-anchor="end" font-family="monospace">obs {obs_hm}Z{age_txt}</text>')
+                 f'text-anchor="end" font-family="monospace">obs {obs_hm}{_zlab}{age_txt}</text>')
 
     # Actual wall-clock "now" rule — typically sits ahead of the last obs, inside
     # the forecast zone, since the latest METAR is already minutes old.
@@ -322,11 +392,11 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         p.append(f'<text x="{L+pw+3}" y="{ys_-2:.1f}" fill="#3fb950" font-size="7.5" '
                  f'font-family="monospace">settled {settled_high:g}°</text>')
 
-    t_start = datetime.datetime.fromtimestamp(x0, datetime.timezone.utc).strftime("%H:%M")
-    t_end = datetime.datetime.fromtimestamp(x1, datetime.timezone.utc).strftime("%H:%M")
-    p.append(f'<text x="{L}" y="{H-8}" fill="#8b949e" font-size="9" font-family="monospace">{t_start}Z</text>')
+    t_start = _hm(x0)
+    t_end = _hm(x1)
+    p.append(f'<text x="{L}" y="{H-8}" fill="#8b949e" font-size="9" font-family="monospace">{t_start}{_zlab}</text>')
     p.append(f'<text x="{L+pw}" y="{H-8}" fill="#8b949e" font-size="9" text-anchor="end" '
-             f'font-family="monospace">{t_end}Z</text>')
+             f'font-family="monospace">{t_end}{_zlab}</text>')
     title = CITY.get(icao, icao)
     title_txt = (f'<text x="{L}" y="11" fill="#c9d1d9" font-size="11" font-weight="bold" '
                  f'font-family="monospace" text-decoration="underline">{title}</text>')
@@ -352,8 +422,51 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     if ph_v is not None:
         ph_bin = high_bin_label(ph_v, high_cuts)
         ph_txt = f"pred hi {ph_v:g}° → {ph_bin}" if ph_bin else f"pred hi {ph_v:g}°"
+        # flag when present weather (rain/fog) capped the remaining rise + widened
+        # the band, so the lower pred-high is read as deliberate, not a glitch.
+        wx_adj = fc.get("wx_adj")
+        if wx_adj:
+            ph_txt += f" ⚠{wx_adj}"
         p.append(f'<text x="{L+pw}" y="23" fill="#58a6ff" font-size="10" text-anchor="end" '
                  f'font-family="monospace">{ph_txt}</text>')
+
+    # Precipitation indicator (left of header line 2), in plain English.  Active
+    # precip — rain, snow, thunder — flattens and cools the curve and makes the daily
+    # high hard to forecast, so flag it for trading judgment.  Colour: red thunder,
+    # blue rain/drizzle, pale snow/ice, grey obscuration (fog/mist/haze, no precip),
+    # green dry.  Appends hourly precip and low visibility in words when reported.
+    if wx is not None:
+        code = (wx.get("wx") or "").strip()
+        precip = wx_has_precip(code) or "SH" in code or "TS" in code
+        try:
+            vis = float(str(wx.get("visib")).rstrip("+"))
+        except (TypeError, ValueError):
+            vis = None
+        pin = wx.get("precip_in")
+        if code:
+            phrase = decode_wx(code)
+            if precip:
+                col = ("#f85149" if "TS" in code else
+                       "#79c0ff" if any(t in code for t in ("RA", "DZ")) else "#d2e0ff")
+                if isinstance(pin, (int, float)) and pin > 0:
+                    phrase += f" · {pin:g} in/hr"
+                if vis is not None and vis <= 3:
+                    phrase += f" · vis {vis:g} mi"
+            else:
+                col = "#8b949e"                          # obscuration only, no precip
+        else:
+            col, phrase = "#3fb950", "Dry"
+        phrase = phrase[:1].upper() + phrase[1:]          # sentence-case
+        # Dewpoint depression T−Td: how far the air is from saturation, i.e. how much
+        # solar-heating headroom remains and whether a wet day is drying out (large &
+        # rising = clearing/recovering; near 0 = saturated, still raining/foggy).
+        t_f, td_f = wx.get("temp"), wx.get("dewp")
+        if isinstance(t_f, (int, float)) and isinstance(td_f, (int, float)):
+            sp = t_f - td_f
+            phrase += f" · T−Td {sp:.0f}°"
+        p.append(f'<text x="{L}" y="23" fill="{col}" font-size="9" '
+                 f'font-family="monospace">{phrase}</text>')
+
     p.append('</svg>')
     return "".join(p)
 
