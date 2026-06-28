@@ -52,7 +52,9 @@ MADIS_HW_F = 0.9            # MADIS 5-min is whole-°C: ±0.9°F measurement ban
 # single value when a METAR is the running max.
 METAR_HW_F = 0.5
 FORECAST_START_HOUR = 6      # don't forecast/signal a new day before 6am wall-clock local
-PEAK_SEARCH_END_HOUR = 18    # search the daily-high peak out to 6pm local (the cap)
+PEAK_SEARCH_END_HOUR = 19    # search the daily-high peak out to 7pm local (matches the
+                             # peak-time slider's 7pm max, so a late pin is captured;
+                             # dry/western stations can peak well after the 4pm default)
 DEFAULT_FIT_START_HOUR = 8   # default fit-window start (local): the stable zone — drops the
                              # flat overnight plateau and clears the ~05:30-06:30 dawn-edge
                              # instability (see fit-window start-time study). User can drag earlier.
@@ -440,13 +442,16 @@ def load_snapshot():
 
 
 # ── assemble the API payload ─────────────────────────────────────────────────
-def build_payload(windows=None):
+def build_payload(windows=None, peaks=None):
     """``windows`` maps icao -> (from_hour, to_hour) in LOCAL time (each 0-23 or None),
     restricting which observations that station's fit / Monte-Carlo / predicted high
     use — letting the user drop the stale flat overnight plateau that drags the diurnal
     fit (and can make it read 'already peaked').  It does NOT change the plotted 5-min
-    line, the running max, or signals' settlement data — only what the forecast fits."""
+    line, the running max, or signals' settlement data — only what the forecast fits.
+    ``peaks`` maps icao -> peak wall-clock minutes-after-midnight (e.g. 960 = 4pm local);
+    overrides where the diurnal peak is pinned for that station (the 1pm-5pm slider)."""
     windows = windows or {}
+    peaks = peaks or {}
     now = datetime.datetime.now(UTC)
     now_ts = now.timestamp()
     with LOCK:
@@ -572,9 +577,19 @@ def build_payload(windows=None):
             wx_state = fetch_metar.classify_wx(
                 wx_now.get("wx"), wx_now.get("precip_in"), wx_now.get("visib"),
                 spread=spread)
+        # user-selected peak time (wall-clock minutes after local midnight) -> seconds
+        # since LST midnight, which is what the fit's pinned basis expects.  Default
+        # (not set) leaves forecast.PEAK_SEC (15:00 LST).
+        local_mid = day_end_epoch - 86400.0
+        if ic in peaks:
+            ph = int(peaks[ic])
+            peak_sec = (local_now.replace(hour=ph // 60, minute=ph % 60, second=0,
+                                          microsecond=0).timestamp() - local_mid)
+        else:
+            peak_sec = forecast.PEAK_SEC
         r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
                                       halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
-                                      wx_state=wx_state)
+                                      wx_state=wx_state, peak_sec=peak_sec)
              if awake and len(fit_pts) >= 6 else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
@@ -677,7 +692,314 @@ def api_data():
         ic, rng = part.split(":", 1)
         a, _, b = rng.partition("-")
         windows[ic] = (_ep(a), _ep(b))
-    return jsonify(build_payload(windows=windows))
+    # ?peak=KSAT:960,...  per-station peak time as wall-clock minutes-after-midnight
+    peaks = {}
+    for part in request.args.get("peak", "").split(","):
+        if ":" not in part:
+            continue
+        ic, mn = part.split(":", 1)
+        try:
+            peaks[ic] = max(0, min(1439, int(float(mn))))
+        except (TypeError, ValueError):
+            continue
+    return jsonify(build_payload(windows=windows, peaks=peaks))
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Structured JSON APIs — the entire dashboard is reconstructable from these two.
+#   GET /api/observations  — the measured data layer: every source, point,
+#                            uncertainty, and the present weather.
+#   GET /api/forecast      — the model layer.  The dashboard's human tweaks (the
+#                            fit-window bar and the peak-time slider) are inputs here,
+#                            so any what-if the sliders express is an API call.
+# See API.md for full documentation.
+# ════════════════════════════════════════════════════════════════════════════
+MADIS_DESC = "MADIS HF-ASOS, rolling 5-minute average temperature"
+METAR_DESC = "Official routine hourly METAR (whole-°F native; the 0.1°C is re-expressed)"
+SIXMAX_DESC = "6-hour maximum from the METAR 1xxxx remark — settlement-grade (0.1°C)"
+SIXMAX_HW_F = 0.09          # 0.1°C resolution -> ±0.05°C ≈ ±0.09°F
+
+
+def _req_stations(arg):
+    """?station=KDEN,KSAT  → list (default: all currently-collected stations, sorted)."""
+    have = [ic for ic in STATIONS if STATE["raw"].get(ic)]
+    if not arg:
+        return sorted(have)
+    want = [s.strip().upper() for s in arg.split(",") if s.strip()]
+    return [s for s in want if s in have]
+
+
+def _hhmm(s):
+    """'16' / '16:00' / '16:30' → (h, m).  None for blank / 'now' / 'start' / bad."""
+    s = (s or "").strip().lower()
+    if not s or s in ("now", "start", "open", "all"):
+        return None
+    try:
+        h, m = (s.split(":", 1) + ["0"])[:2] if ":" in s else (s, "0")
+        return (int(h), int(m))
+    except ValueError:
+        return None
+
+
+def _per_station_arg(raw, stations):
+    """Resolve a value that is EITHER global ('16:00', applies to all requested
+    stations) OR a per-station map ('KDEN=19:00,KSAT=15:30') → {icao: rawstr}."""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    if "=" in raw:
+        out = {}
+        for part in raw.split(","):
+            if "=" in part:
+                ic, v = part.split("=", 1)
+                if ic.strip().upper() in stations:
+                    out[ic.strip().upper()] = v.strip()
+        return out
+    return {ic: raw for ic in stations}
+
+
+def _wall_epoch(local_now, hm):
+    """(h, m) wall-clock today in the station's tz → unix epoch."""
+    return local_now.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0).timestamp()
+
+
+def _lst_context(ic, now):
+    """Return (local_now, lst_date, lst_midnight_epoch, lst_offset_h)."""
+    off = asos_temp.ICAO_TO_LST_OFFSET.get(ic, 0)
+    local_now = now.astimezone(ZoneInfo(ICAO_TO_TZ.get(ic, "UTC")))
+    d_lst = datetime.date.fromisoformat(asos_temp.lst_date(ic, now))
+    lst_mid = (datetime.datetime.combine(d_lst, datetime.time(0, 0))
+               - datetime.timedelta(hours=off)).replace(tzinfo=UTC).timestamp()
+    return local_now, d_lst, lst_mid, off
+
+
+@app.route("/api/observations")
+def api_observations():
+    """All measured data, per station, with sources + uncertainties + present weather."""
+    now = datetime.datetime.now(UTC); now_ts = now.timestamp()
+    stations = _req_stations(request.args.get("station"))
+    with LOCK:
+        _prune_stale()
+        raw = {ic: dict(STATE["raw"].get(ic, {})) for ic in stations}
+        metar = {ic: dict(STATE["metar"].get(ic, {})) for ic in stations}
+        six = {ic: dict(STATE["sixmax"].get(ic, {})) for ic in stations}
+        wx = {ic: STATE["wx"].get(ic) for ic in stations}
+        last_madis, last_metar, last_six = STATE["last_madis"], STATE["last_metar"], STATE["last_sixmax"]
+    firsts = [min(raw[ic]) for ic in stations if raw[ic]]
+    lasts = [max(raw[ic]) for ic in stations if raw[ic]]
+    gx0 = min(firsts) if firsts else None
+    gx1 = (max(lasts) + dash.HORIZON_SEC) if lasts else None
+
+    def series(items, hw):
+        return [{"ts_utc": _iso(ep), "epoch": round(ep), "temp_f": round(v, 1)} for ep, v in items]
+
+    out = {}
+    for ic in stations:
+        m5 = sorted(raw[ic].items()); mh = sorted(metar[ic].items()); sx = sorted(six[ic].items())
+        local_now, d_lst, _, off = _lst_context(ic, now)
+        dmax = max((v for _, v in m5), default=None)
+        dmin = min((v for _, v in m5), default=None)
+        w = wx.get(ic); wxblock = None
+        if w is not None:
+            code = w.get("wx") or ""
+            t_f, td_f = w.get("temp"), w.get("dewp")
+            spread = (t_f - td_f) if isinstance(t_f, (int, float)) and isinstance(td_f, (int, float)) else None
+            wxblock = {
+                "raw": w.get("wx"), "english": dash.decode_wx(code) or "dry/clear",
+                "is_precip": dash.wx_has_precip(code),
+                "precip_in_per_hr": w.get("precip_in"), "visibility_mi": w.get("visib"),
+                "temp_f": t_f, "dewpoint_f": td_f, "dewpoint_depression_f": spread,
+                "ts_utc": _iso(w["ts"]) if w.get("ts") else None,
+                "age_sec": round(now_ts - w["ts"]) if w.get("ts") else None,
+            }
+        six_c = [c for _, c in sx]
+        out[ic] = {
+            "icao": ic, "city": dash.CITY.get(ic, ic),
+            "timezone": {"lst_offset_h": off, "utc_offset_s": local_now.utcoffset().total_seconds(),
+                         "label": ICAO_TO_TZLABEL.get(ic, "Z"), "local_time": local_now.strftime("%H:%M"),
+                         "event_date_lst": d_lst.isoformat()},
+            "current": ({"temp_f": round(m5[-1][1], 1), "ts_utc": _iso(m5[-1][0]),
+                         "age_sec": round(now_ts - m5[-1][0])} if m5 else None),
+            "day_max_f": round(dmax, 1) if dmax is not None else None,
+            "day_min_f": round(dmin, 1) if dmin is not None else None,
+            "sources": {
+                "madis_5min": {"description": MADIS_DESC, "uncertainty_half_width_f": MADIS_HW_F,
+                               "n": len(m5), "points": series(m5, MADIS_HW_F)},
+                "metar_hourly": {"description": METAR_DESC, "uncertainty_half_width_f": METAR_HW_F,
+                                 "n": len(mh), "points": series(mh, METAR_HW_F)},
+                "sixmax": {"description": SIXMAX_DESC, "uncertainty_half_width_f": SIXMAX_HW_F,
+                           "day_six_max_f": fetch_metar.c2f(max(six_c)) if six_c else None,
+                           "n": len(sx),
+                           "points": [{"ts_utc": _iso(ep), "epoch": round(ep),
+                                       "six_c": round(c, 1), "six_f": fetch_metar.c2f(c)} for ep, c in sx]},
+            },
+            "present_weather": wxblock,
+        }
+    return jsonify({
+        "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"), "now_ts": now_ts,
+        "axis": {"gx0": gx0, "gx1": gx1, "now_ts": now_ts,
+                 "note": "gx0..gx1 is the shared chart x-range (earliest obs .. last obs + 5h horizon)"},
+        "freshness": {"madis_age_sec": round(now_ts - last_madis) if last_madis else None,
+                      "metar_age_sec": round(now_ts - last_metar) if last_metar else None,
+                      "sixmax_age_sec": round(now_ts - last_six) if last_six else None},
+        "n_stations": len(out), "stations": out,
+    })
+
+
+@app.route("/api/forecast")
+def api_forecast():
+    """Model predictions + uncertainty per station.  Inputs (all optional) mirror the
+    dashboard's human controls:
+      station   = KDEN,KSAT            (default: all)
+      peak      = 16:00  | KDEN=19:00,KSAT=15:30   (peak time, wall-clock local)
+      fit_from  = 08:00 | start | KDEN=06:00       (fit-window start; default 08:00 local)
+      fit_to    = now | 17:00 | KDEN=18:00         (fit-window end;   default now)
+      n_sims    = 2500                 (Monte-Carlo paths for the high distribution)
+    """
+    now = datetime.datetime.now(UTC); now_ts = now.timestamp()
+    stations = _req_stations(request.args.get("station"))
+    peak_arg = _per_station_arg(request.args.get("peak"), stations)
+    from_arg = _per_station_arg(request.args.get("fit_from"), stations)
+    to_arg = _per_station_arg(request.args.get("fit_to"), stations)
+    try:
+        n_sims = max(200, min(5000, int(request.args.get("n_sims", "2500"))))
+    except (TypeError, ValueError):
+        n_sims = 2500
+    with LOCK:
+        _prune_stale()
+        raw = {ic: dict(STATE["raw"].get(ic, {})) for ic in stations}
+        metar = {ic: dict(STATE["metar"].get(ic, {})) for ic in stations}
+        wx = {ic: STATE["wx"].get(ic) for ic in stations}
+        six_all = {ic: dict(STATE["sixmax"].get(ic, {})) for ic in STATIONS}
+        live_prices = list(STATE["prices"])
+    snap = load_snapshot()
+    if live_prices:
+        snap = {**snap, "prices": live_prices}
+    six_floor_by_series = {}
+    for ic, items in six_all.items():
+        ser = dash.ICAO_TO_SERIES.get(ic)
+        if ser and items:
+            six_floor_by_series[ser] = fetch_metar.c2f(max(items.values()))
+
+    fc_full, result = {}, {}
+    for ic in stations:
+        obs = sorted(raw[ic].items())
+        local_now, d_lst, lst_mid, off = _lst_context(ic, now)
+        ser = dash.ICAO_TO_SERIES.get(ic, "")
+        dmax = max((v for _, v in obs), default=None)
+        day_end = lst_mid + 86400.0
+        peak_end = local_now.replace(hour=PEAK_SEARCH_END_HOUR, minute=0, second=0, microsecond=0).timestamp()
+        # fit points (MADIS 5-min + hourly METAR, each with its measurement half-width)
+        fit_pts = [(ep, v) for ep, v in obs]
+        fit_hw = [MADIS_HW_F] * len(fit_pts)
+        for ep, v in sorted(metar[ic].items()):
+            fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
+        # fit window — defaults match the dashboard (start 08:00 local, end = now)
+        if ic in from_arg:
+            fhm = _hhmm(from_arg[ic]); lo = _wall_epoch(local_now, fhm) if fhm else None
+        else:
+            lo = local_now.replace(hour=DEFAULT_FIT_START_HOUR, minute=0, second=0, microsecond=0).timestamp()
+        thm = _hhmm(to_arg[ic]) if ic in to_arg else None
+        hi = _wall_epoch(local_now, thm) if thm else None
+        lo_e = lo if lo is not None else float("-inf")
+        hi_e = hi if hi is not None else float("inf")
+        kept = [(p, h) for p, h in zip(fit_pts, fit_hw) if lo_e <= p[0] <= hi_e]
+        fit_pts = [p for p, _ in kept]; fit_hw = [h for _, h in kept]
+        # peak time (default 15:00 LST = forecast.PEAK_SEC)
+        phm = _hhmm(peak_arg.get(ic)) if ic in peak_arg else None
+        peak_sec = (_wall_epoch(local_now, phm) - lst_mid) if phm else forecast.PEAK_SEC
+        # weather-aware levers (only a FRESH reading)
+        w = wx.get(ic); wx_state = None
+        if w and now_ts - w.get("ts", 0) <= WX_MAX_AGE_S:
+            t_f, td_f = w.get("temp"), w.get("dewp")
+            spread = (t_f - td_f) if isinstance(t_f, (int, float)) and isinstance(td_f, (int, float)) else None
+            wx_state = fetch_metar.classify_wx(w.get("wx"), w.get("precip_in"), w.get("visib"), spread=spread)
+        awake = local_now.hour >= FORECAST_START_HOUR
+        inputs = {
+            "peak_local": (f"{phm[0]:02d}:{phm[1]:02d}" if phm else "15:00 LST (default)"),
+            "fit_from_local": (datetime.datetime.fromtimestamp(lo, ZoneInfo(ICAO_TO_TZ.get(ic, "UTC"))).strftime("%H:%M")
+                               if lo else "start"),
+            "fit_to_local": (datetime.datetime.fromtimestamp(hi, ZoneInfo(ICAO_TO_TZ.get(ic, "UTC"))).strftime("%H:%M")
+                             if hi else "now"),
+            "fit_from_ts": round(lo) if lo else None, "fit_to_ts": round(hi) if hi else None,
+            "peak_lst_sec": round(peak_sec), "n_obs_in_window": len(fit_pts),
+            "wx_lever_active": wx_state is not None,
+        }
+        base = {"icao": ic, "city": dash.CITY.get(ic, ic), "series": ser,
+                "kalshi_url": dash.kalshi_url(ser), "event_date": d_lst.isoformat(),
+                "timezone": {"lst_offset_h": off, "utc_offset_s": local_now.utcoffset().total_seconds(),
+                             "local_time": local_now.strftime("%H:%M")},
+                "obs_max_f": round(dmax, 1) if dmax is not None else None,
+                "inputs": inputs}
+        if not awake:
+            result[ic] = {**base, "status": "no_forecast",
+                          "reason": f"before {FORECAST_START_HOUR}am local (overnight fit is unstable)"}
+            continue
+        if len(fit_pts) < 6:
+            result[ic] = {**base, "status": "no_forecast",
+                          "reason": f"fewer than 6 observations in the fit window ({len(fit_pts)})"}
+            continue
+        r = forecast.fit_and_predict(fit_pts, day_end_epoch=day_end, halfwidths=fit_hw,
+                                     peak_end_epoch=peak_end, wx_state=wx_state,
+                                     peak_sec=peak_sec, n_sims=n_sims)
+        if r is None:
+            result[ic] = {**base, "status": "no_forecast", "reason": "fit failed (singular/insufficient)"}
+            continue
+        hd = r.get("high_dist") or {}
+        hd_i = {int(k): v for k, v in hd.items()}
+        stats = None
+        if hd_i:
+            mean = sum(k * v for k, v in hd_i.items())
+            var = sum(v * (k - mean) ** 2 for k, v in hd_i.items())
+            cum = 0.0; p10 = p90 = min(hd_i)
+            for k in sorted(hd_i):
+                cum += hd_i[k]
+                if cum <= 0.10: p10 = k
+                if cum <= 0.90: p90 = k
+            stats = {"mean_f": round(mean, 2), "std_f": round(var ** 0.5, 2), "p10_f": p10, "p90_f": p90}
+        pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
+        result[ic] = {
+            **base, "status": "ok",
+            "prediction": {
+                "predicted_high_f": r["predicted_high"], "high_ci95_f": r["high_ci95"],
+                "peak_time": {"ts_utc": pk.isoformat(),
+                              "local": pk.astimezone(ZoneInfo(ICAO_TO_TZ.get(ic, "UTC"))).strftime("%H:%M"),
+                              "reached": bool(r["peak_reached"])},
+                "model": r["model"], "sigma_f": r["sigma"], "rho1": r["rho1"],
+                "wx_adjustment": r.get("wx_adj"),
+            },
+            "curve": [{"ts_utc": _iso(t), "temp_f": v} for t, v in r["line"]],
+            "band_95": [{"ts_utc": _iso(t), "lo_f": lo_, "hi_f": hi_} for t, lo_, hi_ in r["band"]],
+            "high_distribution": {str(k): v for k, v in sorted(hd_i.items())},
+            "high_distribution_stats": stats,
+        }
+        fc_full[ic] = {"series": ser, "event_date": d_lst.isoformat(), "high_dist": hd,
+                       "predicted_high_f": r["predicted_high"], "day_max_f": round(dmax, 1) if dmax is not None else None}
+
+    # attach the model-vs-market bins (model prob vs live Kalshi prob + edge), per station
+    mm = dash.build_model_markets({"forecasts": fc_full, "prices": snap.get("prices", [])},
+                                  floors=six_floor_by_series)
+    mm_by_ic = {g["icao"]: g for g in mm}
+    for ic, res in result.items():
+        g = mm_by_ic.get(ic)
+        if not g:
+            res["market"] = None
+            continue
+        res["market"] = {
+            "series": g["series"], "kalshi_url": g["kalshi_url"],
+            "six_floor_f": g.get("six_floor_f"),
+            "bins": [{"label": r_["subtitle"], "floor": r_["floor"], "cap": r_["cap"],
+                      "model_p": r_["model_p"], "kalshi_p": r_["kalshi_p"], "edge": r_["misprice"],
+                      "impossible": r_["impossible"], "kalshi_yes_bid_c": r_["yes_bid"],
+                      "kalshi_yes_ask_c": r_["yes_ask"], "ticker": r_["ticker"], "volume": r_["volume"]}
+                     for r_ in g["rows"]],
+        }
+    return jsonify({
+        "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"), "now_ts": now_ts, "n_sims": n_sims,
+        "inputs_help": "peak / fit_from / fit_to are wall-clock LOCAL HH:MM; pass one value for "
+                       "all stations or a per-station map like KDEN=19:00,KSAT=15:30.",
+        "n_stations": len(result), "stations": result,
+    })
 
 
 HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (5-min)</title>
@@ -729,6 +1051,11 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
     border:1px solid #0d1117;border-radius:2px;background:#58a6ff;cursor:ew-resize}
   .fitbar .fb-lab{position:absolute;top:13px;left:0;width:100%;text-align:center;
     font-size:8px;color:#8b949e;font-family:monospace}
+  /* per-station peak-time slider (1pm-5pm local), under the bins table */
+  .peakbar{display:flex;align-items:center;gap:6px;margin:8px 0 0;
+    font-size:9px;color:#8b949e;font-family:monospace}
+  .peakbar input[type=range]{flex:0 0 150px;height:14px;accent-color:#bc8cff}
+  .peakbar .pk-lab{color:#bc8cff;font-weight:bold}
   table.mm-t td.txt{white-space:normal}
   table.mm-t td.txt a{color:#fff;text-decoration:none}
   /* bins ruled out by the 6-hour-max floor: struck through + greyed, never flagged */
@@ -949,7 +1276,7 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag){
   }
   return `<div class="loc-cell" id="loc-${c.icao}"><div class="loc-chart">${c.svg}`
     +fitBarHTML(c.icao)+`</div>`
-    +`<div class="loc-mm">${right}</div></div>`;
+    +`<div class="loc-mm">${right}${peakBarHTML(c.icao)}</div></div>`;
 }
 // click a surfaced-opportunity location -> select (if hidden) and scroll to its cell
 function gotoLoc(icao){
@@ -1061,10 +1388,45 @@ $('loc-rows').addEventListener('change',e=>{
 });
 $('loc-rows').addEventListener('pointerdown',e=>{ if(e.target.closest&&e.target.closest('.fitbar'))_dragging=true; });
 window.addEventListener('pointerup',()=>{ _dragging=false; });
+
+// ── per-station PEAK-TIME slider (1pm-5pm local wall clock) ──
+const peakState={};                          // icao -> wall minutes; null = default 15:00 LST
+function defPeakWall(ic){                     // wall-clock minutes equal to 15:00 LST
+  const off=(DATA.tzoff_s&&DATA.tzoff_s[ic]!=null)?DATA.tzoff_s[ic]/3600:0; // DST UTC offset (h)
+  const lst=(DATA.tz&&DATA.tz[ic]!=null)?DATA.tz[ic]:0;                     // LST offset (h)
+  return Math.round((15+(off-lst))*60);       // 15:00 LST expressed in wall minutes
+}
+function peakOf(ic){ return peakState[ic]!=null?peakState[ic]:defPeakWall(ic); }
+function fmtClock(mins){ let h=Math.floor(mins/60),m=((mins%60)+60)%60,ap=h<12?'am':'pm',h12=(h%12)||12;
+  return h12+':'+String(m).padStart(2,'0')+ap; }
+function peakBarHTML(ic){
+  if(!DATA.tzoff_s||DATA.tzoff_s[ic]==null) return '';
+  const v=peakOf(ic);
+  return `<div class="peakbar" data-ic="${ic}" title="drag to set this station's diurnal peak time">`
+    +`peak <input type="range" class="pk-h" min="780" max="1140" step="15" value="${v}">`
+    +`<span class="pk-lab">${fmtClock(v)}</span></div>`;
+}
+function peakParam(){
+  return Object.keys(peakState).filter(ic=>peakState[ic]!=null)
+    .map(ic=>`${ic}:${peakState[ic]}`).join(',');
+}
+$('loc-rows').addEventListener('input',e=>{
+  const inp=e.target; if(!inp.classList||!inp.classList.contains('pk-h'))return;
+  const bar=inp.closest('.peakbar'); if(!bar)return;
+  peakState[bar.dataset.ic]=+inp.value;
+  bar.querySelector('.pk-lab').textContent=fmtClock(+inp.value);
+});
+$('loc-rows').addEventListener('change',e=>{
+  const inp=e.target; if(inp.classList&&inp.classList.contains('pk-h')) refresh();
+});
+$('loc-rows').addEventListener('pointerdown',e=>{ if(e.target.closest&&e.target.closest('.peakbar'))_dragging=true; });
+
 async function refresh(){
   try{
-    const w=winParam();
-    const r=await fetch('/api/data'+(w?'?win='+encodeURIComponent(w):''),{cache:'no-store'});
+    const qs=[]; const w=winParam(), pk=peakParam();
+    if(w) qs.push('win='+encodeURIComponent(w));
+    if(pk) qs.push('peak='+encodeURIComponent(pk));
+    const r=await fetch('/api/data'+(qs.length?'?'+qs.join('&'):''),{cache:'no-store'});
     DATA=await r.json();
     renderStatus();renderSixmax();renderForecasts();renderSurfaced();renderLocations();renderOpps();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }

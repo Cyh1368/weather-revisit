@@ -13,6 +13,7 @@ import math, random
 
 W1 = 2 * math.pi / 86400.0      # one cycle / 24 h  (diurnal fundamental)
 W2 = 2 * math.pi / 43200.0      # one cycle / 12 h  (asymmetry harmonic)
+PEAK_SEC = 15.0 * 3600          # local time the 24-h fundamental is pinned to peak at
 Z95 = 1.96
 # MADIS hfmetar temperature is round-to-nearest whole °C (verified: mean residual
 # vs the 0.1°C T-group ≈ 0 over 79 pairs).  So every reading is uniform over a
@@ -78,7 +79,7 @@ def _chol(M):
 def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                     day_end_epoch=None, n_sims=N_SIMS, halfwidths=None,
                     peak_end_epoch=None, max_remaining_rise=MAX_REMAINING_RISE_F,
-                    wx_state=None):
+                    wx_state=None, peak_sec=PEAK_SEC):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
     ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
@@ -90,7 +91,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         peak_time_epoch  float      unix time of the predicted peak
         peak_reached     bool       peak time is at/behind the last reading
         n                int        observations used
-        model            str        "harmonic-{p}" (free-phase; p = 3 or 5)
+        model            str        "harmonic-{p}" ("a" = solar-phase-pinned; p=2/3, or 3/5 free)
         sigma            float      residual std-dev of the fit (°F)
         rho1             float      lag-1 residual autocorrelation
         line             [[t,ŷ]]    forecast curve, last reading -> +horizon
@@ -147,19 +148,33 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     span = obs[-1][0]
     use2 = n >= 12 and span >= 6 * 3600        # add 12-h harmonic only when rich
 
-    # Free-phase harmonic fit (cos + sin per harmonic, so the PEAK TIME is fit from the
-    # data, not pinned).  We previously anchored both phases to the solar clock (peak at
-    # 15:00) because a free fit over a morning-only arc is ill-conditioned and blows up.
-    # That fix imposed a 3pm peak on every day, systematically biasing early-/late-
-    # peaking days — unacceptable for trading.  We now let the phase float again because
-    # two later guardrails make the morning instability moot: the dashboard SUPPRESSES
-    # the forecast before 6am local (we never trade then), and the per-station sanity
-    # ceiling (obs_max + MAX_REMAINING_RISE_F) bounds any blow-up the free fit produces.
-    # By the afternoon trading window the morning rise + inflection are observed, so the
-    # phase is well-identified; when it isn't yet, the fit's own covariance is large and
-    # the daily-high Monte-Carlo widens accordingly — an honest "don't know yet" rather
-    # than a confidently-wrong 3pm peak.  p = 3 (24-h only) or 5 (with the 12-h harmonic).
+    # Solar-phase-PINNED harmonic fit (amplitudes only).  A free-phase fit (cos+sin per
+    # harmonic) lets the peak TIME float, but on the trimmed intraday arc that phase is
+    # not reliably identifiable — it's dominated by noise, so the fit blows up and the
+    # predicted high swings wildly with the fit window (measured: median window-spread
+    # 12.5°F free vs 0.9°F pinned, ~14× worse; 17/19 stations unstable free vs 3/19
+    # pinned).  We therefore PIN both harmonic phases to the solar clock and fit only
+    # their amplitudes: the 24-h fundamental peaks at PEAK_SEC (15:00 local), the 12-h
+    # asymmetry harmonic at PEAK2_SEC (~14:00; fast-warm / slow-cool).  This costs a
+    # small phase bias — but it's tiny: sweeping the pin 14:00↔16:00 moves the predicted
+    # high a median of only 1.7°F, far below the ~12°F variance it removes, so pinning is
+    # both far more stable AND more accurate in practice.  ``phase_off`` maps relative fit
+    # time t back to absolute local time (t0 is the first obs).  Needs local midnight
+    # (from day_end_epoch); falls back to a free-phase fit only when it's unknown.
+    local_mid = day_end_epoch - 86400.0 if day_end_epoch is not None else None
+    pinned = local_mid is not None
+    phase_off = (t0 - local_mid) if pinned else 0.0
+
+    # ``peak_sec`` is the pinned peak (seconds since LST midnight); default 15:00 LST,
+    # overridable per station by the dashboard's 1pm-5pm peak-time slider.  We pin ONLY
+    # the 24-h fundamental, so the fitted curve peaks EXACTLY at peak_sec — the slider,
+    # the chart peak marker, and the prediction all agree.  The 12-h asymmetry harmonic
+    # is dropped in the pinned model: with a fixed phase it shifted the COMBINED peak off
+    # the set time (sometimes to absurd hours, e.g. an 18:00 peak), broke slider↔peak
+    # consistency, and was a source of instability (negative-amplitude midnight humps).
     def basis(t):
+        if pinned:
+            return [1.0, math.cos(W1 * (t + phase_off - peak_sec))]
         b = [1.0, math.cos(W1 * t), math.sin(W1 * t)]
         if use2:
             b += [math.cos(W2 * t), math.sin(W2 * t)]
@@ -307,7 +322,16 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     # day-end epoch (it knows each station's timezone).
     high_dist = None
     if day_end_epoch is not None:
-        sim_end = day_end_epoch - t0                  # to local midnight
+        # Run the running-max sim only to the SAME horizon the predicted-high search uses
+        # (peak_end_epoch ≈ 6pm local), NOT to local midnight.  The daily high is always
+        # reached by then; simulating into the cooling evening/night adds no real upside
+        # and lets an imperfect fit climb back (e.g. a negative-amplitude pin that peaks
+        # at 3am) — which would put phantom high mass in the distribution, inconsistent
+        # with the curve/band/predicted-high.  Always run at least one step past now so a
+        # past-peak station still yields a distribution concentrated at the realised max.
+        sim_cap = peak_end_epoch if peak_end_epoch is not None else day_end_epoch
+        sim_end = min(day_end_epoch, sim_cap) - t0
+        sim_end = max(sim_end, t_last + SIM_STEP_SEC)
         if sim_end > t_last:
             nsteps = max(1, min(160, int((sim_end - t_last) / SIM_STEP_SEC)))
             dt = (sim_end - t_last) / nsteps
@@ -344,7 +368,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         "peak_time_epoch": t0 + peak_rel,
         "peak_reached": peak_rel <= t_last + 1,
         "n": n,
-        "model": f"harmonic-{p}",
+        "model": f"harmonic-{p}{'a' if pinned else ''}",   # 'a' = solar-anchored (phase pinned)
         "sigma": round(sigma, 2),
         "rho1": round(rho1, 3),
         "line": line,
