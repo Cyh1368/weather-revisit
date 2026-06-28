@@ -48,7 +48,55 @@ def fetch_hourly(icaos, hours=18, timeout=20):
         if ic not in out or t is None or c is None:
             continue
         try:
-            out[ic].append((float(t), c2f(float(c))))
+            # keep the native 0.1°C precision (aviationweather's ``temp`` is the
+            # 0.1°C T-group value) — do NOT round to whole °F; this is the precise
+            # anchor that the forecast fit/peak rely on.
+            out[ic].append((float(t), round(float(c) * 9 / 5 + 32, 1)))
+        except (TypeError, ValueError):
+            continue
+    return {ic: sorted(set(v)) for ic, v in out.items()}
+
+
+def parse_6h_max_c(raw):
+    """6-hour maximum temperature (°C, 0.1° resolution) from a raw METAR's
+    ``1xxxx`` remark group, or None if absent.
+
+    The group is ``1`` + sign digit (0=+, 1=−) + 3 digits of tenths-°C.  It is
+    emitted only in the synoptic-hour METARs (00/06/12/18Z) and reports the max
+    over the preceding 6 hours — the settlement-grade continuous maximum that the
+    instantaneous T-group and the whole-°C MADIS series both miss.
+    """
+    for tok in (raw or "").split():
+        if len(tok) == 5 and tok[0] == "1" and tok[1] in "01" and tok[2:].isdigit():
+            return (-1 if tok[1] == "1" else 1) * int(tok[2:]) / 10.0
+    return None
+
+
+def fetch_6h_max(icaos, hours=20, timeout=20):
+    """Return {icao: sorted[(epoch_s, six_c)]} of 6-hour max temps (°C).
+
+    One batched request; parses the ``1xxxx`` remark from each obs's ``rawOb``.
+    Only obs that actually carry the group (the synoptic-hour reports) appear.
+    """
+    out = {ic: [] for ic in icaos}
+    if not icaos:
+        return out
+    params = {"ids": ",".join(icaos), "format": "json",
+              "hours": int(hours), "taf": "false"}
+    url = API + "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": "weather-dashboard/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    for ob in data or []:
+        ic = ob.get("icaoId")
+        t = ob.get("obsTime")
+        if ic not in out or t is None:
+            continue
+        c = parse_6h_max_c(ob.get("rawOb", ""))
+        if c is None:
+            continue
+        try:
+            out[ic].append((float(t), c))
         except (TypeError, ValueError):
             continue
     return {ic: sorted(set(v)) for ic, v in out.items()}
@@ -58,7 +106,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--icao", default="KSEA")
     ap.add_argument("--hours", type=int, default=6)
+    ap.add_argument("--sixmax", action="store_true", help="show 6-hour max groups instead")
     args = ap.parse_args()
+    if args.sixmax:
+        res = fetch_6h_max([args.icao], max(args.hours, 14))
+        for ic, ticks in res.items():
+            for t, c in ticks:
+                hm = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%H:%MZ")
+                print(f"{ic} {hm} 6h-max {c:.1f}°C = {c2f(c)}°F")
+            print(f"{ic}: {len(ticks)} 6h-max groups")
+        return
     res = fetch_hourly([args.icao], args.hours)
     for ic, ticks in res.items():
         for t, f in ticks:

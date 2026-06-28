@@ -42,6 +42,8 @@ MADIS_HOURS = 2
 METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourly)
 METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
 PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
+MADIS_HW_F = 0.9            # MADIS 5-min is whole-°C: ±0.9°F measurement band
+METAR_HW_F = 0.09           # hourly METAR is 0.1°C: ±0.09°F band (10× tighter)
 
 UTC = datetime.timezone.utc
 
@@ -59,9 +61,11 @@ LOCK = threading.Lock()
 STATE = {
     "raw": {ic: {} for ic in STATIONS},   # ic -> {minute_epoch: temp_f}  (MADIS 5-min)
     "metar": {ic: {} for ic in STATIONS}, # ic -> {obs_epoch: temp_f}     (official hourly)
+    "sixmax": {ic: {} for ic in STATIONS},# ic -> {obs_epoch: six_c}      (6-hour max, 0.1°C)
     "prices": [],                          # live Kalshi price rows (snapshot-shaped)
     "last_madis": None,                    # epoch of last successful MADIS refresh
     "last_metar": None,                    # epoch of last successful METAR refresh
+    "last_sixmax": None,                   # epoch of last successful 6h-max refresh
     "last_prices": None,                   # epoch of last successful Kalshi quote refresh
     "errors": [],                          # recent fetch errors
 }
@@ -202,6 +206,71 @@ def refresh_metar():
     return True
 
 
+def persist_sixmax():
+    """Append-rewrite the per-LST-date 6-hour-max CSV (one row per obs that carried
+    a 1xxxx group).  data/sixmax_<date>.csv  (ts_utc,icao,six_c,six_f)."""
+    by_date = {}
+    with LOCK:
+        snap = {ic: dict(slots) for ic, slots in STATE["sixmax"].items()}
+    for ic, slots in snap.items():
+        for ep, c in slots.items():
+            d = asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC))
+            by_date.setdefault(d, []).append(
+                {"ts_utc": _iso(ep), "icao": ic, "six_c": round(c, 1),
+                 "six_f": fetch_metar.c2f(c)})
+    for d, rows in by_date.items():
+        _write(os.path.join(DATADIR, f"sixmax_{d}.csv"),
+               ["ts_utc", "icao", "six_c", "six_f"], rows)
+
+
+def refresh_sixmax():
+    """Fetch the METAR 6-hour-max (1xxxx) groups and keep the current-LST-day set
+    per station.  These are settlement-grade continuous maxima (0.1°C) reported at
+    the synoptic hours; the highest one today is a hard floor on the daily high."""
+    try:
+        obs = fetch_metar.fetch_6h_max(STATIONS, hours=METAR_HOURS)
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("sixmax")] \
+                              + [f"sixmax: {e}"]
+        return False
+    if not obs:
+        return False
+    now = datetime.datetime.now(UTC)
+    with LOCK:
+        for ic in STATIONS:
+            today = asos_temp.lst_date(ic, now)
+            for ep, c in obs.get(ic, []):
+                if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) == today:
+                    STATE["sixmax"][ic][ep] = c
+        STATE["last_sixmax"] = time.time()
+        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("sixmax")]
+    persist_sixmax()
+    return True
+
+
+def reload_sixmax_today():
+    """On startup, repopulate today's 6h-max from sixmax_<date>.csv."""
+    now = datetime.datetime.now(UTC)
+    for d in {asos_temp.lst_date(ic, now) for ic in STATIONS}:
+        path = os.path.join(DATADIR, f"sixmax_{d}.csv")
+        if not os.path.exists(path):
+            continue
+        with open(path) as f:
+            for r in csv.DictReader(f):
+                ic = r.get("icao")
+                if ic not in STATE["sixmax"]:
+                    continue
+                try:
+                    ep = datetime.datetime.fromisoformat(r["ts_utc"]).timestamp()
+                    c = float(r["six_c"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) \
+                        == asos_temp.lst_date(ic, now):
+                    STATE["sixmax"][ic][ep] = c
+
+
 def _dc(val, mult=100):
     """Kalshi dollar field -> cents number (matches collector's price schema)."""
     try:
@@ -293,6 +362,7 @@ def refresher_loop():
             if time.time() - last_metar >= METAR_REFRESH_SEC:
                 if refresh_metar():
                     last_metar = time.time()
+                refresh_sixmax()        # 6-hour-max groups update on the METAR cadence
             if time.time() - last_prices >= PRICES_REFRESH_SEC:
                 if refresh_prices():
                     last_prices = time.time()
@@ -318,12 +388,36 @@ def build_payload():
     with LOCK:
         raw = {ic: dict(slots) for ic, slots in STATE["raw"].items()}
         metar_raw = {ic: dict(slots) for ic, slots in STATE["metar"].items()}
+        six_raw = {ic: dict(slots) for ic, slots in STATE["sixmax"].items()}
         live_prices = list(STATE["prices"])
         last_madis = STATE["last_madis"]
+        last_sixmax = STATE["last_sixmax"]
         last_prices = STATE["last_prices"]
         errors = list(STATE["errors"])
     refresh_age = round(now_ts - last_madis) if last_madis else None
     prices_age = round(now_ts - last_prices) if last_prices else None
+
+    # 6-hour-max summary: newest group per station + today's high (the hard floor on
+    # the daily high, in whole °F).  six_floor_by_series feeds bin elimination.
+    sixmax_table, six_floor_by_series = [], {}
+    for ic in STATIONS:
+        items = sorted(six_raw.get(ic, {}).items())
+        if not items:
+            continue
+        newest_ep, _ = items[-1]
+        day_six_c = max(c for _, c in items)
+        six_f = fetch_metar.c2f(day_six_c)
+        ser = dash.ICAO_TO_SERIES.get(ic)
+        if ser:
+            six_floor_by_series[ser] = six_f
+        sixmax_table.append({
+            "icao": ic, "city": dash.CITY.get(ic, ic),
+            "six_f": six_f, "six_c": round(day_six_c, 1),
+            "obs_z": datetime.datetime.fromtimestamp(newest_ep, UTC).strftime("%H:%M"),
+            "age_sec": round(now_ts - newest_ep),
+        })
+    sixmax_table.sort(key=lambda x: x["icao"])
+    six_age = round(now_ts - last_sixmax) if last_sixmax else None
 
     # per-station 5-min series (sorted by time)
     merged = {}
@@ -364,9 +458,16 @@ def build_payload():
         day_end_epoch = (datetime.datetime.combine(
             d_lst + datetime.timedelta(days=1), datetime.time(0, 0))
             - datetime.timedelta(hours=off)).replace(tzinfo=UTC).timestamp()
-        r = (forecast.fit_and_predict([(ts, v) for ts, v in obs],
-                                      day_end_epoch=day_end_epoch)
-             if len(obs) >= 6 else None)
+        # Fit to BOTH series: the MADIS 5-min cloud (±0.9°F) plus the precise 0.1°C
+        # hourly METAR points (±0.09°F).  The precise points anchor the curve and,
+        # when one is at/above the running max, give the daily-high peak a tight band.
+        fit_pts = [(ts, v) for ts, v in obs]
+        fit_hw = [MADIS_HW_F] * len(fit_pts)
+        for ep, v in sorted(metar_raw.get(ic, {}).items()):
+            fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
+        r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
+                                      halfwidths=fit_hw)
+             if len(fit_pts) >= 6 else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
             fc = {"series": hser or "", "line": r["line"], "band": r["band"],
@@ -423,7 +524,8 @@ def build_payload():
                          "day_max_f": f.get("day_max_f")}
                     for ic, f in fc_map.items()}
     model_markets = dash.build_model_markets(
-        {"forecasts": snap_fc_full, "prices": snap.get("prices", [])})
+        {"forecasts": snap_fc_full, "prices": snap.get("prices", [])},
+        floors=six_floor_by_series)
 
     obs_ages = [now_ts - m[-1][0] for m in merged.values()]
     return {
@@ -433,10 +535,12 @@ def build_payload():
         "refresh_sec": REFRESH_SEC,
         "prices_age_sec": prices_age,                                # Kalshi quote age
         "n_stations": len(merged),
+        "tz": {ic: asos_temp.ICAO_TO_LST_OFFSET.get(ic, 0) for ic in merged},  # LST offset, for grouping
         "errors": errors,
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
         "contracts": contracts, "opportunities": opportunities,
         "model_markets": model_markets,
+        "sixmax": sixmax_table, "six_age_sec": six_age,
         "n_contracts": len(contracts),
     }
 
@@ -469,11 +573,40 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   table.mm-t th{padding:2px 6px}table.mm-t td{padding:2px 6px}
   table.mm-t tr.mm-buy td{background:#10301c;color:#3fb950;font-weight:bold}
   table.mm-t tr.mm-sell td{background:#3a1418;color:#f85149;font-weight:bold}
+  #surfaced tr.mm-buy td{background:#10301c;color:#3fb950;font-weight:bold}
+  #surfaced tr.mm-sell td{background:#3a1418;color:#f85149;font-weight:bold}
+  #surfaced td a{color:inherit;text-decoration:underline;cursor:pointer}
+  .loc-flash{outline:2px solid #58a6ff;outline-offset:3px;border-radius:4px}
+  /* locations grouped by time zone; two per row, each = chart + bins table */
+  .tz-head{color:#8b949e;font-size:0.85em;font-weight:bold;margin:18px 0 4px;
+           border-bottom:1px solid #21262d;padding-bottom:2px}
+  .loc-grid{display:flex;flex-wrap:wrap;gap:16px}
+  .loc-cell{display:flex;gap:10px;flex:1 1 620px;align-items:flex-start;
+            border-bottom:1px solid #161b22;padding-bottom:10px;margin-bottom:8px}
+  .loc-chart{flex:0 0 440px}.loc-chart svg{width:100%;height:auto}
+  .loc-mm{flex:1 1 auto;min-width:170px}
+  table.mm-t td.txt{white-space:normal}
+  table.mm-t td.txt a{color:#fff;text-decoration:none}
+  /* bins ruled out by the 6-hour-max floor: struck through + greyed, never flagged */
+  table.mm-t tr.mm-imp td,#surfaced tr.mm-imp td{color:#484f58;text-decoration:line-through;
+    background:#0b0f14;font-weight:normal}
+  /* 6-hour-max strip: one compact chip per station */
+  #sixmax{display:flex;flex-wrap:wrap;gap:6px 10px;margin:6px 0}
+  .six-chip{border:1px solid #21262d;border-radius:4px;padding:2px 8px;background:#0b0f14;font-size:0.82em}
+  .six-chip b{color:#f0883e}.six-chip .c{color:#8b949e}
+  .six-chip.stale{opacity:0.5}
 </style></head><body>
 <div class="header">
   <h1>Weather Live <span class="dim" style="font-size:0.6em">MADIS HF-ASOS 5-min</span></h1>
   <span class="dim" id="status">loading…</span>
 </div>
+
+<h2>6-hour max <span class="dim" id="six-meta"></span></h2>
+<p class="legend">Settlement-grade continuous maxima from the METAR <b>1xxxx</b> remark (0.1°C,
+  reported at 00/06/12/18Z). Today's highest is a <b>hard floor</b> on the daily high —
+  bins capped below it are impossible and are <span style="text-decoration:line-through;color:#484f58">struck out</span>
+  in the model-vs-market tables below.</p>
+<div id="sixmax"></div>
 
 <h2>Predicted daily high <span class="dim" id="fcast-meta"></span></h2>
 <p class="legend">MADIS HF-ASOS 5-minute series; forecast re-fit to it.
@@ -482,27 +615,30 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   &nbsp; <a href="#" id="selnone">deselect all</a> / <a href="#" id="selall2">select all</a></p>
 <table id="ftable"><thead><tr>
   <th><input type="checkbox" id="selall" title="select / deselect all" checked></th>
-  <th class="txt">City</th><th>Series</th><th>5min max °F</th><th>Pred high °F</th>
+  <th class="txt">City</th><th>Series</th><th>5min max °F <span class="dim">(settles)</span></th><th>Pred high °F</th>
   <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
 
-<h2>Model vs market — daily-high bins <span class="dim" id="mm-meta"></span></h2>
-<p class="legend">Per city, each Kalshi daily-high bin with the <b>market-implied probability</b>
-  (YES mid), our <b>model probability</b> from the running-max Monte-Carlo, and the
-  <b>edge</b> = model − market (points). Highlighted when |edge| ≥ 8 pts:
-  <span class="yes">green = model says YES underpriced</span> (buy YES),
-  <span class="no">red = overpriced</span> (buy NO). Click a city for its market.</p>
-<div id="mm" class="mm-grid"></div>
+<h2>Surfaced opportunities <span class="dim" id="surf-meta"></span></h2>
+<p class="legend">A daily-high bin is surfaced when <b>(model &gt; 75% and edge &gt; +20 pts)</b> or
+  <b>(model &lt; 25% and edge &lt; −20 pts)</b> — but never a bin priced ≥ 90% or ≤ 3% on Kalshi.
+  Edge = model − market (pts). <span class="yes">green = buy YES</span>,
+  <span class="no">red = buy NO</span>.</p>
+<table id="surfaced"><thead><tr>
+  <th class="txt">Location</th><th class="txt">Bin</th><th>Kalshi</th><th>Model</th><th>Edge</th>
+</tr></thead><tbody></tbody></table>
 
-<h2>Temperature charts <span class="dim" style="font-size:0.7em">merged 5-min series; forecast fit to it</span></h2>
-<p class="legend">
-  <b style="color:#58a6ff">━ 5-min temp °F</b> &nbsp;|&nbsp; <b style="color:#58a6ff">○ official hourly METAR</b> &nbsp;|&nbsp;
-  <b style="color:#d29922">┄ HIGH bin edge</b> &nbsp;|&nbsp; <b style="color:#a371f7">┄ LOW bin edge</b> &nbsp;|&nbsp;
-  <b style="color:#3fb950">┄ reached</b> &nbsp;|&nbsp; <b style="color:#f0883e">━ day max</b> &nbsp;|&nbsp;
-  <b style="color:#58a6ff">┄ forecast</b> + <b style="color:#58a6ff">95% band</b> &nbsp;<b style="color:#f0883e">● pred high</b>
-  &nbsp;|&nbsp; <b style="color:#c9d1d9">┊ now</b> (obs label shows data-refresh age, always &lt; 30s)
-</p>
-<div class="chart-grid" id="charts"></div>
+<h2>By location — chart &amp; model vs market <span class="dim" id="mm-meta"></span></h2>
+<p class="legend">Each row is one location: the 5-minute temperature chart (left) and its Kalshi
+  daily-high bins (right) — <b>market-implied</b> vs our <b>model</b> probability, <b>edge</b> =
+  model − market (pts), highlighted when |edge| ≥ 8 pts
+  (<span class="yes">green = buy YES</span>, <span class="no">red = buy NO</span>).
+  <br><b style="color:#58a6ff">━ 5-min temp</b> &nbsp; <b style="color:#58a6ff">○ hourly METAR</b> &nbsp;
+  <b style="color:#d29922">┄ HIGH edge</b> &nbsp; <b style="color:#a371f7">┄ LOW edge</b> &nbsp;
+  <b style="color:#3fb950">┄ reached</b> &nbsp; <b style="color:#f0883e">━ MADIS-max</b> &nbsp;
+  <b style="color:#58a6ff">┄ forecast</b>+<b style="color:#58a6ff">band</b> &nbsp;
+  <b style="color:#bc8cff">○ pred high</b></p>
+<div id="loc-rows"></div>
 
 <h2>Potential opportunities <span class="dim" id="opp-meta"></span></h2>
 <table id="otable"><thead><tr>
@@ -512,7 +648,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 
 <h2>Latest obs (5-min) <span class="dim" id="metar-meta"></span></h2>
 <table id="mtable"><thead><tr>
-  <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>Day max</th><th>Day min</th>
+  <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>MADIS max</th><th>Day min</th>
   <th>Obs (Z)</th><th>Age</th><th>n</th>
 </tr></thead><tbody></tbody></table>
 
@@ -520,9 +656,9 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 let DATA={};
 const $=id=>document.getElementById(id);
 // Chart-selection controls (master checkbox + text links).
-$('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderCharts(); renderModelMarkets(); };
-$('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderCharts(); renderModelMarkets(); };
-$('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderCharts(); renderModelMarkets(); };
+$('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderLocations(); };
+$('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderLocations(); };
+$('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderLocations(); };
 function fmtAge(s){ if(s==null) return '?'; return s<90?s+'s':Math.round(s/60)+'m'; }
 function renderStatus(){
   const o=DATA.obs_age_sec;            // time since newest MADIS observation
@@ -554,6 +690,27 @@ function syncSelAll(){
   box.checked=nSel>0;
   box.indeterminate=nSel>0&&nSel<rows.length;
 }
+function renderSixmax(){
+  const rows=(DATA.sixmax||[]).slice().sort((a,b)=>(a.city||'').localeCompare(b.city||''));
+  if(!rows.length){
+    $('sixmax').innerHTML='<span class="dim">No 6-hour-max groups yet today (next at the synoptic hour).</span>';
+    $('six-meta').textContent=''; return; }
+  $('sixmax').innerHTML=rows.map(s=>{
+    const st=s.age_sec!=null&&s.age_sec>25200?' stale':'';   // >7h: no fresh synoptic ob
+    return `<span class="six-chip${st}" title="${s.icao} · obs ${s.obs_z}Z · floor on daily high">`
+      +`${s.city} <b>${s.six_f}°</b> <span class="c">(${s.six_c}C ${s.obs_z}Z)</span></span>`;
+  }).join('');
+  const age=DATA.six_age_sec;
+  $('six-meta').textContent=`— ${rows.length} stations · refreshed ${age==null?'?':fmtAge(age)+' ago'}`;
+}
+// MADIS max as a quantization-aware cell: midpoint + the settled whole-°F range
+// its ±0.9°F band spans (round-half-up of the edges).  e.g. 96.8 -> "96.8 (96–98)"
+function maxBand(v){
+  if(v==null) return '';
+  const lo=Math.floor((v-0.9)+0.5), hi=Math.floor((v+0.9)+0.5);
+  const rng=lo===hi?`${lo}`:`${lo}–${hi}`;
+  return `${v}<span class="dim"> (${rng})</span>`;
+}
 function renderForecasts(){
   const rows=(DATA.forecasts||[]).slice().sort((a,b)=>(a.city||'').localeCompare(b.city||''));
   $('ftable').querySelector('tbody').innerHTML=rows.map(f=>{
@@ -564,51 +721,117 @@ function renderForecasts(){
     const ck=isSel(f.icao)?'checked':'';
     return `<tr><td><input type="checkbox" class="selbox" data-icao="${f.icao}" ${ck}></td>`
       +`<td class="txt"><b>${name}</b></td><td class="dim">${f.series||''}</td>`
-      +`<td>${f.day_max_f??''}</td>`
+      +`<td>${maxBand(f.day_max_f)}</td>`
       +`<td style="color:#f0883e"><b>${ph}</b></td><td class="dim">${ci}</td>`
       +`<td>${f.peak_z||''}${f.peak_z?'Z':''}</td><td>${st}</td>`
       +`<td class="dim">${f.n_obs??''}</td><td class="txt dim">${f.model||''}</td></tr>`;
   }).join('');
   $('ftable').querySelectorAll('.selbox').forEach(b=>b.onchange=()=>{
-    setSel(b.dataset.icao,b.checked); syncSelAll(); renderCharts(); renderModelMarkets();
+    setSel(b.dataset.icao,b.checked); syncSelAll(); renderLocations();
   });
   syncSelAll();
   $('fcast-meta').textContent=`— ${rows.length} stations`;
 }
-function renderCharts(){
-  const sel=(DATA.charts||[]).filter(c=>isSel(c.icao));
-  $('charts').innerHTML=sel.length?sel.map(c=>c.svg).join('')
-    :'<p class="dim">No stations selected — tick rows above to show charts.</p>';
-}
 const MM_THRESH=0.08;
-function renderModelMarkets(){
-  const all=DATA.model_markets||[];
-  const groups=all.filter(g=>isSel(g.icao));
-  if(!groups.length){
-    $('mm').innerHTML=all.length
-      ?'<p class="dim">No stations selected — tick rows above to show model-vs-market tables.</p>'
-      :'<p class="dim">No model distributions yet — stations need ≥6 five-minute obs today.</p>';
-    $('mm-meta').textContent=''; return; }
+const TZNAME={'-5':'Eastern','-6':'Central','-7':'Mountain','-8':'Pacific'};
+// compact bin label from strikes: both -> "80-81", cap-only -> "≤73", floor-only -> "≥82"
+function binLabel(r){
+  if(r.floor!=null&&r.cap!=null) return `${r.floor}-${r.cap}`;
+  if(r.cap!=null) return `≤${r.cap-1}`;
+  if(r.floor!=null) return `≥${r.floor+1}`;
+  return r.subtitle||'';
+}
+// Surfaced opportunities: strong model conviction AND a big edge, ignoring bins the
+// market already prices at the extremes.  Scans every location's bins (not filtered
+// by the chart selection).
+function renderSurfaced(){
+  const out=[];
+  (DATA.model_markets||[]).forEach(g=>{(g.rows||[]).forEach(r=>{
+    if(r.impossible) return;                                     // 6h-max rules it out
+    const kp=r.kalshi_p, mp=r.model_p, mis=r.misprice;
+    if(kp==null||mp==null||mis==null) return;
+    if(kp>=0.90||kp<=0.03) return;                               // skip extreme-priced bins
+    if(!((mp>0.75&&mis>0.20)||(mp<0.25&&mis<-0.20))) return;     // surfacing rule
+    out.push({city:g.city,icao:g.icao,bin:binLabel(r),kp,mp,mis});
+  });});
+  out.sort((a,b)=>Math.abs(b.mis)-Math.abs(a.mis));
+  const pct=v=>(100*v).toFixed(0)+'%';
+  const tb=$('surfaced').querySelector('tbody');
+  if(!out.length){
+    tb.innerHTML='<tr><td colspan="5" class="dim">No surfaced opportunities right now.</td></tr>';
+    $('surf-meta').textContent='— 0'; return; }
+  tb.innerHTML=out.map(o=>{
+    const e=100*o.mis, edge=(e>0?'+':'')+e.toFixed(0), cls=o.mis>0?'mm-buy':'mm-sell';
+    const name=`<a href="#loc-${o.icao}" onclick="gotoLoc('${o.icao}');return false;">${o.city}</a>`;
+    return `<tr class="${cls}"><td class="txt"><b>${name}</b></td><td class="txt">${o.bin}</td>`
+      +`<td>${pct(o.kp)}</td><td>${pct(o.mp)}</td><td>${edge}</td></tr>`;
+  }).join('');
+  $('surf-meta').textContent=`— ${out.length}`;
+}
+// Locations grouped by time zone (Eastern at top → Pacific at bottom), two per row;
+// each cell = temperature chart (left) + its model-vs-market bins (right).
+function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag){
+  const g=mmByIcao[c.icao];
   const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
-  $('mm').innerHTML=groups.map(g=>{
+  let right;
+  if(g&&g.rows&&g.rows.length){
     const rows=g.rows.map(r=>{
+      if(r.impossible){                                  // ruled out by the 6h-max floor
+        return `<tr class="mm-imp"><td class="txt">${r.subtitle||''}</td>`
+          +`<td>${pct(r.kalshi_p)}</td><td>0%</td><td>—</td></tr>`;
+      }
       let edge='—',cls='';
       if(r.misprice!=null){ const e=100*r.misprice; edge=(e>0?'+':'')+e.toFixed(0);
-        if(Math.abs(r.misprice)>=MM_THRESH) cls=r.misprice>0?'mm-buy':'mm-sell'; }
+        if(Math.abs(r.misprice)>=MM_THRESH){ cls=r.misprice>0?'mm-buy':'mm-sell'; onFlag(); } }
       return `<tr class="${cls}"><td class="txt">${r.subtitle||''}</td>`
         +`<td>${pct(r.kalshi_p)}</td><td>${pct(r.model_p)}</td><td>${edge}</td></tr>`;
     }).join('');
     const name=g.kalshi_url?`<a href="${g.kalshi_url}" target="_blank" rel="noopener">${g.city}</a>`:g.city;
-    const om=g.obs_max==null?'':`max ${g.obs_max}°`;
+    const om=g.obs_max==null?'':`MADIS-max ${g.obs_max}°`;
     const ph=g.pred_hi==null?'':` · pred ${g.pred_hi.toFixed(0)}°`;
-    return `<div class="mm-card"><div class="mm-h"><b>${name}</b>`
-      +`<span class="dim">${om}${ph}</span></div>`
+    const sm=sixByIcao[c.icao];
+    const sx=sm==null?'':` · 6hr-max ${sm}°`;
+    right=`<div class="mm-h"><b>${name}</b><span class="dim">${om}${ph}${sx}</span></div>`
       +`<table class="mm-t"><thead><tr><th class="txt">Bin</th><th>Kalshi</th>`
-      +`<th>Model</th><th>Edge</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  }).join('');
-  const flagged=groups.reduce((n,g)=>n
-    +g.rows.filter(r=>r.misprice!=null&&Math.abs(r.misprice)>=MM_THRESH).length,0);
-  $('mm-meta').textContent=`— ${groups.length} cities, ${flagged} flagged`;
+      +`<th>Model</th><th>Edge</th></tr></thead><tbody>${rows}</tbody></table>`;
+  } else {
+    right=`<div class="mm-h"><b>${cityByIcao[c.icao]||c.icao}</b></div>`
+      +`<p class="dim">No daily-high bins yet (needs ≥6 obs &amp; open contracts).</p>`;
+  }
+  return `<div class="loc-cell" id="loc-${c.icao}"><div class="loc-chart">${c.svg}</div>`
+    +`<div class="loc-mm">${right}</div></div>`;
+}
+// click a surfaced-opportunity location -> select (if hidden) and scroll to its cell
+function gotoLoc(icao){
+  if(!isSel(icao)){ setSel(icao,true); syncSelAll(); renderForecasts(); renderLocations(); }
+  const el=document.getElementById('loc-'+icao);
+  if(el){ el.scrollIntoView({behavior:'smooth',block:'center'});
+    el.classList.add('loc-flash'); setTimeout(()=>el.classList.remove('loc-flash'),1500); }
+}
+function renderLocations(){
+  const charts=(DATA.charts||[]).filter(c=>isSel(c.icao));
+  const mmByIcao={}; (DATA.model_markets||[]).forEach(g=>{mmByIcao[g.icao]=g;});
+  const cityByIcao={}; (DATA.metar||[]).forEach(m=>{cityByIcao[m.icao]=m.city||m.icao;});
+  const sixByIcao={}; (DATA.sixmax||[]).forEach(s=>{sixByIcao[s.icao]=s.six_f;});
+  const tz=DATA.tz||{};
+  if(!charts.length){
+    $('loc-rows').innerHTML='<p class="dim">No stations selected — tick rows above.</p>';
+    $('mm-meta').textContent=''; return; }
+  // group by LST offset, order east (-5) -> west (-8)
+  const groups={};
+  charts.forEach(c=>{ const o=(tz[c.icao]==null?99:tz[c.icao]); (groups[o]=groups[o]||[]).push(c); });
+  const offs=Object.keys(groups).map(Number).sort((a,b)=>b-a);
+  let flagged=0; const onFlag=()=>{flagged++;};
+  let html='';
+  offs.forEach(o=>{
+    const cells=groups[o].sort((a,b)=>(cityByIcao[a.icao]||a.icao).localeCompare(cityByIcao[b.icao]||b.icao));
+    const label=TZNAME[String(o)]||(o===99?'Other':('UTC'+(o>=0?'+':'')+o));
+    const utc=o===99?'':` <span class="dim">(UTC${o>=0?'+':''}${o} · ${cells.length})</span>`;
+    html+=`<div class="tz-head">${label}${utc}</div><div class="loc-grid">`
+      +cells.map(c=>locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag)).join('')+'</div>';
+  });
+  $('loc-rows').innerHTML=html;
+  $('mm-meta').textContent=`— ${charts.length} locations, ${flagged} bins flagged`;
 }
 function renderOpps(){
   const rows=(DATA.opportunities||[]).slice().sort((a,b)=>(a.yes_ask??999)-(b.yes_ask??999));
@@ -634,7 +857,7 @@ function renderMetar(){
 }
 async function refresh(){
   try{ const r=await fetch('/api/data',{cache:'no-store'}); DATA=await r.json();
-    renderStatus();renderForecasts();renderModelMarkets();renderCharts();renderOpps();renderMetar();
+    renderStatus();renderSixmax();renderForecasts();renderSurfaced();renderLocations();renderOpps();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
 }
 refresh(); setInterval(refresh,30000);
@@ -648,8 +871,10 @@ def index():
 
 def start_background():
     reload_today()
+    reload_sixmax_today()               # restore today's 6h-max floors
     refresh_madis()                     # prime the data source before first request
     refresh_metar()                     # prime the official hourly-METAR overlay
+    refresh_sixmax()                    # prime the 6-hour-max (settlement-grade) floors
     refresh_prices()                    # prime live Kalshi quotes
     threading.Thread(target=refresher_loop, daemon=True).start()
 

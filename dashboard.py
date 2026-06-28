@@ -101,6 +101,9 @@ def to_int(v):
 
 
 HORIZON_SEC = 5 * 3600          # how far past the last reading every chart projects
+# MADIS hfmetar temperature is whole-°C (round-to-nearest), so each reading is
+# uniform over ±0.5°C = ±0.9°F.  We render that band rather than a bare point.
+Q_HALF_F = 0.9
 
 
 # ── SVG temperature chart ────────────────────────────────────────────────────
@@ -243,17 +246,15 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         p.append(f'<line x1="{xn:.1f}" y1="{T}" x2="{xn:.1f}" y2="{T+ph}" '
                  f'stroke="#c9d1d9" stroke-width="1" stroke-dasharray="3 2" opacity="0.65"/>')
 
-    # mark the predicted daily HIGH at the predicted peak time
-    if fc:
-        pt = fc.get("peak_time_epoch")
-        ph_v = fc.get("predicted_high_f")
-        if pt is not None and ph_v is not None and x0 <= pt <= x1:
-            ec = "#f0883e"
-            xpk = px(pt)
-            p.append(f'<circle cx="{xpk:.1f}" cy="{py(ph_v):.1f}" r="3" fill="{ec}"/>')
-
+    # 5-min series drawn as a ±0.9°F quantization ribbon (each whole-°C reading is an
+    # interval, not a point) with a thin centre line.  A ribbon is the readable form
+    # of a per-point error bar at ~200-point density; an explicit error-bar tick is
+    # added on the latest reading below.
+    top = " ".join(f"{px(t):.1f},{py(v + Q_HALF_F):.1f}" for t, v in zip(xs, ys))
+    bot = " ".join(f"{px(t):.1f},{py(v - Q_HALF_F):.1f}" for t, v in zip(reversed(xs), reversed(ys)))
+    p.append(f'<polygon points="{top} {bot}" fill="#58a6ff" fill-opacity="0.18" stroke="none"/>')
     pts = " ".join(f"{px(t):.1f},{py(v):.1f}" for t, v in zip(xs, ys))
-    p.append(f'<polyline points="{pts}" fill="none" stroke="#58a6ff" stroke-width="2" opacity="0.5"/>')
+    p.append(f'<polyline points="{pts}" fill="none" stroke="#58a6ff" stroke-width="1.2" opacity="0.6"/>')
 
     # official hourly METAR obs: bigger hollow dots in the series colour, scattered
     # over the 5-min jagged line (same temperature, coarser official cadence).
@@ -264,18 +265,41 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                          f'stroke="#58a6ff" stroke-width="1.4"/>')
 
     lt, lv = xs[-1], ys[-1]
-    p.append(f'<circle cx="{px(lt):.1f}" cy="{py(lv):.1f}" r="3.5" fill="#58a6ff"/>')
+    # explicit ±0.9°F error bar on the latest reading (caps + whisker)
+    xl = px(lt)
+    p.append(f'<line x1="{xl:.1f}" y1="{py(lv-Q_HALF_F):.1f}" x2="{xl:.1f}" y2="{py(lv+Q_HALF_F):.1f}" '
+             f'stroke="#58a6ff" stroke-width="1.3"/>')
+    for cap in (lv - Q_HALF_F, lv + Q_HALF_F):
+        p.append(f'<line x1="{xl-3:.1f}" y1="{py(cap):.1f}" x2="{xl+3:.1f}" y2="{py(cap):.1f}" '
+                 f'stroke="#58a6ff" stroke-width="1.3"/>')
+    p.append(f'<circle cx="{xl:.1f}" cy="{py(lv):.1f}" r="3.5" fill="#58a6ff"/>')
     # current temperature, parked in the bottom-right corner rather than beside the
     # last-obs dot (which crowds the predicted-high marker and obs label there)
     p.append(f'<text x="{L+pw:.1f}" y="{T+ph-5:.1f}" fill="#58a6ff" font-size="13" '
              f'font-weight="bold" text-anchor="end" font-family="monospace">{lv:g}°</text>')
 
-    # day-max (orange) and, when there's a low market, day-min (cyan) references
+    # day-max (orange) drawn as a ±0.9°F band (the running max is itself a quantized
+    # reading), with the midpoint line on top; day-min (cyan) when there's a low market
+    p.append(f'<rect x="{L}" y="{py(day_max+Q_HALF_F):.1f}" width="{pw}" '
+             f'height="{abs(py(day_max-Q_HALF_F)-py(day_max+Q_HALF_F)):.1f}" '
+             f'fill="#f0883e" fill-opacity="0.12"/>')
     p.append(f'<line x1="{L}" y1="{py(day_max):.1f}" x2="{L+pw}" y2="{py(day_max):.1f}" '
-             f'stroke="#f0883e" stroke-width="1" opacity="0.4"/>')
+             f'stroke="#f0883e" stroke-width="1" opacity="0.5"/>')
     if low_cuts:
         p.append(f'<line x1="{L}" y1="{py(day_min):.1f}" x2="{L+pw}" y2="{py(day_min):.1f}" '
                  f'stroke="#39c5cf" stroke-width="1" opacity="0.4"/>')
+
+    # predicted daily HIGH — purple dot at (predicted peak time, predicted high),
+    # drawn last so it stays visible on top of the orange day-max line and the
+    # forecast band.  The value itself is shown in the header line.
+    if fc:
+        pt = fc.get("peak_time_epoch")
+        ph_v = fc.get("predicted_high_f")
+        if pt is not None and ph_v is not None and x0 <= pt <= x1:
+            # larger HOLLOW circle so it and the orange day-max line stay separately
+            # visible where they overlap (pred-high often equals the running max)
+            p.append(f'<circle cx="{px(pt):.1f}" cy="{py(ph_v):.1f}" r="5.5" '
+                     f'fill="none" stroke="#bc8cff" stroke-width="1.7"/>')
 
     # settled daily HIGH (authoritative CLI / reconciled max) — bold green rule.
     if settled_high is not None and lo <= settled_high <= hi:
@@ -299,8 +323,14 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     # Header line 1: running 5-min max so far + the bin it currently settles, plus
     # day-min for low markets.  Header line 2: predicted daily high + its bin
     # (moved up from the in-chart peak marker so both bins read at a glance).
-    mx_bin = high_bin_label(day_max, high_cuts)
-    mx_txt = f"max {day_max:g}° → {mx_bin}" if mx_bin else f"max {day_max:g}°"
+    # MADIS-max as an uncertainty-aware interval: the running max is a quantized
+    # reading, so report midpoint ±0.9°F and the settled whole-°F range it spans
+    # (round-half-up of the band edges).  The point estimate is the MIDPOINT, never
+    # the upper bound — the true peak is as likely to sit at the low end (Vegas).
+    lo_set = int(math.floor((day_max - Q_HALF_F) + 0.5))
+    hi_set = int(math.floor((day_max + Q_HALF_F) + 0.5))
+    rng = f"{lo_set}°" if lo_set == hi_set else f"{lo_set}–{hi_set}°"
+    mx_txt = f"MADIS-max {day_max:g}° ±0.9 ({rng})"
     if low_cuts:
         mx_txt += f" · min {day_min:g}°"
     p.append(f'<text x="{L+pw}" y="11" fill="#f0883e" font-size="10" text-anchor="end" '
@@ -545,14 +575,21 @@ def yes_prob(dist, floor, cap):
     return None
 
 
-def build_model_markets(snap):
+def build_model_markets(snap, floors=None):
     """Per-city model-vs-market table for the daily-high bins.
 
     For each station with a forecast distribution (``high_dist``), pair every
     HIGH contract for the matching event date with: the market-implied prob
     (YES mid), the model prob (from the running-max Monte-Carlo), and the edge
     (model − market).  Grouped by city, one small table each.
+
+    ``floors`` (optional) maps a HIGH series ticker -> a hard lower bound on the
+    settled daily high in whole °F, derived from the METAR 6-hour-max group.  Any
+    bin whose entire range sits below that floor (``cap < floor``) is impossible —
+    the day already reached a temperature it can't fall under — so it is flagged
+    ``impossible`` and its model prob is pinned to 0 (the UI strikes it out).
     """
+    floors = floors or {}
     fc = snap.get("forecasts", {}) or {}
     info = {}
     for icao, f in fc.items():
@@ -582,20 +619,37 @@ def build_model_markets(snap):
     for ser, prs in by_ser.items():
         meta = info[ser]
         dist = meta["dist"]
+        floor_f = floors.get(ser)
         rows = []
         for pr in prs:
             floor, cap = to_int(pr.get("floor_strike")), to_int(pr.get("cap_strike"))
             mp = yes_prob(dist, floor, cap)
             if mp is None:
                 continue
+            # The 6-hour-max group is a confirmed temperature the station already
+            # reached, so the settled high cannot be below it: a bin is impossible
+            # (model prob 0) when the TOP of its YES range is below that floor.  The
+            # top is ``cap`` for an "F° to C°" bin but ``cap-1`` for a cap-only
+            # "C-1° or below" tail (its YES set is high ≤ cap-1, not ≤ cap) — using
+            # ``cap`` there missed the boundary case (e.g. floor reached 92 leaves
+            # "91° or below" impossible, yet cap=92 < 92 is False).  Floor-only
+            # "or above" tails are never impossible from a lower floor.
+            bin_top = None
+            if cap is not None:
+                bin_top = cap if floor is not None else cap - 1
+            impossible = (floor_f is not None and bin_top is not None and bin_top < floor_f)
+            if impossible:
+                mp = 0.0
             yb, ya = to_num(pr.get("yes_bid_c")), to_num(pr.get("yes_ask_c"))
             kp = ((yb + ya) / 200.0) if (yb is not None and ya is not None) else None
             rows.append({
                 "subtitle": pr.get("subtitle", ""),
+                "floor": floor, "cap": cap,
                 "sort": floor if floor is not None
                 else (cap - 1 if cap is not None else -999),
                 "kalshi_p": kp, "model_p": round(mp, 4),
                 "misprice": round(mp - kp, 4) if kp is not None else None,
+                "impossible": impossible,
                 "yes_bid": yb, "yes_ask": ya,
                 "ticker": pr.get("ticker", ""),
                 "volume": to_num(pr.get("volume_fp")),
@@ -605,7 +659,7 @@ def build_model_markets(snap):
             "series": ser, "icao": meta["icao"],
             "city": meta["city"], "kalshi_url": meta["kalshi_url"],
             "event_date": meta["event_date"], "pred_hi": meta["pred_hi"],
-            "obs_max": meta["obs_max"], "rows": rows,
+            "obs_max": meta["obs_max"], "six_floor_f": floor_f, "rows": rows,
         })
     out.sort(key=lambda g: g["city"])
     return out
@@ -629,7 +683,7 @@ def api_data():
     contracts = build_contracts(snap)
     charts, metar_table = build_charts(snap, date_str)
     opportunities = build_opportunities(snap, contracts, date_str)
-    model_markets = build_model_markets(snap)
+    model_markets = build_model_markets(snap, floors=snap.get("six_floors"))
     n_signals = sum(1 for c in contracts if c["trade_signal"] == 1)
 
     # Latest-observation age per station (minutes), from the METAR table.
@@ -704,6 +758,7 @@ HTML = """<!DOCTYPE html>
   table.mm-t th { padding:2px 6px; } table.mm-t td { padding:2px 6px; }
   table.mm-t tr.mm-buy td  { background:#10301c; color:#3fb950; font-weight:bold; }
   table.mm-t tr.mm-sell td { background:#3a1418; color:#f85149; font-weight:bold; }
+  table.mm-t tr.mm-imp td  { color:#484f58; text-decoration:line-through; background:#0b0f14; font-weight:normal; }
   .pill { padding:1px 7px; border-radius:9px; font-size:0.9em; background:#1c3a22; color:#3fb950; }
   .controls { margin:6px 0; font-size:0.85em; color:#8b949e; }
   select, input { background:#161b22; color:#c9d1d9; border:1px solid #30363d; border-radius:4px;
@@ -745,9 +800,9 @@ HTML = """<!DOCTYPE html>
   <b style="color:#d29922">┄ HIGH bin edge</b> (reached when day max ≥ line) &nbsp;|&nbsp;
   <b style="color:#a371f7">┄ LOW bin edge</b> (reached when day min ≤ line) &nbsp;|&nbsp;
   <b style="color:#3fb950">┄ reached</b> &nbsp;|&nbsp;
-  <b style="color:#f0883e">━ day max</b> &nbsp;<b style="color:#39c5cf">━ day min</b> &nbsp;|&nbsp;
+  <b style="color:#f0883e">━ MADIS-max</b> &nbsp;<b style="color:#39c5cf">━ day min</b> &nbsp;|&nbsp;
   <b style="color:#58a6ff">┄ diurnal forecast</b> + <b style="color:#58a6ff">95% band</b> (24h harmonic fit) &nbsp;
-  <b style="color:#f0883e">● pred high</b> &nbsp;|&nbsp;
+  <b style="color:#bc8cff">● pred high</b> &nbsp;|&nbsp;
   <b style="color:#6e7681">┊ last obs</b> &nbsp; <b style="color:#c9d1d9">┊ now</b> (obs is often minutes stale)
 </p>
 <div class="chart-grid" id="charts"></div>
@@ -768,7 +823,7 @@ HTML = """<!DOCTYPE html>
 
 <h2>Latest METAR <span class="dim" id="metar-meta"></span></h2>
 <table id="mtable"><thead><tr>
-  <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>Day max</th><th>Day min</th><th>Obs (Z)</th><th>Lag</th><th>Obs today</th>
+  <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>MADIS max</th><th>Day min</th><th>Obs (Z)</th><th>Lag</th><th>Obs today</th>
 </tr></thead><tbody></tbody></table>
 
 <script>
@@ -902,6 +957,10 @@ function renderModelMarkets(){
   const pct = v => v==null ? '—' : (100*v).toFixed(0)+'%';
   host.innerHTML = groups.map(g=>{
     const rows = g.rows.map(r=>{
+      if(r.impossible){                                  // ruled out by the 6h-max floor
+        return `<tr class="mm-imp"><td class="txt">${r.subtitle||''}</td>`
+          + `<td>${pct(r.kalshi_p)}</td><td>0%</td><td>—</td></tr>`;
+      }
       let edge='—', cls='';
       if(r.misprice!=null){
         const e = 100*r.misprice;
@@ -921,7 +980,7 @@ function renderModelMarkets(){
       + `<th>Model</th><th>Edge</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }).join('');
   const flagged = groups.reduce((n,g)=>n
-    + g.rows.filter(r=>r.misprice!=null && Math.abs(r.misprice)>=MM_THRESH).length, 0);
+    + g.rows.filter(r=>!r.impossible && r.misprice!=null && Math.abs(r.misprice)>=MM_THRESH).length, 0);
   document.getElementById('mm-meta').textContent =
     `— ${groups.length} cities, ${flagged} flagged`;
 }

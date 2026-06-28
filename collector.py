@@ -17,6 +17,7 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kalshi_auth import Kalshi
 from forecast import fit_and_predict
+from fetch_metar import parse_6h_max_c
 
 # ── Config ────────────────────────────────────────────────────────────────────
 HERE   = os.path.dirname(os.path.abspath(__file__))
@@ -198,6 +199,10 @@ def fetch_metar_history(icao, hours=3):
 # { icao -> { date -> {"temps": [(obs_ts, F)], "max": int, "min": int} } }
 _day_state = {}
 _last_obs_ts = {}   # icao -> last obs_ts_utc seen (to detect new readings)
+# 6-hour-max (settlement-grade continuous max, 0.1°C) from the METAR 1xxxx group,
+# reported at synoptic hours.  { icao -> { date -> max six_c } }.  Today's max is a
+# hard floor on the daily high used to rule out impossible Kalshi bins.
+_six_state = {}
 
 
 def seed_day_state_from_csv():
@@ -265,14 +270,19 @@ def update_station(icao, ts_utc_str):
     if icao not in _day_state:
         _day_state[icao] = {}
         try:
-            hist = fetch_metar_history(icao, hours=4)
+            hist = fetch_metar_history(icao, hours=20)   # cover the day's synoptic 1xxxx groups
             for o in hist:
                 ts_epoch = o.get("obsTime"); tc = o.get("temp")
-                if ts_epoch is None or tc is None: continue
+                if ts_epoch is None: continue
+                six_c = parse_6h_max_c(o.get("rawOb", ""))
                 for tz_name in set(v[1] for v in SERIES.values() if v[0] == icao):
                     z = ZoneInfo(tz_name)
                     dt_l = datetime.datetime.fromtimestamp(ts_epoch, tz=z)
                     d = dt_l.date()
+                    if six_c is not None:
+                        cur6 = _six_state.setdefault(icao, {}).get(d)
+                        _six_state[icao][d] = six_c if cur6 is None else max(cur6, six_c)
+                    if tc is None: break
                     f_val = c2f(tc)
                     _day_state[icao].setdefault(d, {"temps": [], "max": f_val, "min": f_val})
                     _day_state[icao][d]["temps"].append((ts_epoch, f_val))
@@ -285,10 +295,14 @@ def update_station(icao, ts_utc_str):
     # 3) Inject current reading into day state (keyed by all relevant local dates)
     added_to_dates = set()
     cur_dt_utc = datetime.datetime.fromisoformat(obs_ts)
+    cur_six_c = parse_6h_max_c(cur.get("raw", ""))   # 6h-max group if this is a synoptic ob
     for tz_name in set(v[1] for v in SERIES.values() if v[0] == icao):
         z = ZoneInfo(tz_name)
         dt_l = cur_dt_utc.astimezone(z)
         d = dt_l.date()
+        if cur_six_c is not None:
+            cur6 = _six_state.setdefault(icao, {}).get(d)
+            _six_state[icao][d] = cur_six_c if cur6 is None else max(cur6, cur_six_c)
         if d not in added_to_dates:
             added_to_dates.add(d)
             _day_state[icao].setdefault(d, {"temps": [], "max": temp_f, "min": temp_f})
@@ -607,6 +621,17 @@ def tick():
             except ValueError:
                 pass
 
+        # 6-hour-max floors per HIGH series: today's highest 1xxxx max (whole °F).
+        # The settled daily high cannot be below this, so the dashboard strikes out
+        # any bin capped under it.
+        six_floors = {}
+        for icao, by_date in _six_state.items():
+            hser = ICAO_TO_HIGH_SERIES.get(icao)
+            if not hser or not by_date:
+                continue
+            cur_six = max(by_date.items(), key=lambda kv: kv[0])[1]
+            six_floors[hser] = c2f(cur_six)
+
         snapshot = {
             "ts_utc": ts_str,
             "cutoffs": {s: sorted(v) for s, v in cutoffs.items()},
@@ -614,6 +639,7 @@ def tick():
             "signals": snap_signals,
             "prices": snap_prices,
             "forecasts": snap_forecasts,
+            "six_floors": six_floors,
         }
         tmp = os.path.join(DATADIR, "snapshot.json.tmp")
         with open(tmp, "w") as f:

@@ -16,6 +16,13 @@ W2 = 2 * math.pi / 43200.0      # one cycle / 12 h  (asymmetry harmonic)
 PEAK_SEC = 15.0 * 3600          # local hour the 24-h diurnal fundamental peaks at
 PEAK2_SEC = 14.0 * 3600         # local hour the 12-h asymmetry harmonic peaks at
 Z95 = 1.96
+# MADIS hfmetar temperature is round-to-nearest whole °C (verified: mean residual
+# vs the 0.1°C T-group ≈ 0 over 79 pairs).  So every reading is uniform over a
+# symmetric ±0.5°C = ±0.9°F band.  Q_HALF_F is that half-width; Q_STD is the std of
+# a uniform of full width 1°C (=1.8°F): 1.8/√12.  We propagate this everywhere so
+# the fit/high never claims precision finer than the feed actually has.
+Q_HALF_F = 0.9
+Q_STD = 1.8 / math.sqrt(12.0)   # ≈ 0.52 °F
 HORIZON_SEC = 5 * 3600          # how far past the last reading the curve is drawn
 STEP_SEC = 600                  # sampling step for the curve / high search
 SIM_STEP_SEC = 900              # Monte-Carlo step for the daily-high distribution
@@ -59,7 +66,7 @@ def _chol(M):
 
 
 def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
-                    day_end_epoch=None, n_sims=N_SIMS):
+                    day_end_epoch=None, n_sims=N_SIMS, halfwidths=None):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
     ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
@@ -86,7 +93,20 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     """
     if not temps:
         return None
-    pts = sorted(temps)
+    # Each observation carries a measurement half-width (°F): whole-°C MADIS points
+    # are ±Q_HALF_F, precise 0.1°C hourly METAR points are ~±0.09°F.  Mixing them
+    # lets the precise points pin the curve and, crucially, the peak (the seed for
+    # the running-max sim) when one lands at/above the running max.  ``halfwidths``
+    # is parallel to ``temps``; default = all MADIS-quantized (reproduces the old
+    # behaviour exactly).  The OLS fit still weights points equally — the residual
+    # is dominated by genuine sub-harmonic weather noise, not measurement error, so
+    # optimal weights are ~equal anyway; the precise points earn their keep by
+    # entering the cloud and by giving the peak a tight band.
+    temps = list(temps)
+    hw_in = list(halfwidths) if halfwidths is not None else [Q_HALF_F] * len(temps)
+    trip = sorted(zip(temps, hw_in), key=lambda x: x[0][0])
+    pts = [t for t, _ in trip]
+    hws = [h for _, h in trip]
     if len(pts) < 6:
         return None
     t0 = pts[0][0]
@@ -146,6 +166,12 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     sse = sum(r * r for r in resid)
     dof = n - p
     sigma = math.sqrt(sse / dof) if dof > 0 else 0.0
+    # Quantization-aware: the observations are whole-°C band MIDPOINTS, so the OLS
+    # central fit is unchanged (a symmetric error leaves the midpoint the best
+    # input).  But the predictive spread must not fall below the ±0.9°F measurement
+    # band — a deceptively smooth day would otherwise claim sub-quantization
+    # certainty — so floor the residual std at the quantization std.
+    sigma = max(sigma, Q_STD)
     t_last = obs[-1][0]
 
     # Residual AR(1) / Ornstein-Uhlenbeck structure.  Intraday temperature
@@ -200,7 +226,9 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         if hi_v is None or yhat > hi_v:
             hi_v, hi_t = yhat, tt
 
-    obs_max = max(f for _, f in obs)
+    imax = max(range(n), key=lambda i: obs[i][1])
+    obs_max = obs[imax][1]
+    obs_max_hw = hws[imax]                        # measurement band of the peak point
     if obs_max >= hi_v:                          # already peaked above the fit
         peak_rel = max(obs, key=lambda q: q[1])[0]
         predicted_high = obs_max
@@ -233,7 +261,12 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                 z = [random.gauss(0.0, 1.0) for _ in range(p)]
                 bstar = [beta[a] + sigma * sum(L[a][k] * z[k] for k in range(a + 1))
                          for a in range(p)]
-                e, pk = e_last, obs_max
+                # The observed running max's true value is uniform over its own
+                # measurement band (±obs_max_hw): ±0.9°F for a whole-°C MADIS peak,
+                # but only ~±0.09°F if a precise 0.1°C METAR/SPECI reading is the max
+                # — collapsing the high distribution onto that value.
+                e = e_last
+                pk = obs_max + random.uniform(-obs_max_hw, obs_max_hw)
                 for bv in bvecs:
                     m = sum(bstar[a] * bv[a] for a in range(p))
                     e = rho * e + random.gauss(0.0, sd_inn)
