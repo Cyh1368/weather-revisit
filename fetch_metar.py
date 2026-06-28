@@ -48,9 +48,12 @@ def fetch_hourly(icaos, hours=18, timeout=20):
         if ic not in out or t is None or c is None:
             continue
         try:
-            # keep the native 0.1°C precision (aviationweather's ``temp`` is the
-            # 0.1°C T-group value) — do NOT round to whole °F; this is the precise
-            # anchor that the forecast fit/peak rely on.
+            # aviationweather's ``temp`` (and the T-group it mirrors) is advertised
+            # as 0.1°C, but US ASOS reports WHOLE °F underneath: empirically every
+            # value lands within 0.08°F of an integer °F (only 12% are whole °C).  So
+            # the real resolution is 1°F (±0.5°F band, see METAR_HW_F) — finer than
+            # MADIS's whole-°C but NOT the 0.1°C it claims.  Keep the 0.1°F here so the
+            # back-converted value stays faithful; the band is applied downstream.
             out[ic].append((float(t), round(float(c) * 9 / 5 + 32, 1)))
         except (TypeError, ValueError):
             continue

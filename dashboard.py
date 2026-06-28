@@ -295,11 +295,24 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
     if fc:
         pt = fc.get("peak_time_epoch")
         ph_v = fc.get("predicted_high_f")
-        if pt is not None and ph_v is not None and x0 <= pt <= x1:
+        if pt is not None and ph_v is not None:
+            # Keep the existing display range (never stretch the y-axis to the pred
+            # high); clamp the marker's height into the plot so it stays on-chart.
+            cy = max(T, min(T + ph, py(ph_v)))
             # larger HOLLOW circle so it and the orange day-max line stay separately
-            # visible where they overlap (pred-high often equals the running max)
-            p.append(f'<circle cx="{px(pt):.1f}" cy="{py(ph_v):.1f}" r="5.5" '
-                     f'fill="none" stroke="#bc8cff" stroke-width="1.7"/>')
+            # visible where they overlap (pred-high often equals the running max).
+            if x0 <= pt <= x1:
+                # peak time is on-screen: solid outline at its true (time, height)
+                p.append(f'<circle cx="{px(pt):.1f}" cy="{cy:.1f}" r="5.5" '
+                         f'fill="none" stroke="#bc8cff" stroke-width="1.7"/>')
+            else:
+                # peak is later than (or before) the visible window — park the circle
+                # at the near edge at the predicted-high HEIGHT, with a DOTTED outline
+                # to signal that only its height is meaningful, not its time position.
+                edge = L + pw if pt > x1 else L
+                p.append(f'<circle cx="{edge:.1f}" cy="{cy:.1f}" r="5.5" '
+                         f'fill="none" stroke="#bc8cff" stroke-width="1.7" '
+                         f'stroke-dasharray="2 2.5"/>')
 
     # settled daily HIGH (authoritative CLI / reconciled max) — bold green rule.
     if settled_high is not None and lo <= settled_high <= hi:

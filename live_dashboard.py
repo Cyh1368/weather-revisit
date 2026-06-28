@@ -22,6 +22,7 @@ Persistence (the "data collection"):
 """
 import csv, os, json, time, datetime, threading
 from concurrent.futures import ThreadPoolExecutor
+from zoneinfo import ZoneInfo
 
 from flask import Flask, jsonify, render_template_string
 
@@ -43,7 +44,25 @@ METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourl
 METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
 PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
 MADIS_HW_F = 0.9            # MADIS 5-min is whole-°C: ±0.9°F measurement band
-METAR_HW_F = 0.09           # hourly METAR is 0.1°C: ±0.09°F band (10× tighter)
+# Hourly METAR is NOT the 0.1°C it advertises.  Verified empirically (215 obs across
+# 12 stations): every value sits within 0.08°F of a whole °F, while only 12% are whole
+# °C — the station reports in WHOLE °F and the API re-expresses it as 0.1°C.  So the
+# true resolution is 1°F → ±0.5°F band, not the ±0.09°F we assumed.  Still tighter
+# than MADIS's ±0.9°F, but it no longer collapses the daily-high distribution onto a
+# single value when a METAR is the running max.
+METAR_HW_F = 0.5
+FORECAST_START_HOUR = 6      # don't forecast/signal a new day before 6am wall-clock local
+PEAK_SEARCH_END_HOUR = 18    # search the daily-high peak out to 6pm local (the cap)
+# Wall-clock (DST-aware) timezone per station, used ONLY for the 6am wake-up gate.
+# Day BOUNDARIES still use the LST standard offset (settlement-correct); but the
+# "morning ramp has begun" check follows the sun, i.e. real local time — so in summer
+# Eastern stations wake at 6am EDT, not 6am EST.  Arizona (KPHX) never observes DST,
+# which America/Phoenix handles automatically.
+_OFFSET_TO_TZ = {-5: "America/New_York", -6: "America/Chicago",
+                 -7: "America/Denver", -8: "America/Los_Angeles"}
+ICAO_TO_TZ = {ic: ("America/Phoenix" if ic == "KPHX"
+                   else _OFFSET_TO_TZ.get(off, "UTC"))
+              for ic, off in asos_temp.ICAO_TO_LST_OFFSET.items()}
 
 UTC = datetime.timezone.utc
 
@@ -135,6 +154,27 @@ def reload_today():
 
 
 # ── background refresher ─────────────────────────────────────────────────────
+def _prune_stale():
+    """Drop any point whose LST date is no longer the station's current day.
+
+    ``_ingest``/``refresh_*`` only ever ADD current-day points; without this a
+    process running across local midnight would keep yesterday's readings forever,
+    so the daily-high fit would span two days and report yesterday's afternoon peak
+    as today's high.  Pruning makes the day genuinely renew at local midnight.
+    Call under LOCK."""
+    now = datetime.datetime.now(UTC)
+    for key in ("raw", "metar", "sixmax"):
+        for ic in STATIONS:
+            slots = STATE[key].get(ic)
+            if not slots:
+                continue
+            today = asos_temp.lst_date(ic, now)
+            stale = [ep for ep in slots
+                     if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) != today]
+            for ep in stale:
+                del slots[ep]
+
+
 def _ingest(fetched):
     """Merge a {icao: [(epoch,f)]} MADIS fetch into STATE['raw'], keeping only
     current-LST-day points per station."""
@@ -386,6 +426,7 @@ def build_payload():
     now = datetime.datetime.now(UTC)
     now_ts = now.timestamp()
     with LOCK:
+        _prune_stale()                       # renew the day: drop pre-today points
         raw = {ic: dict(slots) for ic, slots in STATE["raw"].items()}
         metar_raw = {ic: dict(slots) for ic, slots in STATE["metar"].items()}
         six_raw = {ic: dict(slots) for ic, slots in STATE["sixmax"].items()}
@@ -458,6 +499,18 @@ def build_payload():
         day_end_epoch = (datetime.datetime.combine(
             d_lst + datetime.timedelta(days=1), datetime.time(0, 0))
             - datetime.timedelta(hours=off)).replace(tzinfo=UTC).timestamp()
+        # The diurnal daily-high fit only makes sense once the morning ramp has
+        # begun: between local midnight and dawn it sees only the overnight minimum
+        # and extrapolates a garbage high.  Hold off until 6am LST so no stale /
+        # noisy forecast (and no signal built from it) appears overnight.  Use the
+        # DST-aware wall clock (the ramp follows the sun), not the LST offset.
+        local_now = now.astimezone(ZoneInfo(ICAO_TO_TZ.get(ic, "UTC")))
+        awake = local_now.hour >= FORECAST_START_HOUR
+        # Cap the daily-high peak search at 6pm local (the high is essentially always
+        # in by then) so the predicted high is found at the real afternoon turnover,
+        # not at the still-climbing display-horizon edge.
+        peak_end_epoch = local_now.replace(
+            hour=PEAK_SEARCH_END_HOUR, minute=0, second=0, microsecond=0).timestamp()
         # Fit to BOTH series: the MADIS 5-min cloud (±0.9°F) plus the precise 0.1°C
         # hourly METAR points (±0.09°F).  The precise points anchor the curve and,
         # when one is at/above the running max, give the daily-high peak a tight band.
@@ -466,8 +519,8 @@ def build_payload():
         for ep, v in sorted(metar_raw.get(ic, {}).items()):
             fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
         r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
-                                      halfwidths=fit_hw)
-             if len(fit_pts) >= 6 else None)
+                                      halfwidths=fit_hw, peak_end_epoch=peak_end_epoch)
+             if awake and len(fit_pts) >= 6 else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
             fc = {"series": hser or "", "line": r["line"], "band": r["band"],

@@ -27,6 +27,18 @@ HORIZON_SEC = 5 * 3600          # how far past the last reading the curve is dra
 STEP_SEC = 600                  # sampling step for the curve / high search
 SIM_STEP_SEC = 900              # Monte-Carlo step for the daily-high distribution
 N_SIMS = 2500                   # paths per daily-high distribution
+# One-sided, per-station-adaptive sanity ceiling on the predicted high (°F).  NOT a
+# prior — it never pulls a realistic fit.  A morning fit can extrapolate an impossible
+# afternoon peak (KDEN 137°F); we forbid the predicted high from exceeding the running
+# observed max by more than MAX_REMAINING_RISE_F.  Because it is anchored to each
+# station's OWN obs_max it is naturally tight where it must be (Phoenix, already at 91°F
+# at dawn) and loose where the day really can still climb — a single global amplitude
+# cap can't do that (it must clear Denver's genuine ~18°F swing, far too big for
+# Phoenix).  Crucially it is afternoon-safe: by the time you'd trade, obs_max is within
+# a few °F of the true high, so obs_max + 22°F is never reached and the prediction is
+# returned exactly as the data gives it — zero bias.  Propagated to the daily-high
+# Monte-Carlo and the drawn band so the table, chart, and signals stay consistent.
+MAX_REMAINING_RISE_F = 22.0
 
 
 def _solve(A, b):
@@ -66,7 +78,8 @@ def _chol(M):
 
 
 def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
-                    day_end_epoch=None, n_sims=N_SIMS, halfwidths=None):
+                    day_end_epoch=None, n_sims=N_SIMS, halfwidths=None,
+                    peak_end_epoch=None, max_remaining_rise=MAX_REMAINING_RISE_F):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
     ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
@@ -94,8 +107,9 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     if not temps:
         return None
     # Each observation carries a measurement half-width (°F): whole-°C MADIS points
-    # are ±Q_HALF_F, precise 0.1°C hourly METAR points are ~±0.09°F.  Mixing them
-    # lets the precise points pin the curve and, crucially, the peak (the seed for
+    # are ±Q_HALF_F, hourly METAR points are ±0.5°F (whole-°F resolution — they only
+    # *look* 0.1°C; see METAR_HW_F).  Mixing them lets the tighter points pin the
+    # curve and the peak (the seed for
     # the running-max sim) when one lands at/above the running max.  ``halfwidths``
     # is parallel to ``temps``; default = all MADIS-quantized (reproduces the old
     # behaviour exactly).  The OLS fit still weights points equally — the residual
@@ -166,6 +180,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     sse = sum(r * r for r in resid)
     dof = n - p
     sigma = math.sqrt(sse / dof) if dof > 0 else 0.0
+
     # Quantization-aware: the observations are whole-°C band MIDPOINTS, so the OLS
     # central fit is unchanged (a symmetric error leaves the midpoint the best
     # input).  But the predictive spread must not fall below the ±0.9°F measurement
@@ -207,21 +222,37 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         corr = e_last * math.exp(-delta / tau) if delta >= 0 else 0.0
         return yhat + corr                           # persistence-corrected mean
 
+    # Per-station sanity ceiling (see MAX_REMAINING_RISE_F): the day can't be predicted
+    # to rise more than this above the running observed max.  obs-anchored, so it self-
+    # scales per station and never binds an afternoon fit.  Applied to the drawn curve/
+    # band, the predicted high, and the running-max Monte-Carlo so all three agree.
+    obs_max_val = max(y for _, y in obs)
+    ceiling = obs_max_val + max_remaining_rise
+
     # Forecast curve + AR(1) band for plotting (last reading -> +horizon).
     steps = max(1, int(horizon_sec // step_sec))
     line, band = [], []
     for i in range(steps + 1):
         tt = t_last + horizon_sec * i / steps
-        c = center_at(tt)
+        c = min(center_at(tt), ceiling)
         _, se = se_at(tt)
         line.append([t0 + tt, round(c, 2)])
-        band.append([t0 + tt, round(c - Z95 * se, 2), round(c + Z95 * se, 2)])
+        band.append([t0 + tt, round(c - Z95 * se, 2), round(min(c + Z95 * se, ceiling), 2)])
 
-    # Daily high = max of the fitted mean curve over the whole day so far + horizon.
-    gsteps = max(1, int((span + horizon_sec) // step_sec))
+    # Daily high = max of the fitted mean curve.  The search must run deep enough to
+    # actually REACH the afternoon peak, not just the (short) display horizon — early
+    # in the day the curve is still climbing at +horizon, so a horizon-bounded search
+    # pins the "high" to a still-rising edge.  Search out to ``peak_end_epoch`` (the
+    # 6pm-local cap the caller passes) when given; the daily high is essentially always
+    # reached by then, and the cap stops the anchored curve being read absurdly far
+    # out.  The visible line/band above are unchanged (still only horizon_sec long).
+    search_rel = ((peak_end_epoch - t0) if peak_end_epoch is not None
+                  else span + horizon_sec)
+    search_rel = max(search_rel, span)            # never search less than observed span
+    gsteps = max(1, int(search_rel // step_sec))
     hi_v = hi_t = None
     for i in range(gsteps + 1):
-        tt = (span + horizon_sec) * i / gsteps
+        tt = search_rel * i / gsteps
         yhat, _ = predict_mean(tt)
         if hi_v is None or yhat > hi_v:
             hi_v, hi_t = yhat, tt
@@ -235,6 +266,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     else:
         peak_rel = hi_t
         predicted_high = hi_v
+    predicted_high = min(predicted_high, ceiling)     # sanity ceiling (morning blow-ups)
     peak_se = se_at(peak_rel)[1]
 
     # Daily-high distribution via running-max Monte-Carlo (the contracts settle on
@@ -263,7 +295,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                          for a in range(p)]
                 # The observed running max's true value is uniform over its own
                 # measurement band (±obs_max_hw): ±0.9°F for a whole-°C MADIS peak,
-                # but only ~±0.09°F if a precise 0.1°C METAR/SPECI reading is the max
+                # but only ±0.5°F if a whole-°F METAR/SPECI reading is the max
                 # — collapsing the high distribution onto that value.
                 e = e_last
                 pk = obs_max + random.uniform(-obs_max_hw, obs_max_hw)
@@ -273,7 +305,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                     v = m + e
                     if v > pk:
                         pk = v
-                k = int(round(pk))
+                k = int(round(min(pk, ceiling)))      # same sanity ceiling as the high
                 counts[k] = counts.get(k, 0) + 1
             inv = 1.0 / n_sims
             high_dist = {k: round(c * inv, 4) for k, c in sorted(counts.items())}
