@@ -75,6 +75,59 @@ SURF_GATE_LO_MIN = 10 * 60   # only sweep a station whose local time is within t
 SURF_GATE_HI_MIN = 21 * 60   # window (cost bound; superset of the report-time slider)
 SURF_N_SIMS = 800            # MC paths per sweep point (lighter than the main 2500)
 SURF_GRID = list(range(SURF_GRID_LO_MIN, SURF_GRID_HI_MIN + 1, SURF_GRID_STEP_MIN))
+
+# Per-station DEFAULT diurnal-peak prior, in LOCAL-STANDARD-TIME hours (the pin the
+# forecast uses when the user hasn't dragged the peak slider).  Set to each station's
+# OBSERVED most-likely peak time (the dry-day argmax of the diurnal curve) — coastal /
+# Gulf / tropical stations peak hours earlier (sea breeze, marine layer), interior
+# stations later; see peak-timing-report.md.  LST = observed wall-clock peak − 1h (DST);
+# wall conversion (default_peak_wall) re-adds the live DST offset.  Values are a prior
+# from a short history, meant to be tuned as more days land; anything not listed (or with
+# too little / too variable data, e.g. KDCA, KDEN) falls back to DEFAULT_PEAK_LST_H.
+DEFAULT_PEAK_LST_H = 15.0
+# IMPORTANT: the prior should sit where the daily max is REACHED, not at an early argmax.
+# Coastal/Gulf/marine stations genuinely reach their max early then hold or decline (sea
+# breeze) — keep them early.  But continental/desert stations (KATL, KPHX) keep CLIMBING
+# through the early afternoon; an early pin truncates that climb and makes the model badly
+# UNDER-predict the daily high (verified live 2026-06-29: a 12:30 pin gave KPHX 93° while
+# it was still rising at 9am toward a Kalshi-implied 103°; KATL 90° vs Kalshi 97°).  For
+# those we pin mid-afternoon (≈ the plateau, not the early argmax of one flat-top day).
+PEAK_PRIOR_LST_H = {
+    # Eastern — coastal early-reachers (hold/decline after) stay early; interior climbs later
+    "KMIA": 11.0, "KATL": 14.5, "KPHL": 12.0, "KBOS": 12.5,   # KDCA: no clean day -> default
+    # Central
+    "KHOU": 11.5, "KMSY": 13.5, "KMDW": 13.5, "KOKC": 13.5,
+    "KDFW": 13.5, "KAUS": 14.0, "KMSP": 14.0, "KSAT": 14.5,
+    # Mountain — desert peaks mid-to-late afternoon
+    "KPHX": 15.0,                                             # KDEN: genuinely late -> default
+    # Pacific
+    "KLAX": 11.5, "KSFO": 10.5, "KLAS": 14.5, "KSEA": 15.0,
+}
+PEAK_SLIDER_LO_MIN = 11 * 60   # 11:00 — peak slider's lower bound (wall clock); coastal
+PEAK_SLIDER_HI_MIN = 19 * 60   # stations genuinely peak this early (sea breeze / marine)
+
+# Likely window (LOCAL wall-clock minutes) in which the station SETTLES to its daily high
+# — i.e. when the contract is effectively decided — from the last ~3 days of observations,
+# DRY/normal-weather days only.  A confident RANGE (not a point): bracket of when the max
+# is typically reached/held.  Shown as text by each chart.  See peak-timing-report.md;
+# tune as more days land.  Wall-clock (current season); stations not listed get no caption.
+PEAK_RANGE_WALL = {
+    "KMIA": (690, 840),  "KATL": (720, 1020), "KPHL": (780, 960),  "KDCA": (840, 990),
+    "KBOS": (600, 1020), "KMDW": (810, 990),  "KMSP": (840, 1020), "KMSY": (810, 960),
+    "KDFW": (810, 1050), "KHOU": (690, 990),  "KOKC": (840, 1020), "KSAT": (870, 1020),
+    "KAUS": (840, 1020), "KDEN": (900, 1050), "KPHX": (780, 1020), "KLAS": (900, 1050),
+    "KLAX": (690, 900),  "KSFO": (660, 810),  "KSEA": (900, 1050),
+}
+
+
+def default_peak_wall(ic, off_s):
+    """Per-station default peak as wall-clock minutes-after-midnight (DST-aware), clamped
+    to the slider range.  ``off_s`` is the station's current UTC offset in seconds.  Mirror
+    of the client's ``defPeakWall`` so the model pin and the slider's default thumb match."""
+    prior = PEAK_PRIOR_LST_H.get(ic, DEFAULT_PEAK_LST_H)
+    lst_h = asos_temp.ICAO_TO_LST_OFFSET.get(ic, 0)
+    wall = round((prior + (off_s / 3600.0 - lst_h)) * 60)
+    return max(PEAK_SLIDER_LO_MIN, min(PEAK_SLIDER_HI_MIN, wall))
 # Wall-clock (DST-aware) timezone per station, used ONLY for the 6am wake-up gate.
 # Day BOUNDARIES still use the LST standard offset (settlement-correct); but the
 # "morning ramp has begun" check follows the sun, i.e. real local time — so in summer
@@ -458,16 +511,22 @@ def load_snapshot():
 
 
 # ── assemble the API payload ─────────────────────────────────────────────────
-def build_payload(windows=None, peaks=None):
+def build_payload(windows=None, peaks=None, only=None):
     """``windows`` maps icao -> (from_hour, to_hour) in LOCAL time (each 0-23 or None),
     restricting which observations that station's fit / Monte-Carlo / predicted high
     use — letting the user drop the stale flat overnight plateau that drags the diurnal
     fit (and can make it read 'already peaked').  It does NOT change the plotted 5-min
     line, the running max, or signals' settlement data — only what the forecast fits.
     ``peaks`` maps icao -> peak wall-clock minutes-after-midnight (e.g. 960 = 4pm local);
-    overrides where the diurnal peak is pinned for that station (the 1pm-5pm slider)."""
+    overrides where the diurnal peak is pinned for that station (the 11am-7pm slider)."""
     windows = windows or {}
     peaks = peaks or {}
+    # ``only`` (optional) restricts the expensive per-station work (fit, Monte-Carlo
+    # peak sweep, SVG chart) to a subset of icaos — used when a single station's
+    # fit-window / peak slider changes so we recompute just that one station instead
+    # of all of them.  The returned charts/forecasts/model_markets/surfaced_sweep then
+    # cover only ``only``; the client merges them into its cached payload by icao.
+    only = set(only) if only else None
     now = datetime.datetime.now(UTC)
     now_ts = now.timestamp()
     with LOCK:
@@ -533,6 +592,8 @@ def build_payload(windows=None, peaks=None):
     sweep_dists = {}                     # icao -> {peak_wall_min: high_dist} (surfaced sweep)
     local_min_by = {}                    # icao -> current local minutes-after-midnight
     for ic in sorted(merged):
+        if only is not None and ic not in only:
+            continue                          # single-station update: skip the rest
         pts = [(datetime.datetime.fromtimestamp(ts, UTC), v) for ts, v in merged[ic]]
         obs = [(ts, v) for ts, v in merged[ic]]
         dmax = max(v for _, v in obs); dmin = min(v for _, v in obs)
@@ -595,16 +656,16 @@ def build_payload(windows=None, peaks=None):
             wx_state = fetch_metar.classify_wx(
                 wx_now.get("wx"), wx_now.get("precip_in"), wx_now.get("visib"),
                 spread=spread)
-        # user-selected peak time (wall-clock minutes after local midnight) -> seconds
-        # since LST midnight, which is what the fit's pinned basis expects.  Default
-        # (not set) leaves forecast.PEAK_SEC (15:00 LST).
+        # Peak time (wall-clock minutes after local midnight) -> seconds since LST
+        # midnight, which is what the fit's pinned basis expects.  A user drag overrides;
+        # otherwise we use the per-station prior (PEAK_PRIOR_LST_H), converted to the
+        # DST-aware wall clock and clamped to the slider's range so the default always
+        # sits on a draggable thumb.  Default and override share one conversion path so
+        # the model pin and the slider's default thumb agree exactly.
         local_mid = day_end_epoch - 86400.0
-        if ic in peaks:
-            ph = int(peaks[ic])
-            peak_sec = (local_now.replace(hour=ph // 60, minute=ph % 60, second=0,
-                                          microsecond=0).timestamp() - local_mid)
-        else:
-            peak_sec = forecast.PEAK_SEC
+        ph = peaks.get(ic, default_peak_wall(ic, tzoff_s[ic]))
+        peak_sec = (local_now.replace(hour=ph // 60, minute=ph % 60, second=0,
+                                      microsecond=0).timestamp() - local_mid)
         r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
                                       halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
                                       wx_state=wx_state, peak_sec=peak_sec)
@@ -733,10 +794,17 @@ def build_payload(windows=None, peaks=None):
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
         "contracts": contracts, "opportunities": opportunities,
         "model_markets": model_markets,
+        "peak_range": PEAK_RANGE_WALL,         # likely daily-high settle window (wall min)
+        "peak_prior_lst": PEAK_PRIOR_LST_H,    # per-station default peak (LST hours)
+        "default_peak_lst": DEFAULT_PEAK_LST_H,
+        "peak_slider_min": PEAK_SLIDER_LO_MIN, "peak_slider_max": PEAK_SLIDER_HI_MIN,
         "surf_grid": SURF_GRID,                # peak wall-minutes swept (surfaced opps)
         "surfaced_sweep": surfaced_sweep,      # per-bin model_p across the sweep
         "sixmax": sixmax_table, "six_age_sec": six_age,
         "n_contracts": len(contracts),
+        # When set, this payload covers only these icaos; the client merges it into
+        # its cached full payload by icao instead of replacing it wholesale.
+        "partial": sorted(only) if only is not None else None,
     }
 
 
@@ -766,7 +834,10 @@ def api_data():
             peaks[ic] = max(0, min(1439, int(float(mn))))
         except (TypeError, ValueError):
             continue
-    return jsonify(build_payload(windows=windows, peaks=peaks))
+    # ?only=KDCA,KSAT  recompute just these stations (single-slider what-if); the
+    # client patches the result into its cached payload by icao.
+    only = [s for s in request.args.get("only", "").split(",") if s] or None
+    return jsonify(build_payload(windows=windows, peaks=peaks, only=only))
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1099,8 +1170,17 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   .loc-grid{display:flex;flex-wrap:wrap;gap:16px}
   .loc-cell{display:flex;gap:10px;flex:1 1 620px;align-items:flex-start;
             border-bottom:1px solid #161b22;padding-bottom:10px;margin-bottom:8px}
+  /* while the model is recomputing after a slider drag: dim the whole grid and
+     block all pointer input so sliders can't be dragged mid-calculation */
+  #loc-rows.recalc{opacity:.4;pointer-events:none;filter:grayscale(1);transition:opacity .1s}
+  #loc-rows.recalc::after{content:"recalculating model…";position:sticky;top:4px;
+    display:block;text-align:center;color:#bc8cff;font-family:monospace;font-size:11px;
+    pointer-events:none}
   .loc-chart{flex:0 0 440px}.loc-chart svg{width:100%;height:auto}
   .loc-mm{flex:1 1 auto;min-width:170px}
+  /* "likely daily-high settle window" caption under each chart */
+  .peakrange{font-size:9px;color:#8b949e;font-family:monospace;margin:3px 0 0 38px;width:342px}
+  .peakrange b{color:#d2a8ff}
   /* per-station fit-window range bar (dual thumb over local hours 0-24) */
   .fitbar{position:relative;height:26px;width:342px;margin:1px 0 0 38px}
   .fitbar .fb-track{position:absolute;left:0;right:0;top:8px;height:4px;background:#21262d;border-radius:2px}
@@ -1115,7 +1195,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
     border:1px solid #0d1117;border-radius:2px;background:#58a6ff;cursor:ew-resize}
   .fitbar .fb-lab{position:absolute;top:13px;left:0;width:100%;text-align:center;
     font-size:8px;color:#8b949e;font-family:monospace}
-  /* per-station peak-time slider (1pm-5pm local), under the bins table */
+  /* per-station peak-time slider (11am-7pm local), under the bins table */
   .peakbar{display:flex;align-items:center;gap:6px;margin:8px 0 0;
     font-size:9px;color:#8b949e;font-family:monospace}
   .peakbar input[type=range]{flex:0 0 150px;height:14px;accent-color:#bc8cff}
@@ -1519,7 +1599,7 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag){
       +`<p class="dim">No daily-high bins yet (needs ≥6 obs &amp; open contracts).</p>`;
   }
   return `<div class="loc-cell" id="loc-${c.icao}"><div class="loc-chart">${c.svg}`
-    +fitBarHTML(c.icao)+`</div>`
+    +fitBarHTML(c.icao)+peakRangeHTML(c.icao)+`</div>`
     +`<div class="loc-mm">${right}${peakBarHTML(c.icao)}</div></div>`;
 }
 // click a surfaced-opportunity location -> select (if hidden) and scroll to its cell
@@ -1615,26 +1695,39 @@ $('loc-rows').addEventListener('input',e=>{
   bar.querySelector('.fb-lab').textContent='fit '+hhmm(w.lo,ic)+'–'+(w.hi!=null?hhmm(w.hi,ic):'now');
 });
 $('loc-rows').addEventListener('change',e=>{
-  const inp=e.target; if(inp.classList&&(inp.classList.contains('fb-lo')||inp.classList.contains('fb-hi'))) refresh();
+  const inp=e.target; if(!inp.classList||!(inp.classList.contains('fb-lo')||inp.classList.contains('fb-hi')))return;
+  const bar=inp.closest('.fitbar'); refresh(true, bar&&bar.dataset.ic);
 });
 $('loc-rows').addEventListener('pointerdown',e=>{ if(e.target.closest&&e.target.closest('.fitbar'))_dragging=true; });
 window.addEventListener('pointerup',()=>{ _dragging=false; });
 
-// ── per-station PEAK-TIME slider (1pm-5pm local wall clock) ──
-const peakState={};                          // icao -> wall minutes; null = default 15:00 LST
-function defPeakWall(ic){                     // wall-clock minutes equal to 15:00 LST
+// ── per-station PEAK-TIME slider (11am–7pm wall clock) ──
+const peakState={};                          // icao -> wall minutes; null = per-station default
+function defPeakWall(ic){                     // per-station prior (LST hours) -> wall minutes,
   const off=(DATA.tzoff_s&&DATA.tzoff_s[ic]!=null)?DATA.tzoff_s[ic]/3600:0; // DST UTC offset (h)
   const lst=(DATA.tz&&DATA.tz[ic]!=null)?DATA.tz[ic]:0;                     // LST offset (h)
-  return Math.round((15+(off-lst))*60);       // 15:00 LST expressed in wall minutes
+  const prior=(DATA.peak_prior_lst&&DATA.peak_prior_lst[ic]!=null)
+    ?DATA.peak_prior_lst[ic]:(DATA.default_peak_lst!=null?DATA.default_peak_lst:15);
+  const lo=DATA.peak_slider_min!=null?DATA.peak_slider_min:780;
+  const hi=DATA.peak_slider_max!=null?DATA.peak_slider_max:1140;
+  return Math.max(lo,Math.min(hi,Math.round((prior+(off-lst))*60)));        // clamp to slider
 }
 function peakOf(ic){ return peakState[ic]!=null?peakState[ic]:defPeakWall(ic); }
 function fmtClock(mins){ let h=Math.floor(mins/60),m=((mins%60)+60)%60,ap=h<12?'am':'pm',h12=(h%12)||12;
   return h12+':'+String(m).padStart(2,'0')+ap; }
+// Likely window the station settles to its daily high (local), from the last ~3 dry days.
+function peakRangeHTML(ic){
+  const r=DATA.peak_range&&DATA.peak_range[ic]; if(!r) return '';
+  return `<div class="peakrange">⏱ likely daily high reached <b>${fmtClock(r[0])}–${fmtClock(r[1])}</b> local`
+    +` <span class="dim">(past 3 days, normal wx)</span></div>`;
+}
 function peakBarHTML(ic){
   if(!DATA.tzoff_s||DATA.tzoff_s[ic]==null) return '';
   const v=peakOf(ic);
+  const lo=DATA.peak_slider_min!=null?DATA.peak_slider_min:780;
+  const hi=DATA.peak_slider_max!=null?DATA.peak_slider_max:1140;
   return `<div class="peakbar" data-ic="${ic}" title="drag to set this station's diurnal peak time">`
-    +`peak <input type="range" class="pk-h" min="780" max="1140" step="15" value="${v}">`
+    +`peak <input type="range" class="pk-h" min="${lo}" max="${hi}" step="15" value="${v}">`
     +`<span class="pk-lab">${fmtClock(v)}</span></div>`;
 }
 function peakParam(){
@@ -1648,19 +1741,39 @@ $('loc-rows').addEventListener('input',e=>{
   bar.querySelector('.pk-lab').textContent=fmtClock(+inp.value);
 });
 $('loc-rows').addEventListener('change',e=>{
-  const inp=e.target; if(inp.classList&&inp.classList.contains('pk-h')) refresh();
+  const inp=e.target; if(!inp.classList||!inp.classList.contains('pk-h'))return;
+  const bar=inp.closest('.peakbar'); refresh(true, bar&&bar.dataset.ic);
 });
 $('loc-rows').addEventListener('pointerdown',e=>{ if(e.target.closest&&e.target.closest('.peakbar'))_dragging=true; });
 
-async function refresh(){
+// A partial payload (?only=…) covers just the changed station(s); splice its
+// per-icao arrays into the cached DATA by icao instead of replacing the whole thing,
+// so the other stations' charts/bins/sweep are kept and only one station recomputes.
+function mergePartial(P){
+  const ics=new Set(P.partial||[]);
+  ['charts','forecasts','metar','model_markets','surfaced_sweep','sixmax'].forEach(k=>{
+    const kept=(DATA[k]||[]).filter(e=>!ics.has(e.icao));
+    const add=(P[k]||[]).filter(e=>ics.has(e.icao));
+    DATA[k]=kept.concat(add);
+  });
+}
+let _recalcN=0;                                // outstanding user-driven refreshes
+async function refresh(userDriven, onlyIcao){
+  // A slider drag forces a server recompute; gray out the grid and block dragging
+  // until it returns.  With onlyIcao we recompute just that one station (fast) and
+  // merge it in, instead of recomputing every selected station.
+  if(userDriven){ _recalcN++; $('loc-rows').classList.add('recalc'); }
   try{
     const qs=[]; const w=winParam(), pk=peakParam();
     if(w) qs.push('win='+encodeURIComponent(w));
     if(pk) qs.push('peak='+encodeURIComponent(pk));
+    if(onlyIcao) qs.push('only='+encodeURIComponent(onlyIcao));
     const r=await fetch('/api/data'+(qs.length?'?'+qs.join('&'):''),{cache:'no-store'});
-    DATA=await r.json();
+    const P=await r.json();
+    if(P.partial) mergePartial(P); else DATA=P;
     renderStatus();renderCityMap();renderForecasts();renderSurfaced();renderLocations();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
+  finally{ if(userDriven && --_recalcN<=0){ _recalcN=0; $('loc-rows').classList.remove('recalc'); } }
 }
 initSurfControls();
 refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);

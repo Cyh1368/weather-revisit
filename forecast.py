@@ -38,6 +38,18 @@ N_SIMS = 2500                   # paths per daily-high distribution
 # returned exactly as the data gives it — zero bias.  Propagated to the daily-high
 # Monte-Carlo and the drawn band so the table, chart, and signals stay consistent.
 MAX_REMAINING_RISE_F = 22.0
+# Turnover guard.  The pinned solar cosine always slopes UP toward mid-afternoon, so on
+# a day that has demonstrably already rolled over (sea-breeze cap at a coastal station,
+# a frontal passage) the fit keeps extrapolating phantom afternoon rise the data has
+# ruled out — e.g. Boston peaking ~10:00 then falling, while the model still bets on a
+# 3-4pm high.  When we can SEE the turnover in the observations we forbid any further
+# rise: cap the curve / band / predicted-high / Monte-Carlo at the observed max plus its
+# own measurement band.  A flat TOP (temps holding within the quantization band of the
+# max) is deliberately NOT a turnover — the drop must exceed TURNOVER_DROP_F — so broad
+# desert plateaus (Phoenix) are untouched; only a genuine decline trips it.
+TURNOVER_WINDOW_SEC = 45 * 60      # look-back: is the recent temp still near the max?
+TURNOVER_MIN_SINCE_SEC = 75 * 60   # the max must be at least this old to call a turnover
+TURNOVER_DROP_F = 2.0              # …and temps must have since fallen this far below it
 
 
 def _solve(A, b):
@@ -86,7 +98,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     measurement day (any order).  Returns a dict, or ``None`` when there are too
     few points to fit:
 
-        predicted_high   float °F   max of the fitted curve (>= observed max)
+        predicted_high   float °F   max of the drawn (persistence-corrected) curve, >= obs max
         high_ci95        float °F   95% half-width of the high estimate
         peak_time_epoch  float      unix time of the predicted peak
         peak_reached     bool       peak time is at/behind the last reading
@@ -263,12 +275,37 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     # morning-blow-up guard is fully preserved.  Floored at obs_max: never fights data.
     obs_max_val = max(y for _, y in obs)
 
+    # Turnover detection (see TURNOVER_* notes): the day has rolled over when the running
+    # max happened a while ago AND the temperature has since dropped clearly below it.
+    # ``obs_max``/``obs_max_hw`` (the peak point's value and measurement band) are reused
+    # below for the obs-floor and the Monte-Carlo seed.
+    imax = max(range(n), key=lambda i: obs[i][1])
+    obs_max = obs[imax][1]
+    obs_max_hw = hws[imax]
+    # Time since the max was LAST seen (not first): a re-touch of the max resets the
+    # clock, so an oscillating-near-the-top station is not mistaken for a clean turnover.
+    t_peak_last = max(tt for tt, v in obs if v >= obs_max - 1e-9)
+    since_peak = t_last - t_peak_last
+    recent = [v for tt, v in obs if tt >= t_last - TURNOVER_WINDOW_SEC]
+    recent_max = max(recent) if recent else obs[-1][1]
+    rolled_over = (since_peak >= TURNOVER_MIN_SINCE_SEC
+                   and recent_max <= obs_max - TURNOVER_DROP_F)
+    # On a confirmed turnover the high is in: forbid the forward path from exceeding the
+    # observed max at all.  The residual settlement spread then comes ONLY from the peak
+    # reading's own measurement band (the Monte-Carlo seed ``obs_max ± obs_max_hw``), not
+    # from further extrapolated climbing — so the high_dist concentrates on the true value
+    # of the observed peak instead of piling against a rounded-up cap.  ``inf`` (no
+    # turnover) leaves the cap entirely unchanged.
+    turn_cap = obs_max if rolled_over else float("inf")
+
     def cap_at(t):
         if rise_factor >= 1.0:
-            return obs_max_val + max_remaining_rise          # dry: flat, unchanged
-        dt = max(0.0, t - t_last)
-        frac = rise_factor + (1.0 - rise_factor) * (1.0 - math.exp(-dt / tau_recover))
-        return obs_max_val + max_remaining_rise * frac
+            base = obs_max_val + max_remaining_rise           # dry: flat, unchanged
+        else:
+            dt = max(0.0, t - t_last)
+            frac = rise_factor + (1.0 - rise_factor) * (1.0 - math.exp(-dt / tau_recover))
+            base = obs_max_val + max_remaining_rise * frac
+        return min(base, turn_cap)                            # turnover guard (usually inf)
 
     # Forecast curve + AR(1) band for plotting (last reading -> +horizon).
     steps = max(1, int(horizon_sec // step_sec))
@@ -292,23 +329,28 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                   else span + horizon_sec)
     search_rel = max(search_rel, span)            # never search less than observed span
     gsteps = max(1, int(search_rel // step_sec))
+    # Read the high off the SAME curve we draw and the Monte-Carlo simulates: the
+    # persistence-corrected mean ``center_at`` (raw harmonic mean + the AR(1) anomaly
+    # e_last·exp(−Δ/tau) carried forward from the last reading), clipped at the decaying
+    # sanity cap.  Using the raw ``predict_mean`` here instead put the purple
+    # predicted-high marker off the visible curve whenever the last residual was non-zero
+    # and the peak was near the last reading; center_at keeps the marker ON the curve and
+    # consistent with the high_dist sim (whose paths also start from e_last).  For t ≤
+    # t_last the correction is zero, so the historical arc is unchanged.
     hi_v = hi_t = None
     for i in range(gsteps + 1):
         tt = search_rel * i / gsteps
-        yhat, _ = predict_mean(tt)
-        if hi_v is None or yhat > hi_v:
-            hi_v, hi_t = yhat, tt
+        c = min(center_at(tt), cap_at(tt))
+        if hi_v is None or c > hi_v:
+            hi_v, hi_t = c, tt
 
-    imax = max(range(n), key=lambda i: obs[i][1])
-    obs_max = obs[imax][1]
-    obs_max_hw = hws[imax]                        # measurement band of the peak point
-    if obs_max >= hi_v:                          # already peaked above the fit
+    # obs_max / obs_max_hw computed above (with the turnover check)
+    if obs_max >= hi_v:                          # running obs max already above the curve peak
         peak_rel = max(obs, key=lambda q: q[1])[0]
         predicted_high = obs_max
-    else:
+    else:                                        # curve peak (already cap-clipped in the loop)
         peak_rel = hi_t
         predicted_high = hi_v
-    predicted_high = min(predicted_high, cap_at(peak_rel))   # decaying sanity ceiling
     peak_se = se_at(peak_rel)[1]
 
     # Daily-high distribution via running-max Monte-Carlo (the contracts settle on
