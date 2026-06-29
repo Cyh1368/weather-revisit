@@ -199,7 +199,8 @@ def wx_has_precip(code):
 
 def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
                 x_min=None, x_max=None, fc=None, now_ts=None, settled_high=None,
-                data_age_sec=None, hourly_points=None, tz=None, tz_label=None, wx=None):
+                data_age_sec=None, hourly_points=None, tz=None, tz_label=None, wx=None,
+                ens=None):
     """Inline SVG: temp_f vs time with integer bin-cutoff lines.
 
     Time-axis labels are drawn in ``tz`` (a tzinfo) with the suffix ``tz_label``
@@ -247,6 +248,12 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         allv = allv + [settled_high]
     if fc_band:
         allv = allv + [b[1] for b in fc_band] + [b[2] for b in fc_band]
+    # ensemble overlay points participate in the y-range so the (deliberately
+    # off-level) overlay stays on-chart when toggled on
+    ens_curve = ens.get("curve") if ens else None
+    ens_band = ens.get("band") if ens else None
+    if ens_curve:
+        allv = allv + [v for t, v in ens_curve if x_min is None or x_min <= t <= x_max]
     lo = min(allv) - 2
     hi = max(allv) + 2
     if hi == lo:
@@ -290,6 +297,38 @@ def build_chart(icao, points, high_cuts, low_cuts, day_max, day_min,
         fpts = " ".join(f"{px(t):.1f},{py(v):.1f}" for t, v in fc_line)
         p.append(f'<polyline points="{fpts}" fill="none" stroke="#58a6ff" '
                  f'stroke-width="1.5" stroke-dasharray="5 3" opacity="0.85"/>')
+
+    # Multi-model ensemble overlay (pink): faint member envelope + mean diurnal
+    # curve + peak marker.  Wrapped in a class="ens-overlay" group, hidden by
+    # default; the per-chart "ensemble" checkbox toggles its display.  Its absolute
+    # level is NOT trusted (model grid temp ≠ ASOS); it's a shape/timing cross-check.
+    if ens_curve:
+        EC = "#f778ba"
+        g = ['<g class="ens-overlay" style="display:none">']
+        vis = [(t, v) for t, v in ens_curve if x0 <= t <= x1]
+        if ens_band:
+            bvis = [(t, l, hh) for t, l, hh in ens_band if x0 <= t <= x1]
+            if bvis:
+                topb = [f"{px(t):.1f},{py(hh):.1f}" for t, _, hh in bvis]
+                botb = [f"{px(t):.1f},{py(l):.1f}" for t, l, _ in reversed(bvis)]
+                g.append(f'<polygon points="{" ".join(topb + botb)}" fill="{EC}" '
+                         f'fill-opacity="0.08" stroke="none"/>')
+        if vis:
+            epts = " ".join(f"{px(t):.1f},{py(v):.1f}" for t, v in vis)
+            g.append(f'<polyline points="{epts}" fill="none" stroke="{EC}" '
+                     f'stroke-width="1.4" stroke-dasharray="2 2" opacity="0.9"/>')
+            # peak marker at the ensemble-mean curve's max within the visible window
+            pt_t, pt_v = max(vis, key=lambda tv: tv[1])
+            g.append(f'<circle cx="{px(pt_t):.1f}" cy="{py(pt_v):.1f}" r="4" fill="none" '
+                     f'stroke="{EC}" stroke-width="1.6"/>')
+            ptm = ens.get("peak_temp_mean")
+            psd = ens.get("peak_temp_sd")
+            if ptm is not None:
+                lbl = f"ens {ptm:g}°±{psd:g}" if psd is not None else f"ens {ptm:g}°"
+                g.append(f'<text x="{L+pw}" y="35" fill="{EC}" font-size="9" '
+                         f'text-anchor="end" font-family="monospace">{lbl}</text>')
+        g.append('</g>')
+        p.append("".join(g))
 
     # Latest-observation rule: METAR can be tens of minutes stale, so mark when
     # the last reading actually was (dim dotted) — distinct from wall-clock now —
