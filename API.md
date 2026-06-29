@@ -218,6 +218,36 @@ using `ICAO=value` pairs. Use `start`/`now` for an open fit-window bound.
 
 ---
 
+## Surfaced opportunities (peak-time robustness)
+
+The dashboard's **Surfaced opportunities** table only lists bins whose model-vs-Kalshi
+edge is **robust to the assumed diurnal peak**. The legacy `GET /api/data` payload now
+carries the precomputed sweep so the table is reconstructable:
+
+- `surf_grid` — the peak times swept, as wall-clock-local minutes-after-midnight
+  (`[720, 750, …, 1140]` = 12:00–19:00 every 30 min).
+- `surfaced_sweep` — one entry per tradeable bin (6h-max-possible, priced on Kalshi):
+  `{icao, city, series, subtitle, floor, cap, kalshi_p, model_ps, local_min}`, where
+  `model_ps` is the model probability at each `surf_grid` peak (same order) and
+  `local_min` is the station's current local time. `kalshi_p` is peak-independent, so
+  `edge[i] = model_ps[i] − kalshi_p`.
+
+**Surfacing rule** (defaults; all adjustable from the dashboard sliders/knobs). Take the
+subset of swept peaks inside the **sweep interval** (default 14:00–18:00) and require the
+station's `local_min` to be inside the **report window** (default 12:00–19:00). Then
+surface the bin iff, over that subset:
+
+- **YES** — ≥ `p0` (75%) of peaks have `edge > 0` **and** ≥ `p1` (25%) have
+  `model_p > min_prob` (0.75) **and** `edge > min_edge` (0.20); or
+- **NO** — ≥ `p0` of peaks have `edge < 0` **and** ≥ `p1` have
+  `model_p < 1 − min_prob` (0.25) **and** `edge < −min_edge`.
+
+The same sweep is reproducible from the structured layer by calling `GET /api/forecast`
+with `peak` stepped across the interval and reading each bin's `model_p`/`edge`
+(`peak_robustness.py` automates the analogous loop).
+
+---
+
 ## Examples
 
 ```bash

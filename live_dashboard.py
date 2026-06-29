@@ -20,7 +20,7 @@ half is replaced.
 Persistence (the "data collection"):
   data/temp5min_<LSTdate>.csv   5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
 """
-import csv, os, json, time, datetime, threading
+import csv, os, json, time, datetime, threading, random
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -59,6 +59,22 @@ DEFAULT_FIT_START_HOUR = 8   # default fit-window start (local): the stable zone
                              # flat overnight plateau and clears the ~05:30-06:30 dawn-edge
                              # instability (see fit-window start-time study). User can drag earlier.
 WX_MAX_AGE_S = 75 * 60       # ignore present-weather older than this (stale rain)
+# ── Surfaced-opportunities peak-time sweep ──────────────────────────────────
+# A bin is "surfaced" only when its model-vs-Kalshi edge is ROBUST to the assumed
+# diurnal peak (the pin is uncertain).  So for every candidate daily-high bin we
+# re-pin the peak across SURF_GRID (wall-clock-local minutes) and read the model
+# probability at each setting; the surfacing rule (in renderSurfaced) then asks
+# what fraction of the swept peaks give a positive (or negative) edge.  Computed
+# server-side over the FULL grid once per payload; the dashboard's two sliders —
+# the report-time window and the sweep interval — just re-slice this grid client-
+# side, so moving them is instant (no server round-trip).
+SURF_GRID_LO_MIN = 12 * 60   # 12:00 — widest sweep interval the UI slider can request
+SURF_GRID_HI_MIN = 19 * 60   # 19:00
+SURF_GRID_STEP_MIN = 30      # sweep granularity (30-min steps -> 15 peak settings)
+SURF_GATE_LO_MIN = 10 * 60   # only sweep a station whose local time is within this
+SURF_GATE_HI_MIN = 21 * 60   # window (cost bound; superset of the report-time slider)
+SURF_N_SIMS = 800            # MC paths per sweep point (lighter than the main 2500)
+SURF_GRID = list(range(SURF_GRID_LO_MIN, SURF_GRID_HI_MIN + 1, SURF_GRID_STEP_MIN))
 # Wall-clock (DST-aware) timezone per station, used ONLY for the 6am wake-up gate.
 # Day BOUNDARIES still use the LST standard offset (settlement-correct); but the
 # "morning ramp has begun" check follows the sun, i.e. real local time — so in summer
@@ -514,6 +530,8 @@ def build_payload(windows=None, peaks=None):
     charts, metar_table, fc_map, forecasts = [], [], {}, []
     tzoff_s = {}
     fit_default_lo = {}                  # per-station default left edge (8am local, epoch)
+    sweep_dists = {}                     # icao -> {peak_wall_min: high_dist} (surfaced sweep)
+    local_min_by = {}                    # icao -> current local minutes-after-midnight
     for ic in sorted(merged):
         pts = [(datetime.datetime.fromtimestamp(ts, UTC), v) for ts, v in merged[ic]]
         obs = [(ts, v) for ts, v in merged[ic]]
@@ -606,6 +624,27 @@ def build_payload(windows=None, peaks=None):
                           "wx_adj": r.get("wx_adj"),
                           "event_date": d_lst.isoformat()}
 
+        # Surfaced-opportunities peak sweep: re-pin the diurnal peak across SURF_GRID
+        # (reusing this station's fit window / weather state — only peak_sec varies, like
+        # dragging the peak slider) and keep each setting's daily-high distribution.  Only
+        # for awake stations with a usable fit, gated to the tradeable part of the day to
+        # bound cost.  The MC is seeded per (station, peak) so identical inputs give
+        # identical distributions across polls — the surfaced table only moves on real
+        # data updates, not Monte-Carlo noise.
+        local_min_by[ic] = local_now.hour * 60 + local_now.minute
+        if r and SURF_GATE_LO_MIN <= local_min_by[ic] <= SURF_GATE_HI_MIN:
+            dists = {}
+            for pm in SURF_GRID:
+                ps = (local_now.replace(hour=pm // 60, minute=pm % 60, second=0,
+                                        microsecond=0).timestamp() - local_mid)
+                random.seed(sum(map(ord, ic)) * 10000 + pm)
+                rs = forecast.fit_and_predict(
+                    fit_pts, day_end_epoch=day_end_epoch, halfwidths=fit_hw,
+                    peak_end_epoch=peak_end_epoch, wx_state=wx_state,
+                    peak_sec=ps, n_sims=SURF_N_SIMS)
+                dists[pm] = (rs.get("high_dist") if rs else None) or {}
+            sweep_dists[ic] = dists
+
         obs_age = round(now_ts - obs[-1][0])   # time since last MADIS observation
         hourly = sorted(metar_raw.get(ic, {}).items())   # official hourly METAR overlay
         charts.append({"icao": ic,
@@ -655,6 +694,29 @@ def build_payload(windows=None, peaks=None):
         {"forecasts": snap_fc_full, "prices": snap.get("prices", [])},
         floors=six_floor_by_series)
 
+    # Surfaced-opportunities sweep table: for each tradeable bin (6h-max-possible,
+    # priced on Kalshi), the model probability at every swept peak time (parallel to
+    # SURF_GRID).  kalshi_p is peak-independent; the client computes edge = model_p −
+    # kalshi_p, slices to the chosen sweep interval, and applies the surfacing rule.
+    surfaced_sweep = []
+    for g in model_markets:
+        ic = g.get("icao")
+        dists = sweep_dists.get(ic)
+        if not dists:
+            continue
+        lmin = local_min_by.get(ic)
+        for row in g.get("rows", []):
+            if row.get("impossible") or row.get("kalshi_p") is None:
+                continue
+            floor, cap = row.get("floor"), row.get("cap")
+            model_ps = [round(dash.yes_prob(dists[pm], floor, cap) or 0.0, 4)
+                        for pm in SURF_GRID]
+            surfaced_sweep.append({
+                "icao": ic, "city": g.get("city", ic), "series": g.get("series", ""),
+                "subtitle": row.get("subtitle", ""), "floor": floor, "cap": cap,
+                "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps, "local_min": lmin,
+            })
+
     obs_ages = [now_ts - m[-1][0] for m in merged.values()]
     return {
         "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -671,6 +733,8 @@ def build_payload(windows=None, peaks=None):
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
         "contracts": contracts, "opportunities": opportunities,
         "model_markets": model_markets,
+        "surf_grid": SURF_GRID,                # peak wall-minutes swept (surfaced opps)
+        "surfaced_sweep": surfaced_sweep,      # per-bin model_p across the sweep
         "sixmax": sixmax_table, "six_age_sec": six_age,
         "n_contracts": len(contracts),
     }
@@ -1056,16 +1120,56 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
     font-size:9px;color:#8b949e;font-family:monospace}
   .peakbar input[type=range]{flex:0 0 150px;height:14px;accent-color:#bc8cff}
   .peakbar .pk-lab{color:#bc8cff;font-weight:bold}
+  /* Surfaced-opportunities criteria controls (report-time window + sweep interval) */
+  .surf-controls{display:flex;flex-wrap:wrap;gap:18px 26px;align-items:flex-end;
+    margin:6px 0 4px;padding:8px 12px;border:1px solid #21262d;border-radius:6px;background:#0b0f14}
+  .surf-controls .ctl{display:flex;flex-direction:column;gap:2px}
+  .surf-controls .ctl > span{color:#8b949e;font-size:0.78em}
+  .surf-controls .ctl b{color:#c9d1d9}
+  /* two-ended (dual-thumb) range slider — same overlay trick as the fit-window bar:
+     the <input> track is pointer-transparent so only the 10px thumbs grab. */
+  .dual{position:relative;height:20px;width:220px;margin-top:2px}
+  .dual .dl-track{position:absolute;left:0;right:0;top:8px;height:4px;background:#21262d;border-radius:2px}
+  .dual .dl-fill{position:absolute;top:8px;height:4px;background:#1f6feb;border-radius:2px}
+  .dual input[type=range]{position:absolute;left:-6px;top:2px;width:calc(100% + 12px);
+    height:16px;margin:0;-webkit-appearance:none;appearance:none;background:transparent;pointer-events:none}
+  .dual input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;pointer-events:auto;
+    width:12px;height:16px;border-radius:2px;background:#58a6ff;border:1px solid #0d1117;cursor:ew-resize}
+  .dual input[type=range]::-moz-range-thumb{pointer-events:auto;width:12px;height:16px;
+    border:1px solid #0d1117;border-radius:2px;background:#58a6ff;cursor:ew-resize}
+  .surf-controls .knobs{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
+  .surf-controls .knobs label{color:#8b949e;font-size:0.78em;display:flex;flex-direction:column;gap:1px}
+  .surf-controls .knobs input{width:62px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;
+    border-radius:4px;padding:2px 4px;font-family:monospace}
+  .surf-controls a.rst{color:#58a6ff;font-size:0.78em;text-decoration:underline;cursor:pointer}
   table.mm-t td.txt{white-space:normal}
   table.mm-t td.txt a{color:#fff;text-decoration:none}
   /* bins ruled out by the 6-hour-max floor: struck through + greyed, never flagged */
   table.mm-t tr.mm-imp td,#surfaced tr.mm-imp td{color:#484f58;text-decoration:line-through;
     background:#0b0f14;font-weight:normal}
-  /* 6-hour-max strip: one compact chip per station */
-  #sixmax{display:flex;flex-wrap:wrap;gap:6px 10px;margin:6px 0}
-  .six-chip{border:1px solid #21262d;border-radius:4px;padding:2px 8px;background:#0b0f14;font-size:0.82em}
-  .six-chip b{color:#f0883e}.six-chip .c{color:#8b949e}
-  .six-chip.stale{opacity:0.5}
+  /* City selector — a crude US map: timezone sets the column (Pacific left → Eastern
+     right), latitude the height (north higher).  Click a box to show/hide that
+     station's chart below.  Selected = blue, deselected = grey. */
+  .citymap-cols{display:flex;width:80vw;margin:6px auto 2px;color:#8b949e;font-size:0.85em}
+  .citymap-cols span{flex:1;text-align:center;letter-spacing:0.5px;cursor:pointer;padding:2px 0;border-radius:4px}
+  .citymap-cols span:hover{background:#161b22;color:#c9d1d9}   /* click a region to toggle its column */
+  .citymap{position:relative;width:80vw;margin:0 auto 8px}     /* 80% of viewport, centered */
+  /* boxes are content-height and floated to the top of each column (latitude only sets
+     order within a column, not absolute height), so the map packs tightly. */
+  .citybox{position:absolute;box-sizing:border-box;width:18%;padding:8px 12px;border-radius:11px;
+    border:0.5px solid rgba(56,139,253,0.7);background:rgba(56,139,253,0.16);cursor:pointer;font-size:0.8em;
+    display:flex;flex-direction:column;justify-content:center;gap:5px;overflow:hidden;
+    transition:background .12s,border-color .12s}
+  .citybox:hover{background:rgba(56,139,253,0.30)}
+  .citybox.off{border-color:#30363d;background:#0d1117;color:#6e7681}
+  .citybox.off:hover{background:#161b22}
+  /* station name: thin Calibri, 2x the previous size; wraps on long names */
+  .citybox .cb-city{font-family:Calibri,'Segoe UI',Candara,Arial,sans-serif;font-weight:300;font-size:2.66em;
+    line-height:1.04;white-space:normal;overflow-wrap:break-word}
+  /* MADIS-max · pred · 6hr-max detail line inside each box */
+  .citybox .cb-info{font-size:1em;line-height:1.3;color:#8b949e}
+  .citybox .cb-info .mx{color:#f0883e}.citybox .cb-info .pr{color:#bc8cff}.citybox .cb-info .sx{color:#f0883e}
+  .citybox.off .cb-info,.citybox.off .cb-info span{color:#6e7681}
 </style></head><body>
 <div class="header">
   <h1>Weather Live <span class="dim" style="font-size:0.6em">MADIS HF-ASOS 5-min</span></h1>
@@ -1077,31 +1181,47 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   unaffected.  Trim the flat overnight data that can make the fit read
   &ldquo;already peaked.&rdquo;</p>
 
-<h2>6-hour max <span class="dim" id="six-meta"></span></h2>
-<p class="legend">Settlement-grade continuous maxima from the METAR <b>1xxxx</b> remark (0.1°C,
-  reported at 00/06/12/18Z). Today's highest is a <b>hard floor</b> on the daily high —
-  bins capped below it are impossible and are <span style="text-decoration:line-through;color:#484f58">struck out</span>
-  in the model-vs-market tables below.</p>
-<div id="sixmax"></div>
-
-<h2>Predicted daily high <span class="dim" id="fcast-meta"></span></h2>
-<p class="legend">MADIS HF-ASOS 5-minute series; forecast re-fit to it.
-  <b>± is the 95% interval</b>; <span class="yes">✓ peaked</span> = predicted peak time passed.
-  &nbsp; Tick a row to show its live chart below.
-  &nbsp; <a href="#" id="selnone">deselect all</a> / <a href="#" id="selall2">select all</a></p>
-<table id="ftable"><thead><tr>
-  <th><input type="checkbox" id="selall" title="select / deselect all" checked></th>
-  <th class="txt">City</th><th>Series</th><th>5min max °F <span class="dim">(settles)</span></th><th>Pred high °F</th>
-  <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
-</tr></thead><tbody></tbody></table>
+<h2>Cities <span class="dim" id="citymap-meta"></span></h2>
+<p class="legend">Each box is a station, laid out like the US map — <b>time zone</b> sets the column
+  (Pacific left → Eastern right) and <b>latitude</b> the height (north higher).
+  <b style="color:#58a6ff">Blue = shown</b> in the charts below; click any box to toggle
+  <span class="dim">(grey = hidden)</span>. The orange <b style="color:#f0883e">6h</b> value is today's
+  settlement-grade 6-hour max — a <b>hard floor</b> on the daily high (bins capped below it are
+  <span style="text-decoration:line-through;color:#484f58">struck out</span> in the tables below).
+  &nbsp; <a href="#" id="map-all">select all</a> / <a href="#" id="map-none">deselect all</a></p>
+<div class="citymap-cols" id="citymap-cols" title="click a region to show/hide all its cities">
+  <span data-col="0">Pacific</span><span data-col="1">Mountain</span><span data-col="2">Central W</span><span data-col="3">Central E</span><span data-col="4">Eastern</span></div>
+<div class="citymap" id="citymap"></div>
 
 <h2>Surfaced opportunities <span class="dim" id="surf-meta"></span></h2>
-<p class="legend">A daily-high bin is surfaced when <b>(model &gt; 75% and edge &gt; +20 pts)</b> or
-  <b>(model &lt; 25% and edge &lt; −20 pts)</b> — but never a bin priced ≥ 90% or ≤ 3% on Kalshi.
-  Edge = model − market (pts). <span class="yes">green = buy YES</span>,
-  <span class="no">red = buy NO</span>.</p>
+<p class="legend">A bin is surfaced only when its edge (model − Kalshi) is <b>robust to the assumed peak time</b>:
+  we re-pin the diurnal peak across the <b>sweep interval</b> and require, over those swept peaks —
+  <b class="yes">YES:</b> ≥ <b id="lg-p0">75</b>% give a positive edge <i>and</i> ≥ <b id="lg-p1">25</b>%
+  have (model &gt; <b id="lg-mp">75</b>% and edge &gt; +<b id="lg-me">20</b> pts), or
+  <b class="no">NO:</b> ≥ <span id="lg-p0b">75</span>% give a negative edge <i>and</i> ≥ <span id="lg-p1b">25</span>%
+  have (model &lt; <span id="lg-mpb">25</span>% and edge &lt; −<span id="lg-meb">20</span> pts).
+  Only stations whose local time is inside the <b>report window</b> are shown.
+  <span class="yes">green = buy YES</span>, <span class="no">red = buy NO</span>.</p>
+<div class="surf-controls">
+  <div class="ctl"><span>Report window <b id="rw-lab"></b> <span class="dim">(station local time)</span></span>
+    <div class="dual" id="rw-dual"><div class="dl-track"></div><div class="dl-fill" id="rw-fill"></div>
+      <input type="range" id="rw-lo" min="600" max="1260" step="30">
+      <input type="range" id="rw-hi" min="600" max="1260" step="30"></div></div>
+  <div class="ctl"><span>Peak sweep interval <b id="sw-lab"></b> <span class="dim">(re-pin peak over this)</span></span>
+    <div class="dual" id="sw-dual"><div class="dl-track"></div><div class="dl-fill" id="sw-fill"></div>
+      <input type="range" id="sw-lo" min="720" max="1140" step="30">
+      <input type="range" id="sw-hi" min="720" max="1140" step="30"></div></div>
+  <div class="knobs">
+    <label>≥% peaks edge-signed (p₀)<input type="number" id="k-p0" min="0" max="100" step="5"></label>
+    <label>≥% peaks strong (p₁)<input type="number" id="k-p1" min="0" max="100" step="5"></label>
+    <label>min model %<input type="number" id="k-mp" min="50" max="100" step="5"></label>
+    <label>min edge pts<input type="number" id="k-me" min="0" max="100" step="5"></label>
+  </div>
+  <a class="rst" id="surf-reset">reset</a>
+</div>
 <table id="surfaced"><thead><tr>
-  <th class="txt">Location</th><th class="txt">Bin</th><th>Kalshi</th><th>Model</th><th>Edge</th>
+  <th class="txt">Location</th><th class="txt">Bin</th><th>Side</th><th>Kalshi</th>
+  <th>Model (sweep)</th><th>Edge</th><th title="share of swept peaks: edge-signed / strong">Support</th>
 </tr></thead><tbody></tbody></table>
 
 <h2>By location — chart &amp; model vs market <span class="dim" id="mm-meta"></span></h2>
@@ -1116,25 +1236,40 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <b style="color:#bc8cff">○ pred high</b></p>
 <div id="loc-rows"></div>
 
-<h2>Potential opportunities <span class="dim" id="opp-meta"></span></h2>
-<table id="otable"><thead><tr>
-  <th class="txt">City</th><th class="txt">Bin</th><th>Floor °F</th><th>Band top °F</th><th>Gap °F</th>
-  <th>YES bid</th><th>YES ask</th><th>NO bid</th><th>NO ask</th><th>Last</th><th>Vol</th>
-</tr></thead><tbody></tbody></table>
-
 <h2>Latest obs (5-min) <span class="dim" id="metar-meta"></span></h2>
 <table id="mtable"><thead><tr>
   <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>MADIS max</th><th>Day min</th>
   <th>Obs (Z)</th><th>Age</th><th>n</th>
 </tr></thead><tbody></tbody></table>
 
+<h2>Predicted daily high <span class="dim" id="fcast-meta"></span></h2>
+<p class="legend">MADIS HF-ASOS 5-minute series; forecast re-fit to it.
+  <b>± is the 95% interval</b>; <span class="yes">✓ peaked</span> = predicted peak time passed.</p>
+<table id="ftable"><thead><tr>
+  <th class="txt">City</th><th>Series</th><th>5min max °F <span class="dim">(settles)</span></th><th>Pred high °F</th>
+  <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
+</tr></thead><tbody></tbody></table>
+
 <script>
 let DATA={};
 const $=id=>document.getElementById(id);
-// Chart-selection controls (master checkbox + text links).
-$('selall').onchange=e=>{ setAllSel(e.target.checked); renderForecasts(); renderLocations(); };
-$('selnone').onclick=e=>{ e.preventDefault(); setAllSel(false); renderForecasts(); renderLocations(); };
-$('selall2').onclick=e=>{ e.preventDefault(); setAllSel(true); renderForecasts(); renderLocations(); };
+// City-map selection controls (the map IS the selector now).
+$('map-all').onclick=e=>{ e.preventDefault(); setAllSel(true); renderCityMap(); renderForecasts(); renderLocations(); };
+$('map-none').onclick=e=>{ e.preventDefault(); setAllSel(false); renderCityMap(); renderForecasts(); renderLocations(); };
+$('citymap').addEventListener('click',e=>{
+  const box=e.target.closest('.citybox'); if(!box) return;
+  const ic=box.dataset.ic; setSel(ic,!isSel(ic));
+  renderCityMap(); renderForecasts(); renderLocations();
+});
+// Click a region header (Pacific/Mountain/Central W/Central E/Eastern) to toggle that
+// whole column: if all its cities are shown, hide them all; otherwise show them all.
+$('citymap-cols').addEventListener('click',e=>{
+  const sp=e.target.closest('span'); if(!sp||sp.dataset.col==null) return;
+  const col=+sp.dataset.col, colIcs=Object.keys(GEO).filter(ic=>VCOL[ic]===col);
+  const allOn=colIcs.every(isSel);
+  colIcs.forEach(ic=>setSel(ic,!allOn));
+  renderCityMap(); renderForecasts(); renderLocations();
+});
 function fmtAge(s){ if(s==null) return '?'; return s<90?s+'s':Math.round(s/60)+'m'; }
 function renderStatus(){
   const o=DATA.obs_age_sec;            // time since newest MADIS observation
@@ -1156,28 +1291,71 @@ function persistSel(){ localStorage.setItem('deselectedIcaos',JSON.stringify([..
 function setSel(icao,on){ on?deselected.delete(icao):deselected.add(icao); persistSel(); }
 function setAllSel(on){
   deselected.clear();
-  if(!on) (DATA.forecasts||[]).forEach(f=>deselected.add(f.icao));
+  if(!on) Object.keys(GEO).forEach(ic=>deselected.add(ic));
   persistSel();
 }
-function syncSelAll(){
-  const rows=DATA.forecasts||[];
-  const nSel=rows.filter(f=>isSel(f.icao)).length;
-  const box=$('selall');
-  box.checked=nSel>0;
-  box.indeterminate=nSel>0&&nSel<rows.length;
-}
-function renderSixmax(){
-  const rows=(DATA.sixmax||[]).slice().sort((a,b)=>(a.city||'').localeCompare(b.city||''));
-  if(!rows.length){
-    $('sixmax').innerHTML='<span class="dim">No 6-hour-max groups yet today (next at the synoptic hour).</span>';
-    $('six-meta').textContent=''; return; }
-  $('sixmax').innerHTML=rows.map(s=>{
-    const st=s.age_sec!=null&&s.age_sec>25200?' stale':'';   // >7h: no fresh synoptic ob
-    return `<span class="six-chip${st}" title="${s.icao} · obs ${s.obs_z}Z · floor on daily high">`
-      +`${s.city} <b>${s.six_f}°</b> <span class="c">(${s.six_c}C ${s.obs_z}Z)</span></span>`;
+// Station geography for the city-map selector.  [lat, lon, city, tzCol] where
+// tzCol 0=Pacific, 1=Mountain, 2=Central, 3=Eastern (left→right columns).
+const GEO={
+  KSEA:[47.45,-122.3,'Seattle',0], KSFO:[37.62,-122.4,'San Francisco',0],
+  KLAS:[36.08,-115.2,'Las Vegas',0], KLAX:[33.94,-118.4,'Los Angeles',0],
+  KDEN:[39.86,-104.7,'Denver',1], KPHX:[33.43,-112.0,'Phoenix',1],
+  KMSP:[44.88,-93.2,'Minneapolis',2], KMDW:[41.79,-87.8,'Chicago',2],
+  KOKC:[35.39,-97.6,'Oklahoma City',2], KDFW:[32.90,-97.0,'Dallas',2],
+  KAUS:[30.19,-97.7,'Austin',2], KSAT:[29.53,-98.5,'San Antonio',2],
+  KHOU:[29.65,-95.3,'Houston',2], KMSY:[29.99,-90.3,'New Orleans',2],
+  KBOS:[42.36,-71.0,'Boston',3], KPHL:[39.87,-75.2,'Philadelphia',3],
+  KDCA:[38.85,-77.0,'Washington DC',3], KATL:[33.64,-84.4,'Atlanta',3],
+  KMIA:[25.79,-80.3,'Miami',3],
+};
+// 5 columns: Pacific, Mountain, Central-West, Central-East, Eastern (left→right).
+// Central is split in two by longitude so the crowded middle isn't jammed into one
+// column.  VCOL (static — depends only on GEO) maps each station to its column 0..4.
+const NCOL=5, COLW=100/NCOL;
+const VCOL=(function(){
+  const v={}, ics=Object.keys(GEO);
+  ics.forEach(ic=>{ const tz=GEO[ic][3]; v[ic]= tz===0?0 : tz===1?1 : tz===3?4 : -1; });
+  const central=ics.filter(ic=>GEO[ic][3]===2).sort((a,b)=>GEO[a][1]-GEO[b][1]); // west (lon asc) first
+  const half=Math.ceil(central.length/2);
+  central.forEach((ic,i)=>{ v[ic]= i<half?2:3; });
+  return v;
+})();
+// Latitude only sets the ORDER within a column (north first); boxes are content-height
+// and floated to the top of their column with a fixed gap, so the map packs tightly and
+// columns are independent.  Heights are measured after insertion (no fixed box height).
+function renderCityMap(){
+  const ics=Object.keys(GEO);
+  const sixBy={}, maxBy={}, predBy={};
+  (DATA.sixmax||[]).forEach(s=>{sixBy[s.icao]=s.six_f;});
+  (DATA.forecasts||[]).forEach(f=>{maxBy[f.icao]=f.day_max_f; predBy[f.icao]=f.predicted_high_f;});
+  (DATA.metar||[]).forEach(m=>{ if(maxBy[m.icao]==null) maxBy[m.icao]=m.day_max_f; }); // fallback if no forecast yet
+  const byCol=[[],[],[],[],[]];
+  ics.forEach(ic=>byCol[VCOL[ic]].push(ic));
+  byCol.forEach(col=>col.sort((a,b)=>GEO[b][0]-GEO[a][0]));   // north (high lat) first
+  const cm=$('citymap');
+  cm.innerHTML=ics.map(ic=>{
+    const g=GEO[ic], on=isSel(ic), mx=maxBy[ic], pr=predBy[ic], six=sixBy[ic], parts=[];
+    if(mx!=null) parts.push(`<span class="mx">MADIS-max ${mx}°</span>`);
+    if(pr!=null) parts.push(`<span class="pr">pred ${Math.round(pr)}°</span>`);
+    if(six!=null) parts.push(`<span class="sx">6hr-max ${six}°</span>`);
+    const info=parts.length?parts.join(' · '):'<span class="dim">no data yet</span>';
+    return `<div class="citybox${on?'':' off'}" id="cb-${ic}" data-ic="${ic}"`
+      +` title="${ic} — click to ${on?'hide':'show'}" style="left:${(VCOL[ic]*COLW+1).toFixed(2)}%">`
+      +`<div class="cb-city">${g[2]}</div><div class="cb-info">${info}</div></div>`;
   }).join('');
-  const age=DATA.six_age_sec;
-  $('six-meta').textContent=`— ${rows.length} stations · refreshed ${age==null?'?':fmtAge(age)+' ago'}`;
+  // give every box the SAME height (the tallest box's content height, so nothing
+  // clips), then float each column to the top stacking with a fixed gap.
+  let uniformH=0;
+  ics.forEach(ic=>{ const h=$('cb-'+ic).offsetHeight; if(h>uniformH) uniformH=h; });
+  const GAP=8; let maxBottom=0;
+  byCol.forEach(col=>{
+    let top=0;
+    col.forEach(ic=>{ const el=$('cb-'+ic); el.style.height=uniformH+'px'; el.style.top=top+'px';
+      top+=uniformH+GAP; });
+    if(top>maxBottom) maxBottom=top;
+  });
+  cm.style.height=(maxBottom+2)+'px';
+  $('citymap-meta').textContent=`— ${ics.filter(isSel).length}/${ics.length} shown`;
 }
 // MADIS max as a quantization-aware cell: midpoint + the settled whole-°F range
 // its ±0.9°F band spans (round-half-up of the edges).  e.g. 96.8 -> "96.8 (96–98)"
@@ -1194,18 +1372,12 @@ function renderForecasts(){
     const ci=f.high_ci95_f==null?'':'±'+f.high_ci95_f.toFixed(1);
     const st=f.peak_reached?'<span class="yes">✓ peaked</span>':'<span class="warn">→ rising</span>';
     const name=f.kalshi_url?`<a href="${f.kalshi_url}" target="_blank">${f.city||f.icao}</a>`:(f.city||f.icao);
-    const ck=isSel(f.icao)?'checked':'';
-    return `<tr><td><input type="checkbox" class="selbox" data-icao="${f.icao}" ${ck}></td>`
-      +`<td class="txt"><b>${name}</b></td><td class="dim">${f.series||''}</td>`
+    return `<tr><td class="txt"><b>${name}</b></td><td class="dim">${f.series||''}</td>`
       +`<td>${maxBand(f.day_max_f)}</td>`
       +`<td style="color:#f0883e"><b>${ph}</b></td><td class="dim">${ci}</td>`
       +`<td>${f.peak_z||''}${f.peak_z?'Z':''}</td><td>${st}</td>`
       +`<td class="dim">${f.n_obs??''}</td><td class="txt dim">${f.model||''}</td></tr>`;
   }).join('');
-  $('ftable').querySelectorAll('.selbox').forEach(b=>b.onchange=()=>{
-    setSel(b.dataset.icao,b.checked); syncSelAll(); renderLocations();
-  });
-  syncSelAll();
   $('fcast-meta').textContent=`— ${rows.length} stations`;
 }
 const MM_THRESH=0.08;
@@ -1217,32 +1389,104 @@ function binLabel(r){
   if(r.floor!=null) return `≥${r.floor+1}`;
   return r.subtitle||'';
 }
-// Surfaced opportunities: strong model conviction AND a big edge, ignoring bins the
-// market already prices at the extremes.  Scans every location's bins (not filtered
-// by the chart selection).
+// ── Surfaced-opportunities criteria (all client-side; re-slice the server's peak
+// sweep instantly).  rwLo/rwHi = report window (station local minutes); swLo/swHi =
+// peak-sweep interval (wall minutes); p0/p1/mp/me = the percentage + strength gates. ──
+const SURF_DEF={rwLo:720,rwHi:1140,swLo:840,swHi:1080,p0:75,p1:25,mp:75,me:20};
+let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
+function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify(surfC)); }
+function hmLabel(mins){ let h=Math.floor(mins/60),m=mins%60,ap=h<12?'am':'pm',h12=(h%12)||12;
+  return h12+(m?':'+String(m).padStart(2,'0'):'')+ap; }
+function clampNum(v,lo,hi,d){ v=parseFloat(v); if(isNaN(v))return d; return Math.max(lo,Math.min(hi,v)); }
+function syncSurfLabels(){
+  $('rw-lab').textContent=hmLabel(surfC.rwLo)+'–'+hmLabel(surfC.rwHi);
+  $('sw-lab').textContent=hmLabel(surfC.swLo)+'–'+hmLabel(surfC.swHi);
+}
+function syncSurfLegend(){
+  $('lg-p0').textContent=surfC.p0; $('lg-p0b').textContent=surfC.p0;
+  $('lg-p1').textContent=surfC.p1; $('lg-p1b').textContent=surfC.p1;
+  $('lg-mp').textContent=surfC.mp; $('lg-mpb').textContent=100-surfC.mp;
+  $('lg-me').textContent=surfC.me; $('lg-meb').textContent=surfC.me;
+}
+function posFill(loEl,hiEl,fillEl){       // place the coloured fill between the two thumbs
+  const mn=+loEl.min,sp=(+loEl.max)-mn; if(sp<=0)return;
+  const lf=(+loEl.value-mn)/sp, hf=(+hiEl.value-mn)/sp;
+  fillEl.style.left=(lf*100)+'%'; fillEl.style.width=((hf-lf)*100)+'%';
+}
+function posAllFills(){ posFill($('rw-lo'),$('rw-hi'),$('rw-fill')); posFill($('sw-lo'),$('sw-hi'),$('sw-fill')); }
+function applySurfToInputs(){
+  $('rw-lo').value=surfC.rwLo; $('rw-hi').value=surfC.rwHi;
+  $('sw-lo').value=surfC.swLo; $('sw-hi').value=surfC.swHi;
+  $('k-p0').value=surfC.p0; $('k-p1').value=surfC.p1; $('k-mp').value=surfC.mp; $('k-me').value=surfC.me;
+  posAllFills();
+}
+function bindRange(loId,hiId,fillId,setFn){
+  const loEl=$(loId),hiEl=$(hiId),fillEl=$(fillId);
+  const h=e=>{ let lo=+loEl.value,hi=+hiEl.value;
+    if(lo>hi){ if(e.target===loEl) hi=lo; else lo=hi; loEl.value=lo; hiEl.value=hi; }
+    posFill(loEl,hiEl,fillEl);
+    setFn(lo,hi); saveSurf(); syncSurfLabels(); renderSurfaced(); };
+  loEl.addEventListener('input',h); hiEl.addEventListener('input',h);
+}
+function initSurfControls(){
+  applySurfToInputs(); syncSurfLabels(); syncSurfLegend();
+  bindRange('rw-lo','rw-hi','rw-fill',(lo,hi)=>{surfC.rwLo=lo;surfC.rwHi=hi;});
+  bindRange('sw-lo','sw-hi','sw-fill',(lo,hi)=>{surfC.swLo=lo;surfC.swHi=hi;});
+  const onKnob=()=>{
+    surfC.p0=clampNum($('k-p0').value,0,100,75); surfC.p1=clampNum($('k-p1').value,0,100,25);
+    surfC.mp=clampNum($('k-mp').value,50,100,75); surfC.me=clampNum($('k-me').value,0,100,20);
+    applySurfToInputs(); saveSurf(); syncSurfLegend(); renderSurfaced();
+  };
+  ['k-p0','k-p1','k-mp','k-me'].forEach(id=>$(id).addEventListener('change',onKnob));
+  $('surf-reset').addEventListener('click',e=>{ e.preventDefault();
+    surfC=Object.assign({},SURF_DEF); saveSurf();
+    applySurfToInputs(); syncSurfLabels(); syncSurfLegend(); renderSurfaced(); });
+}
+// Surfaced opportunities: a bin's edge (model − Kalshi) must be ROBUST across the
+// peak-time sweep.  For each candidate bin we read the server-computed model_p at
+// every swept peak (DATA.surfaced_sweep / DATA.surf_grid), slice to the chosen sweep
+// interval, gate the station by the report window, and apply the percentage rule.
 function renderSurfaced(){
+  const grid=DATA.surf_grid||[], sweep=DATA.surfaced_sweep||[];
+  const idx=[]; grid.forEach((pm,i)=>{ if(pm>=surfC.swLo&&pm<=surfC.swHi) idx.push(i); });
+  const minP=surfC.mp/100, minE=surfC.me/100, p0=surfC.p0/100, p1=surfC.p1/100;
   const out=[];
-  (DATA.model_markets||[]).forEach(g=>{(g.rows||[]).forEach(r=>{
-    if(r.impossible) return;                                     // 6h-max rules it out
-    const kp=r.kalshi_p, mp=r.model_p, mis=r.misprice;
-    if(kp==null||mp==null||mis==null) return;
-    if(kp>=0.90||kp<=0.03) return;                               // skip extreme-priced bins
-    if(!((mp>0.75&&mis>0.20)||(mp<0.25&&mis<-0.20))) return;     // surfacing rule
-    out.push({city:g.city,icao:g.icao,bin:binLabel(r),kp,mp,mis});
-  });});
-  out.sort((a,b)=>Math.abs(b.mis)-Math.abs(a.mis));
-  const pct=v=>(100*v).toFixed(0)+'%';
+  sweep.forEach(b=>{
+    if(b.local_min==null||b.local_min<surfC.rwLo||b.local_min>surfC.rwHi) return;  // report-window gate
+    if(b.kalshi_p==null||!idx.length) return;
+    const mps=idx.map(i=>b.model_ps[i]), edges=mps.map(mp=>mp-b.kalshi_p), n=mps.length;
+    const posFrac=edges.filter(e=>e>0).length/n;
+    const negFrac=edges.filter(e=>e<0).length/n;
+    const posStrong=mps.filter((mp,i)=>mp>minP&&edges[i]>minE).length/n;
+    const negStrong=mps.filter((mp,i)=>mp<(1-minP)&&edges[i]<-minE).length/n;   // edge<0 & |edge|>minE
+    let side=null;
+    if(posFrac>=p0&&posStrong>=p1) side='YES';
+    else if(negFrac>=p0&&negStrong>=p1) side='NO';
+    if(!side) return;
+    const sm=mps.slice().sort((a,b)=>a-b), med=sm[(sm.length-1)>>1];      // median model_p over the sweep
+    out.push({city:b.city,icao:b.icao,bin:binLabel(b),kp:b.kalshi_p,
+      mpMed:med,mpLo:Math.min(...mps),mpHi:Math.max(...mps),edge:med-b.kalshi_p,side,
+      supSign:(side==='YES'?posFrac:negFrac),supStrong:(side==='YES'?posStrong:negStrong)});
+  });
+  out.sort((a,b)=>Math.abs(b.edge)-Math.abs(a.edge));
+  const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
   const tb=$('surfaced').querySelector('tbody');
   if(!out.length){
-    tb.innerHTML='<tr><td colspan="5" class="dim">No surfaced opportunities right now.</td></tr>';
-    $('surf-meta').textContent='— 0'; return; }
+    tb.innerHTML='<tr><td colspan="7" class="dim">No surfaced opportunities under the current criteria.</td></tr>';
+    $('surf-meta').textContent=`— 0 · sweep ${hmLabel(surfC.swLo)}–${hmLabel(surfC.swHi)} · report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)}`;
+    return; }
   tb.innerHTML=out.map(o=>{
-    const e=100*o.mis, edge=(e>0?'+':'')+e.toFixed(0), cls=o.mis>0?'mm-buy':'mm-sell';
+    const e=100*o.edge, edge=(e>0?'+':'')+e.toFixed(0), cls=o.side==='YES'?'mm-buy':'mm-sell';
+    const sd=o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>';
     const name=`<a href="#loc-${o.icao}" onclick="gotoLoc('${o.icao}');return false;">${o.city}</a>`;
+    const mr=o.mpLo===o.mpHi?pct(o.mpMed)
+      :`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
+    const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
     return `<tr class="${cls}"><td class="txt"><b>${name}</b></td><td class="txt">${o.bin}</td>`
-      +`<td>${pct(o.kp)}</td><td>${pct(o.mp)}</td><td>${edge}</td></tr>`;
+      +`<td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edge}</td>`
+      +`<td class="dim">${sup}</td></tr>`;
   }).join('');
-  $('surf-meta').textContent=`— ${out.length}`;
+  $('surf-meta').textContent=`— ${out.length} · sweep ${hmLabel(surfC.swLo)}–${hmLabel(surfC.swHi)} · report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)}`;
 }
 // Locations grouped by time zone (Eastern at top → Pacific at bottom), two per row;
 // each cell = temperature chart (left) + its model-vs-market bins (right).
@@ -1280,7 +1524,7 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag){
 }
 // click a surfaced-opportunity location -> select (if hidden) and scroll to its cell
 function gotoLoc(icao){
-  if(!isSel(icao)){ setSel(icao,true); syncSelAll(); renderForecasts(); renderLocations(); }
+  if(!isSel(icao)){ setSel(icao,true); renderCityMap(); renderForecasts(); renderLocations(); }
   const el=document.getElementById('loc-'+icao);
   if(el){ el.scrollIntoView({behavior:'smooth',block:'center'});
     el.classList.add('loc-flash'); setTimeout(()=>el.classList.remove('loc-flash'),1500); }
@@ -1292,7 +1536,7 @@ function renderLocations(){
   const sixByIcao={}; (DATA.sixmax||[]).forEach(s=>{sixByIcao[s.icao]=s.six_f;});
   const tz=DATA.tz||{};
   if(!charts.length){
-    $('loc-rows').innerHTML='<p class="dim">No stations selected — tick rows above.</p>';
+    $('loc-rows').innerHTML='<p class="dim">No cities selected — click a box in the map above.</p>';
     $('mm-meta').textContent=''; return; }
   // group by LST offset, order east (-5) -> west (-8)
   const groups={};
@@ -1309,19 +1553,6 @@ function renderLocations(){
   });
   $('loc-rows').innerHTML=html;
   $('mm-meta').textContent=`— ${charts.length} locations, ${flagged} bins flagged`;
-}
-function renderOpps(){
-  const rows=(DATA.opportunities||[]).slice().sort((a,b)=>(a.yes_ask??999)-(b.yes_ask??999));
-  const fmt=v=>v==null?'':(Number.isInteger(v)?v:v.toFixed(1)),c=v=>v==null?'—':v;
-  $('otable').querySelector('tbody').innerHTML=rows.length?rows.map(o=>{
-    const name=o.kalshi_url?`<a href="${o.kalshi_url}" target="_blank">${o.city}</a>`:o.city;
-    return `<tr><td class="txt"><b>${name}</b></td><td class="txt dim">${o.subtitle||''}</td>`
-      +`<td>${fmt(o.floor_strike)}</td><td class="dim">${fmt(o.band_top_f)}</td>`
-      +`<td class="yes">+${fmt(o.gap_f)}</td><td>${c(o.yes_bid)}</td>`
-      +`<td style="color:#f0883e"><b>${c(o.yes_ask)}</b></td><td>${c(o.no_bid)}</td><td>${c(o.no_ask)}</td>`
-      +`<td class="dim">${c(o.last)}</td><td class="dim">${o.volume==null?'':o.volume}</td></tr>`;
-  }).join(''):'<tr><td colspan="11" class="dim">No opportunities.</td></tr>';
-  $('opp-meta').textContent=`— ${rows.length} contracts`;
 }
 function renderMetar(){
   $('mtable').querySelector('tbody').innerHTML=(DATA.metar||[]).map(m=>
@@ -1428,9 +1659,10 @@ async function refresh(){
     if(pk) qs.push('peak='+encodeURIComponent(pk));
     const r=await fetch('/api/data'+(qs.length?'?'+qs.join('&'):''),{cache:'no-store'});
     DATA=await r.json();
-    renderStatus();renderSixmax();renderForecasts();renderSurfaced();renderLocations();renderOpps();renderMetar();
+    renderStatus();renderCityMap();renderForecasts();renderSurfaced();renderLocations();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
 }
+initSurfControls();
 refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 </script></body></html>"""
 
