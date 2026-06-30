@@ -28,8 +28,8 @@ class Kalshi:
         ts=str(int(time.time()*1000))
         return {"KALSHI-ACCESS-KEY":self.kid,"KALSHI-ACCESS-TIMESTAMP":ts,
                 "KALSHI-ACCESS-SIGNATURE":self._sign(ts,method,path),"Content-Type":"application/json"}
-    def req(self,method,route,params=None,json=None):
-        path=PFX+route; r=self.s.request(method,PROD+path,params=params,json=json,headers=self._hdr(method,path),timeout=30)
+    def req(self,method,route,params=None,json=None,timeout=30):
+        path=PFX+route; r=self.s.request(method,PROD+path,params=params,json=json,headers=self._hdr(method,path),timeout=timeout)
         if r.status_code>=400: raise RuntimeError(f"{method} {route} -> {r.status_code}: {r.text}")
         return r.json() if r.text else {}
     def balance(self): return self.req("GET","/portfolio/balance")

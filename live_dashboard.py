@@ -447,9 +447,20 @@ def _event_date(ticker):
 
 
 def _price_rows_for(series, is_low, ts_str):
-    """Fetch one series' open markets and map them to snapshot-shaped price rows."""
-    resp = _KALSHI.req("GET", "/markets",
-                       params={"series_ticker": series, "status": "open", "limit": 40})
+    """Fetch one series' open markets and map them to snapshot-shaped price rows.  Isolated
+    and self-retrying: a single series' timeout/error returns [] instead of propagating, so
+    one slow series can't blank the whole price refresh (which would wipe every model sweep)."""
+    resp = None
+    for attempt in (1, 2):
+        try:
+            resp = _KALSHI.req("GET", "/markets",
+                               params={"series_ticker": series, "status": "open", "limit": 40},
+                               timeout=12)
+            break
+        except Exception:
+            if attempt == 2:
+                return []
+            time.sleep(0.3)
     rows = []
     for m in resp.get("markets", []):
         ticker = m.get("ticker")
@@ -490,21 +501,31 @@ def refresh_prices():
         return False
     ts_str = datetime.datetime.now(UTC).isoformat()
     rows = []
-    try:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for part in ex.map(lambda sl: _price_rows_for(sl[0], sl[1], ts_str), _PRICE_SERIES):
+    n_ok = 0
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for part in ex.map(lambda sl: _price_rows_for(sl[0], sl[1], ts_str), _PRICE_SERIES):
+            if part:
+                n_ok += 1
                 rows.extend(part)
-    except Exception as e:
+    if not rows:                                  # total failure -> keep last good prices
         with LOCK:
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")] \
-                              + [f"prices: {e}"]
+                              + ["prices: all series timed out; keeping last quotes"]
         return False
-    if not rows:
-        return False
+    n_fail = len(_PRICE_SERIES) - n_ok
     with LOCK:
-        STATE["prices"] = rows
+        if n_fail:
+            # MERGE: retain last-good rows for the series that failed this round (their tickers
+            # aren't in `rows`), so a flapping series doesn't blink out of the sweeps.
+            fresh_series = {r["series"] for r in rows}
+            kept = [r for r in STATE["prices"] if r.get("series") not in fresh_series]
+            STATE["prices"] = kept + rows
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")] \
+                              + [f"prices: {n_fail}/{len(_PRICE_SERIES)} series timed out (using last quotes for those)"]
+        else:
+            STATE["prices"] = rows
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")]
         STATE["last_prices"] = time.time()
-        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")]
     return True
 
 
