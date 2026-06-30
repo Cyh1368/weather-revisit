@@ -1367,7 +1367,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <i>Plus</i> the model-probability <b>range</b> over the sweep must sit <b>entirely</b> on one side —
   above <b id="lg-cHi">60</b>% (YES) or below <b id="lg-c">40</b>% (NO); an ambiguous range (e.g. 0–88%) fails.
   <b>Every active city</b> is listed with its own per-location <b>sweep</b> slider
-  (defaults to 1–5pm, then the <b style="color:#f778ba">ensemble</b> peak ±1h once loaded); a city is coloured
+  (defaults to 1–5pm, then the <b style="color:#f778ba">ensemble</b> peak ±1 sd of that station's own ensemble peak-time spread once loaded); a city is coloured
   only when it has a surfaced opportunity (robust edge, inside its 12–7pm report window) —
   <span class="yes">green = buy YES</span>, <span class="no">red = buy NO</span>.</p>
 <div class="surf-controls">
@@ -1377,8 +1377,8 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
       <input type="range" id="rw-hi" min="600" max="1260" step="30"></div></div>
   <div class="ctl"><span>Peak sweep interval <span class="dim">(per-location)</span></span>
     <span class="dim" style="font-size:0.78em;max-width:230px">Now set <b>per location</b> in the
-      table below — a 2h window around each station's <b style="color:#f778ba">ensemble peak</b>
-      (±1h). Drag the tiny slider in any row to override.</span></div>
+      table below — a window around each station's <b style="color:#f778ba">ensemble peak</b>
+      ±1 sd of its own ensemble peak-time spread (30m–2h). Drag the tiny slider in any row to override.</span></div>
   <div class="knobs">
     <label>≥% peaks edge-signed (p₀)<input type="number" id="k-p0" min="0" max="100" step="5"></label>
     <label>≥% peaks strong (p₁)<input type="number" id="k-p1" min="0" max="100" step="5"></label>
@@ -1392,7 +1392,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <a id="sort-tz" onclick="setSurfSort('tz')">time zone</a></div>
 <table id="surfaced"><thead><tr>
   <th class="txt">Location</th><th title="time zone">TZ</th>
-  <th class="txt" title="per-location peak sweep window — 1–5pm until the ensemble peak ±1h loads">Sweep</th>
+  <th class="txt" title="per-location peak sweep window — 1–5pm until the ensemble peak ±1 sd of its own peak-time spread loads">Sweep</th>
   <th class="txt">Bin</th><th>Side</th><th>Kalshi</th>
   <th>Model (sweep)</th><th>Edge</th><th title="share of swept peaks: edge-signed / strong">Support</th>
 </tr></thead><tbody></tbody></table>
@@ -1584,16 +1584,23 @@ let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteri
 function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify(surfC)); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
 function setSurfSort(m){ surfSort=m; localStorage.setItem('surfSort',m); renderSurfaced(); }
-// PER-LOCATION peak-sweep interval (wall minutes): defaults to a 2h window centred on the
-// ensemble peak (±1h), clamped to the server sweep grid (12:00–19:00).  Stored only when
-// the user overrides via the tiny per-row slider in the surfaced table.
+// PER-LOCATION peak-sweep interval (wall minutes): defaults to a window centred on the
+// ensemble peak whose HALF-WIDTH is that station's OWN ensemble peak-time uncertainty
+// (±1 sd of the members' peak clock time), clamped to the server sweep grid (12:00–19:00).
+// Stored only when the user overrides via the tiny per-row slider in the surfaced table.
 let swByLoc=JSON.parse(localStorage.getItem('surfSweepByLoc')||'{}');
 function saveSwByLoc(){ localStorage.setItem('surfSweepByLoc',JSON.stringify(swByLoc)); }
 const SW_LO=720, SW_HI=1140;
+const SW_HW_MIN=30, SW_HW_MAX=120;   // floor/ceil on the ensemble-sd half-width (sweep grid step .. 2h)
 function swDefault(ic){
-  // 2h window around the ENSEMBLE peak (±1h) once available; else a flat 1–5pm at startup.
+  // Window centred on the ENSEMBLE peak with a half-width = this station's ensemble
+  // peak-time sd (±1 sd, floored at one sweep-grid step, capped at 2h).  Falls back to
+  // a flat 1–5pm before any ensemble has loaded.
   const p=ENS_PEAK[ic];
-  if(p!=null){ const lo=Math.max(SW_LO,Math.min(SW_HI,p-60)), hi=Math.max(SW_LO,Math.min(SW_HI,p+60));
+  if(p!=null){
+    const sd=(ENS_BY[ic]||{}).peak_sd_min;
+    const hw=Math.max(SW_HW_MIN,Math.min(SW_HW_MAX,sd==null?60:Math.round(sd)));
+    const lo=Math.max(SW_LO,Math.min(SW_HI,p-hw)), hi=Math.max(SW_LO,Math.min(SW_HI,p+hw));
     return {lo:Math.min(lo,hi),hi:Math.max(lo,hi)}; }
   return {lo:780,hi:1020};                          // 1:00pm–5:00pm
 }
