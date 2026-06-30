@@ -51,7 +51,13 @@ POSITIONS_REFRESH_SEC = 45  # live Kalshi portfolio-positions poll cadence (your
 # LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
 # log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
 AUTO_EXIT_CHECK_SEC = 600         # 10-minute exit-criteria sweep
-AUTO_EXIT_ARMED = os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1", "true", "yes", "on")
+# Armed = env AUTO_EXIT_ARMED set, OR the per-host marker file data/AUTO_EXIT_ARMED exists.
+# The marker is per-host (data/ is local, not in git), so "armed by default" persists across
+# restarts on the host that has it WITHOUT arming the other host — running both armed would
+# double-submit liquidations.  Evaluated once at startup; restart to change.
+AUTO_EXIT_ARM_FILE = os.path.join(DATADIR, "AUTO_EXIT_ARMED")
+AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1", "true", "yes", "on")
+                   or os.path.exists(AUTO_EXIT_ARM_FILE))
 AUTO_EXIT_C = 0.20                # exit if the model-sweep band breaches this on the held side
 AUTO_EXIT_DIST = 1.5             # the |bin dist| floor in the combined price rule
 AUTO_EXIT_PRICE_HALF = 0.50       # "price < 50% of entry" threshold (with the dist rule)
