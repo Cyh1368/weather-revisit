@@ -170,6 +170,7 @@ STATE = {
     "ensemble": {},                        # ic -> ensemble summary (fetch_ensemble.fetch_station)
     "prices": [],                          # live Kalshi price rows (snapshot-shaped)
     "positions": [],                       # live Kalshi portfolio positions (non-zero, raw)
+    "balance": None,                       # live Kalshi cash balance (for portfolio snapshots)
     "last_madis": None,                    # epoch of last successful MADIS refresh
     "last_positions": None,                # epoch of last successful positions refresh
     "last_ensemble": None,                 # epoch of last successful ensemble refresh
@@ -517,11 +518,53 @@ def refresh_positions():
             "realized_pnl": float(p.get("realized_pnl_dollars") or 0),
             "fees": float(p.get("fees_paid_dollars") or 0),
         })
+    try:                                          # cash balance for the portfolio snapshot
+        balance = _KALSHI.req("GET", "/portfolio/balance")
+    except Exception:
+        balance = None
     with LOCK:
         STATE["positions"] = rows
+        STATE["balance"] = balance
         STATE["last_positions"] = time.time()
         STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("positions")]
+    backup_portfolio(rows, balance)
     return True
+
+
+# Append-only archive of the Kalshi portfolio: a new line whenever the positions change
+# AND at least hourly otherwise.  Daily JSONL files under data/portfolio_history/.
+PORTFOLIO_BACKUP_DIR = os.path.join(DATADIR, "portfolio_history")
+PORTFOLIO_BACKUP_SEC = 3600          # force a snapshot at least this often even with no change
+_last_portfolio_sig = None
+_last_portfolio_archive = 0.0
+
+
+def backup_portfolio(rows, balance):
+    """Append a portfolio snapshot (positions + cash balance) when the positions changed
+    since the last archived line, or when at least PORTFOLIO_BACKUP_SEC has elapsed."""
+    global _last_portfolio_sig, _last_portfolio_archive
+    try:
+        sig = json.dumps([[r["ticker"], r["fp"], round(r["exposure"], 4),
+                           round(r["realized_pnl"], 4)]
+                          for r in sorted(rows, key=lambda x: x["ticker"])], default=str)
+        nowt = time.time()
+        changed = sig != _last_portfolio_sig
+        due = (nowt - _last_portfolio_archive) >= PORTFOLIO_BACKUP_SEC
+        if not (changed or due):
+            return
+        os.makedirs(PORTFOLIO_BACKUP_DIR, exist_ok=True)
+        dt = datetime.datetime.now(UTC)
+        path = os.path.join(PORTFOLIO_BACKUP_DIR, f"portfolio_{dt:%Y-%m-%d}.jsonl")
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"ts_utc": dt.isoformat(),
+                                 "reason": "change" if changed else "hourly",
+                                 "balance": balance, "positions": rows}, default=str) + "\n")
+        _last_portfolio_sig = sig
+        _last_portfolio_archive = nowt
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("portfolio backup")] \
+                              + [f"portfolio backup: {e}"]
 
 
 # Append-only archive of every distinct ensemble prediction set we receive (the NWP
