@@ -479,6 +479,34 @@ def refresh_prices():
     return True
 
 
+# Append-only archive of every distinct ensemble prediction set we receive (the NWP
+# runs update only a few times a day, so we de-dupe identical pulls and store one line
+# per genuinely new set).  Daily JSONL keeps each file small enough for the 2GB box.
+ENS_BACKUP_DIR = os.path.join(DATADIR, "ensemble_history")
+_last_ens_sig = None
+
+
+def backup_ensemble(res):
+    """Append the ensemble set to data/ensemble_history/ensemble_<UTCdate>.jsonl, but
+    only when its content differs from the last set we archived (Open-Meteo serves the
+    same NWP run for hours, so most refreshes are identical)."""
+    global _last_ens_sig
+    try:
+        sig = json.dumps(res, sort_keys=True, default=str)
+        if sig == _last_ens_sig:
+            return
+        os.makedirs(ENS_BACKUP_DIR, exist_ok=True)
+        now = datetime.datetime.now(UTC)
+        path = os.path.join(ENS_BACKUP_DIR, f"ensemble_{now:%Y-%m-%d}.jsonl")
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"ts_utc": now.isoformat(), "ensemble": res},
+                                default=str) + "\n")
+        _last_ens_sig = sig
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [f"ensemble backup: {e}"]
+
+
 def refresh_ensemble():
     """Pull the multi-model ensemble overlay for every station and cache it.
     Slow (19 sequential Open-Meteo calls) and only changes a few times a day, so
@@ -494,6 +522,7 @@ def refresh_ensemble():
     with LOCK:
         STATE["ensemble"] = res
         STATE["last_ensemble"] = time.time()
+    backup_ensemble(res)
     return True
 
 
@@ -833,6 +862,8 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                 "icao": ic, "city": g.get("city", ic), "series": g.get("series", ""),
                 "subtitle": row.get("subtitle", ""), "floor": floor, "cap": cap,
                 "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps, "local_min": lmin,
+                "pred_hi": g.get("pred_hi"),
+
             })
 
     obs_ages = [now_ts - m[-1][0] for m in merged.values()]
@@ -1699,7 +1730,16 @@ function renderSurfaced(){
     let side=null;
     if(posFrac>=p0&&posStrong>=p1&&mpLo>cHi) side='YES';
     else if(negFrac>=p0&&negStrong>=p1&&mpHi<cLo) side='NO';
-    c.bins.push({bin:binLabel(b),side,lean:medEdge>0?'YES':'NO',kp:b.kalshi_p,
+    // distance from our predicted high to this bin: (in) when inside [floor,cap];
+    // else signed gap to the nearest edge — +x bin sits above the prediction, −x below.
+    let dist='';
+    const ph=b.pred_hi;
+    if(ph!=null){
+      if(b.floor!=null&&ph<b.floor) dist=`+${(b.floor-ph).toFixed(1)}`;
+      else if(b.cap!=null&&ph>b.cap) dist=`${(b.cap-ph).toFixed(1)}`;
+      else dist='in';
+    }
+    c.bins.push({bin:binLabel(b),dist,side,lean:medEdge>0?'YES':'NO',kp:b.kalshi_p,
       mpMed:med,mpLo,mpHi,edge:medEdge,
       supSign:(medEdge>0?posFrac:negFrac),supStrong:(medEdge>0?posStrong:negStrong)});
   });
@@ -1744,8 +1784,9 @@ function renderSurfaced(){
       const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
       const edgeCell=o.side?edge:`<span class="dim">${edge}</span>`;
       const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}`:'';
+      const distTag=o.dist?` <span class="dim">(${o.dist})</span>`:'';
       return `<tr class="${cls}">${head}`
-        +`<td class="txt">${o.bin}</td><td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edgeCell}</td><td class="dim">${sup}</td></tr>`;
+        +`<td class="txt">${o.bin}${distTag}</td><td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edgeCell}</td><td class="dim">${sup}</td></tr>`;
     }).join('');
   }).join('');
   posSwFills();
