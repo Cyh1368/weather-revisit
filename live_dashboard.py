@@ -1318,6 +1318,20 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   .surf-sort a{color:#58a6ff;text-decoration:none;cursor:pointer;padding:1px 6px;border-radius:4px}
   .surf-sort a.on{background:#1f6feb;color:#fff}
   .loc-flash{outline:2px solid #58a6ff;outline-offset:3px;border-radius:4px}
+  /* current-positions tracker (above the surfaced table) */
+  .pos-add{display:flex;gap:6px;align-items:center;margin:0 0 6px;font-size:0.82em;flex-wrap:wrap}
+  .pos-add select,.pos-add input{background:#0d1117;color:#c9d1d9;border:1px solid #30363d;
+    border-radius:4px;padding:2px 5px;font-size:1em}
+  .pos-add button{background:#1f6feb;color:#fff;border:0;border-radius:4px;padding:3px 10px;
+    cursor:pointer;font-size:1em}
+  .pos-add button:hover{background:#388bfd}
+  #positions td a{color:#58a6ff;text-decoration:underline;cursor:pointer}
+  #positions tr.pos-warn td{background:#3a3411;color:#e3b341}   /* exit-criteria not met */
+  #positions tr.pos-warn td a{color:#f0c674}
+  #positions tbody tr:hover td{background:#161b22}
+  #positions tr.pos-warn:hover td{background:#46400f}
+  .pos-rm{cursor:pointer;color:#8b949e;font-weight:bold}
+  .pos-rm:hover{color:#f85149}
   /* locations grouped by time zone; two per row, each = chart + bins table */
   .tz-head{color:#8b949e;font-size:0.85em;font-weight:bold;margin:18px 0 4px;
            border-bottom:1px solid #21262d;padding-bottom:2px}
@@ -1442,6 +1456,25 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <div class="citymap-cols" id="citymap-cols" title="click a region to show/hide all its cities">
   <span data-col="0">Pacific</span><span data-col="1">Mountain</span><span data-col="2">Central W</span><span data-col="3">Central E</span><span data-col="4">Eastern</span></div>
 <div class="citymap" id="citymap"></div>
+
+<h2>Current positions <span class="dim" id="pos-meta"></span></h2>
+<p class="legend">Track the contracts you hold.  A row is <b style="color:#e3b341">flagged yellow</b> when it no
+  longer satisfies the <b>exit criteria</b> — the model-sweep band sitting entirely on the held side at
+  <b>c=15%</b> <i>and</i> the predicted high more than <b>1.5°</b> from the bin (|bin&nbsp;dist|&gt;1.5);
+  unflagged means both still hold.  Click a location to open its Kalshi market.</p>
+<div class="pos-add">
+  <select id="pos-ic"></select>
+  <select id="pos-bin"></select>
+  <select id="pos-side"><option value="NO">NO</option><option value="YES">YES</option></select>
+  <input id="pos-ct" type="number" min="0" step="1" placeholder="contracts" style="width:78px">
+  <button id="pos-add-btn">add position</button>
+</div>
+<table id="positions"><thead><tr>
+  <th class="txt">Location</th><th>Bin</th><th>Side</th><th title="contracts held">Qty</th>
+  <th title="model probability band over the peak sweep">Model (sweep)</th>
+  <th title="distance from predicted high to the bin">Bin dist</th>
+  <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th><th></th>
+</tr></thead><tbody></tbody></table>
 
 <h2>Surfaced opportunities <span class="dim" id="surf-meta"></span></h2>
 <p class="legend">A bin is surfaced only when its edge (model − Kalshi) is <b>robust to the assumed peak time</b>:
@@ -1765,6 +1798,96 @@ function initSurfControls(){
 // peak-time sweep.  For each candidate bin we read the server-computed model_p at
 // every swept peak (DATA.surfaced_sweep / DATA.surf_grid), slice to the chosen sweep
 // interval, gate the station by the report window, and apply the percentage rule.
+// ── Current-positions tracker ──────────────────────────────────────────────
+// Positions are stored locally as {icao, floor, cap, side, qty}.  Each is matched against
+// the live surfaced-sweep bin to recompute, under the SAME per-location peak sweep the
+// surfaced table uses, the model-probability band + bin distance, then checked against the
+// EXIT CRITERIA (c=15% band one-sided on the held side AND |bin dist|>1.5).  A row that no
+// longer satisfies both is flagged yellow.
+let POS=JSON.parse(localStorage.getItem('positions')||'[]');
+function savePos(){ localStorage.setItem('positions',JSON.stringify(POS)); }
+function findPosBin(p){
+  return (DATA.surfaced_sweep||[]).find(b=>b.icao===p.icao && b.floor===p.floor && b.cap===p.cap);
+}
+function binSweepStats(b){            // model band over the location's sweep window + bin dist
+  const grid=DATA.surf_grid||[]; if(b.kalshi_p==null) return null;
+  const sw=swOf(b.icao); const idx=[];
+  grid.forEach((pm,i)=>{ if(pm>=sw.lo&&pm<=sw.hi) idx.push(i); });
+  if(!idx.length) return null;
+  const mps=idx.map(i=>b.model_ps[i]);
+  const mpLo=Math.min(...mps), mpHi=Math.max(...mps);
+  const sm=mps.slice().sort((a,b)=>a-b), med=sm[(sm.length-1)>>1];
+  let dist=null, absd=null; const ph=b.pred_hi;
+  if(ph!=null){
+    if(b.floor!=null&&ph<b.floor) dist=b.floor-ph;
+    else if(b.cap!=null&&ph>b.cap) dist=b.cap-ph;
+    else dist=0;
+    absd=Math.abs(dist);
+  }
+  return {mpLo,mpHi,med,dist,absd};
+}
+function posBinOptions(ic){
+  return (DATA.surfaced_sweep||[]).filter(b=>b.icao===ic)
+    .map(b=>`<option value="${b.floor==null?'':b.floor}|${b.cap==null?'':b.cap}">${binLabel(b)}</option>`).join('');
+}
+function mmMap(){ const m={}; (DATA.model_markets||[]).forEach(g=>m[g.icao]=g); return m; }
+function populatePosBins(){
+  const bsel=$('pos-bin'); const prev=bsel.value;
+  bsel.innerHTML=posBinOptions($('pos-ic').value);
+  if(prev){ bsel.value=prev; if(bsel.value!==prev&&bsel.options.length) bsel.selectedIndex=0; }
+}
+function populatePosControls(){
+  const sweep=DATA.surfaced_sweep||[]; const mm=mmMap();
+  const ics=[...new Set(sweep.map(b=>b.icao))].sort();
+  const sel=$('pos-ic'); const prev=sel.value;
+  sel.innerHTML=ics.map(ic=>`<option value="${ic}">${(mm[ic]&&mm[ic].city)||ic}</option>`).join('');
+  if(prev&&ics.includes(prev)) sel.value=prev;
+  populatePosBins();
+}
+function renderPositions(){
+  const tb=$('positions').querySelector('tbody'); const mm=mmMap();
+  const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
+  const cityOf=ic=>(mm[ic]&&mm[ic].city)||ic;
+  if(!POS.length){
+    tb.innerHTML='<tr><td colspan="8" class="dim">No positions tracked — add one above.</td></tr>';
+    $('pos-meta').textContent=''; return; }
+  let warn=0;
+  tb.innerHTML=POS.map((p,i)=>{
+    const b=findPosBin(p); const st=b?binSweepStats(b):null;
+    const url=mm[p.icao]&&mm[p.icao].kalshi_url;
+    const name=url?`<a href="${url}" target="_blank" rel="noopener">${cityOf(p.icao)}</a>`:cityOf(p.icao);
+    const binlab=binLabel({floor:p.floor,cap:p.cap,subtitle:''});
+    const sideTag=p.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>';
+    let modelCell='<span class="dim">no live bin</span>',distCell='—',exitCell='',warnRow;
+    if(st){
+      const cOk=p.side==='YES'?st.mpLo>0.85:st.mpHi<0.15;     // c=15% band one-sided on held side
+      const distOk=st.absd!=null&&st.absd>1.5;
+      const exitOk=cOk&&distOk; warnRow=!exitOk;
+      modelCell=st.mpLo===st.mpHi?pct(st.med):`${pct(st.med)} <span class="dim">[${pct(st.mpLo)}–${pct(st.mpHi)}]</span>`;
+      distCell=st.dist==null?'—':(st.dist===0?'in':(st.dist>0?'+':'')+st.dist.toFixed(1));
+      const miss=[]; if(!cOk)miss.push('c'); if(!distOk)miss.push('dist');
+      exitCell=exitOk?'<span class="yes">ok</span>':`<span class="no">exit</span> <span class="dim">(${miss.join('+')})</span>`;
+    } else { warnRow=true; exitCell='<span class="dim">no data</span>'; }
+    if(warnRow) warn++;
+    return `<tr class="${warnRow?'pos-warn':''}"><td class="txt"><b>${name}</b></td><td>${binlab}</td>`
+      +`<td>${sideTag}</td><td>${p.qty||''}</td><td>${modelCell}</td><td>${distCell}</td><td>${exitCell}</td>`
+      +`<td><span class="pos-rm" data-idx="${i}" title="remove">×</span></td></tr>`;
+  }).join('');
+  $('pos-meta').textContent=`— ${POS.length} tracked · ${warn} flagged`;
+}
+function initPosControls(){
+  $('pos-ic').addEventListener('change',populatePosBins);
+  $('pos-add-btn').addEventListener('click',()=>{
+    const ic=$('pos-ic').value, bv=$('pos-bin').value; if(!ic||!bv) return;
+    const [fl,cp]=bv.split('|'); const floor=fl===''?null:+fl, cap=cp===''?null:+cp;
+    POS.push({icao:ic,floor,cap,side:$('pos-side').value,qty:parseInt($('pos-ct').value)||0});
+    savePos(); $('pos-ct').value=''; renderPositions();
+  });
+  $('positions').addEventListener('click',e=>{
+    const rm=e.target.closest('.pos-rm'); if(!rm) return;
+    POS.splice(+rm.dataset.idx,1); savePos(); renderPositions();
+  });
+}
 function renderSurfaced(){
   const grid=DATA.surf_grid||[], sweep=DATA.surfaced_sweep||[];
   const minP=surfC.mp/100, minE=surfC.me/100, p0=surfC.p0/100, p1=surfC.p1/100;
@@ -2136,11 +2259,11 @@ async function refresh(userDriven, onlyIcao){
     const P=await r.json();
     if(P.partial) mergePartial(P); else DATA=P;
     rebuildEnsMaps();
-    renderStatus();renderCityMap();renderForecasts();renderSurfaced();renderLocations();renderEnsemble();renderMetar();
+    renderStatus();renderCityMap();renderForecasts();renderSurfaced();populatePosControls();renderPositions();renderLocations();renderEnsemble();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
   finally{ if(userDriven && --_recalcN<=0){ _recalcN=0; $('loc-rows').classList.remove('recalc'); } }
 }
-initSurfControls();
+initSurfControls(); initPosControls();
 refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 </script></body></html>"""
 
