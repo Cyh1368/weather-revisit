@@ -1044,6 +1044,21 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
     }
 
 
+@app.route("/api/refresh_positions", methods=["POST", "GET"])
+def api_refresh_positions():
+    """Force an immediate Kalshi positions + quote refresh (the 'refresh' button), so the
+    held contracts and their cost/market-value/payout update on demand rather than waiting
+    for the poll cadence."""
+    pos_ok = refresh_positions()
+    px_ok = refresh_prices()
+    with LOCK:
+        n = len(STATE["positions"])
+        age = (round(time.time() - STATE["last_positions"])
+               if STATE["last_positions"] else None)
+    return jsonify({"ok": pos_ok, "prices_ok": px_ok, "n_positions": n,
+                    "positions_age_sec": age})
+
+
 @app.route("/api/data")
 def api_data():
     # ?win=KDCA:<from_ep>-<to_ep>,...  per-station fit window in absolute unix epochs
@@ -1422,8 +1437,10 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   #positions tr.pos-warn td a{color:#f0c674}
   #positions tbody tr:hover td{background:#161b22}
   #positions tr.pos-warn:hover td{background:#46400f}
-  .pos-rm{cursor:pointer;color:#8b949e;font-weight:bold}
-  .pos-rm:hover{color:#f85149}
+  #pos-refresh{background:#1f6feb;color:#fff;border:0;border-radius:4px;padding:4px 12px;
+    cursor:pointer;font-size:0.82em;align-self:center}
+  #pos-refresh:hover{background:#388bfd}
+  #pos-refresh:disabled{background:#30363d;color:#8b949e;cursor:default}
   /* locations grouped by time zone; two per row, each = chart + bins table */
   .tz-head{color:#8b949e;font-size:0.85em;font-weight:bold;margin:18px 0 4px;
            border-bottom:1px solid #21262d;padding-bottom:2px}
@@ -1556,6 +1573,16 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   than <b>1.5°</b> from the bin (|bin&nbsp;dist|&gt;1.5); unflagged means both still hold.  Click a location
   to open its Kalshi market.  Dollar columns: <b>cost</b> = paid for the open position, <b>mkt val</b> =
   current mark, <b>payout</b> = collected if the held side wins.</p>
+<div class="surf-controls">
+  <div class="ctl"><span>Exit band <b id="pe-c-lab"></b>
+    <span class="dim">model band must stay one-sided below c% (NO) / above 100−c% (YES)</span></span>
+    <input type="range" id="pe-c" min="0" max="50" step="1"></div>
+  <div class="ctl"><span>Min |bin dist| <b id="pe-d-lab"></b>
+    <span class="dim">predicted high must stay this far (°F) from the bin</span></span>
+    <input type="range" id="pe-d" min="0" max="6" step="0.5"></div>
+  <button id="pos-refresh" title="re-fetch your Kalshi positions & live prices now">⟳ refresh positions</button>
+  <a class="rst" id="pe-reset">reset</a>
+</div>
 <table id="positions"><thead><tr>
   <th class="txt">Location</th><th>Bin</th><th>Side</th><th title="contracts held">Qty</th>
   <th title="cost basis of the open position">Cost</th>
@@ -1893,7 +1920,29 @@ function initSurfControls(){
 // the exit-criteria flag we re-derive, client-side, the same per-location peak-sweep model
 // band the surfaced table uses (so the c-test honours any per-row sweep override).  A row
 // is flagged yellow unless it still satisfies BOTH: the model band entirely on the held
-// side at c=15% (YES band>85%, NO band<15%) AND |bin dist|>1.5.
+// side at c% (YES band>100−c%, NO band<c%) AND |bin dist|>min — both adjustable above.
+const PE_DEF={c:15,d:1.5};
+let posExit=Object.assign({},PE_DEF,JSON.parse(localStorage.getItem('posExit')||'{}'));
+function savePosExit(){ localStorage.setItem('posExit',JSON.stringify(posExit)); }
+function syncPosExitLabels(){
+  $('pe-c-lab').textContent='c='+posExit.c+'%';
+  $('pe-d-lab').textContent='>'+(+posExit.d).toFixed(1)+'°';
+}
+function initPosExitControls(){
+  $('pe-c').value=posExit.c; $('pe-d').value=posExit.d; syncPosExitLabels();
+  $('pe-c').addEventListener('input',()=>{ posExit.c=clampNum($('pe-c').value,0,50,15);
+    savePosExit(); syncPosExitLabels(); renderPositions(); });
+  $('pe-d').addEventListener('input',()=>{ posExit.d=clampNum($('pe-d').value,0,6,1.5);
+    savePosExit(); syncPosExitLabels(); renderPositions(); });
+  $('pe-reset').addEventListener('click',e=>{ e.preventDefault(); posExit=Object.assign({},PE_DEF);
+    $('pe-c').value=posExit.c; $('pe-d').value=posExit.d; savePosExit(); syncPosExitLabels(); renderPositions(); });
+  $('pos-refresh').addEventListener('click',async()=>{
+    const btn=$('pos-refresh'); const old=btn.textContent; btn.disabled=true; btn.textContent='⟳ refreshing…';
+    try{ await fetch('/api/refresh_positions',{method:'POST'}); await refresh(); }
+    catch(e){}
+    finally{ btn.disabled=false; btn.textContent=old; }
+  });
+}
 function findPosBin(p){
   if(p.floor==null&&p.cap==null) return null;
   return (DATA.surfaced_sweep||[]).find(b=>b.icao===p.icao && b.floor===p.floor && b.cap===p.cap);
@@ -1933,8 +1982,9 @@ function renderPositions(){
     cost+=p.cost||0; mval+=p.market_value||0; pay+=p.payout||0;
     let modelCell='<span class="dim">no live bin</span>',distCell='—',exitCell='',warnRow;
     if(st){
-      const cOk=p.side==='YES'?st.mpLo>0.85:st.mpHi<0.15;     // c=15% band one-sided on held side
-      const distOk=st.absd!=null&&st.absd>1.5;
+      const cLo=posExit.c/100, cHi=1-posExit.c/100;            // adjustable c% band threshold
+      const cOk=p.side==='YES'?st.mpLo>cHi:st.mpHi<cLo;         // band one-sided on held side
+      const distOk=st.absd!=null&&st.absd>posExit.d;
       const exitOk=cOk&&distOk; warnRow=!exitOk;
       modelCell=st.mpLo===st.mpHi?pct(st.med):`${pct(st.med)} <span class="dim">[${pct(st.mpLo)}–${pct(st.mpHi)}]</span>`;
       distCell=st.dist==null?'—':(st.dist===0?'in':(st.dist>0?'+':'')+st.dist.toFixed(1));
@@ -2324,7 +2374,7 @@ async function refresh(userDriven, onlyIcao){
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
   finally{ if(userDriven && --_recalcN<=0){ _recalcN=0; $('loc-rows').classList.remove('recalc'); } }
 }
-initSurfControls();
+initSurfControls(); initPosExitControls();
 refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 </script></body></html>"""
 
