@@ -345,25 +345,35 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
             hi_v, hi_t = c, tt
 
     # obs_max / obs_max_hw computed above (with the turnover check).
-    # Peak-latch gate: collapsing the predicted high onto the running obs max (and so
-    # flagging peak_reached + a near-zero CI) is only legitimate when the day is actually
-    # done.  Otherwise a single high reading that merely meets the morning-fit curve's
-    # (under-projected) ceiling latches the peak hours early — e.g. Miami hitting the
-    # curve top at noon while the ensemble still expects the peak ~2pm.  So only take the
-    # obs-max branch when EITHER a turnover is confirmed (``rolled_over``) OR the clock has
-    # reached the pinned/ensemble peak time (last reading's LST-seconds ≥ peak_sec).  When
-    # the phase is not pinned we have no trustworthy peak time, so keep the old behaviour.
+    # Peak-latch gate: flagging peak_reached (and collapsing the predicted high onto the
+    # running obs max with a near-zero CI) is only legitimate when the day is actually
+    # done.  "Done" means EITHER a confirmed turnover (``rolled_over``) OR the clock has
+    # reached the pinned/ensemble peak time (last reading's LST-seconds ≥ peak_sec).  This
+    # must gate BOTH ways the peak can land in the past:
+    #   (a) the obs-max branch (a single high reading meets the curve ceiling — Miami at
+    #       noon), and
+    #   (b) the curve-peak branch, where on a flat / heavily-quantized morning the fitted
+    #       amplitude is ~0 so the persistence-corrected curve's argmax ``hi_t`` collapses
+    #       onto the just-ticked-up last reading (LA's marine-layer morning), firing
+    #       peak_reached even though peak_sec is still hours ahead.
+    # When we are NOT yet done, the peak is by construction still ahead at the pin, so we
+    # force ``peak_rel`` to the pinned peak time: peak_reached stays False and peak_se is
+    # read forward (with AR(1) fan-out) instead of collapsing.  Unpinned fits have no
+    # trustworthy peak time, so they keep the old obs-vs-curve behaviour.
     last_lst = t_last + phase_off                 # last reading in seconds-since-LST-midnight
+    peak_rel_pinned = (peak_sec - phase_off) if pinned else hi_t   # pin in t-relative coords
     latch_ok = rolled_over or (not pinned) or (last_lst >= peak_sec)
-    if obs_max >= hi_v and latch_ok:             # running obs max already above the curve peak
+    if not latch_ok:                             # day not done -> peak is still ahead at the pin
+        peak_rel = peak_rel_pinned
+        # Floor at the running obs max: the day can never finish below what's already been
+        # measured.  The mean stays here while peak_rel sits in the future, so the CI (and
+        # the running-max MC) carry the still-open afternoon upside instead of collapsing.
+        predicted_high = max(hi_v, obs_max)
+    elif obs_max >= hi_v:                        # done, and obs max already above the curve peak
         peak_rel = max(obs, key=lambda q: q[1])[0]
         predicted_high = obs_max
-    else:                                        # curve peak (already cap-clipped in the loop)
+    else:                                        # done, curve peak above obs (already cap-clipped)
         peak_rel = hi_t
-        # Floor at the running obs max: the day can never finish below what's already
-        # been measured.  When the gate held back a latch (obs_max ≥ hi_v but it's not
-        # yet peak time) this keeps the predicted high at the observed value while
-        # peak_rel stays in the future, so the CI reflects the still-open afternoon.
         predicted_high = max(hi_v, obs_max)
     peak_se = se_at(peak_rel)[1]
 
