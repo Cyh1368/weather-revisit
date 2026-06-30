@@ -708,7 +708,12 @@ def liquidate_position(ticker, held_side):
             _auto_exit_log({"event": "liquidate_done", "ticker": ticker, "attempts": attempt - 1})
             return True
         try:
-            m = _KALSHI.req("GET", f"/markets/{ticker}").get("market", {})
+            # The single /markets/{ticker} summary returns null bid/ask; the series LIST
+            # endpoint (same source the dashboard prices use) carries the live book.
+            series = ticker.split("-")[0]
+            resp = _KALSHI.req("GET", "/markets",
+                               params={"series_ticker": series, "status": "open", "limit": 80})
+            m = next((x for x in resp.get("markets", []) if x.get("ticker") == ticker), {})
             yb = round(float(m.get("yes_bid_dollars") or 0) * 100)
             ya = round(float(m.get("yes_ask_dollars") or 0) * 100)
         except Exception as e:
@@ -743,7 +748,129 @@ def liquidate_position(ticker, held_side):
     return False
 
 
+def recent_exit_log(limit=50):
+    """Today's actionable auto-exit events (newest last), normalized for the UI.  Skips the
+    routine per-sweep 'check'/'check_skip' heartbeats to keep the panel signal-only."""
+    actionable = {"force_exit_request", "exit_trigger", "exit_pending", "liquidate_order",
+                  "liquidate_done", "liquidate_capped", "liquidate_no_liquidity",
+                  "liquidate_dryrun", "liquidate_market_error", "liquidate_order_error",
+                  "liquidate_exception"}
+    today = datetime.datetime.now(UTC).strftime("%Y-%m-%d")
+    out = []
+    try:
+        with open(AUTO_EXIT_LOG) as fh:
+            lines = fh.readlines()[-800:]
+    except FileNotFoundError:
+        return []
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if not str(r.get("ts_utc", "")).startswith(today) or r.get("event") not in actionable:
+            continue
+        ev = r["event"]
+        if ev == "liquidate_order":
+            detail = f"{r.get('count')} @ {r.get('price_c')}¢ (fill {r.get('fill_count')})"
+        elif ev == "liquidate_done":
+            detail = f"flat in {r.get('attempts')} FAK"
+        elif ev in ("exit_trigger", "exit_pending"):
+            detail = ", ".join(r.get("reasons", []))
+        elif ev == "force_exit_request":
+            detail = f"{r.get('side')} {r.get('fp')}"
+        elif ev == "liquidate_dryrun":
+            wo = r.get("would_order", {})
+            detail = f"dry-run {wo.get('side')} @ {wo.get('price')}"
+        elif ev in ("liquidate_order_error", "liquidate_market_error", "liquidate_exception"):
+            detail = str(r.get("error", ""))[:80]
+        else:
+            detail = ""
+        out.append({"z": str(r.get("ts_utc", ""))[11:19], "event": ev,
+                    "ticker": r.get("ticker", ""), "city": r.get("city", ""),
+                    "armed": r.get("armed"), "detail": detail})
+    return out[-limit:]
+
+
 _last_exit_tickers = set()        # tickers that triggered on the PREVIOUS sweep (debounce)
+
+
+def _book_for(ticker):
+    """Live yes/no bid/ask (cents) for one ticker from the series LIST endpoint (the single
+    /markets/{ticker} summary returns nulls).  Returns a dict of cents or None."""
+    series = ticker.split("-")[0]
+    resp = _KALSHI.req("GET", "/markets",
+                       params={"series_ticker": series, "status": "open", "limit": 80})
+    m = next((x for x in resp.get("markets", []) if x.get("ticker") == ticker), None)
+    if not m:
+        return None
+    f = lambda k: (round(float(m[k]) * 100) if m.get(k) not in (None, "") else None)
+    return {"yes_bid": f("yes_bid_dollars"), "yes_ask": f("yes_ask_dollars"),
+            "no_bid": f("no_bid_dollars"), "no_ask": f("no_ask_dollars")}
+
+
+def buy_contract(ticker, side, dollars):
+    """Buy ~``dollars`` worth of ``side`` ('NO'|'YES') at market by WALKING the order book with
+    fill-or-kill orders sized to each price level's resting volume (a single FAK for the whole
+    size is killed when one level lacks the full volume — ``fill_or_kill_insufficient_resting
+    _volume``).  Buying NO = selling YES into the YES bids (best=highest yes price first), each
+    level costing (1−yes_price) per NO; buying YES = the symmetric walk down the NO bids.  One
+    order per level, newest price first, until ~``dollars`` is spent or the book is exhausted.
+    Reusable building block for a future buy feature.  Live only when AUTO_EXIT_ARMED.
+    Returns a summary dict with the fills."""
+    try:
+        ob = _KALSHI.req("GET", f"/markets/{ticker}/orderbook").get("orderbook_fp", {})
+    except Exception as e:
+        return {"ok": False, "error": f"orderbook: {e}"}
+    if side == "NO":                                   # take YES bids; sell YES at that price
+        levels = sorted(ob.get("yes_dollars", []), key=lambda x: -float(x[0]))
+        order_side = "ask"
+        yes_price_of = lambda lvl_p: lvl_p             # we sell YES at the bid price
+    else:                                              # take NO bids; buy YES at (1 − no price)
+        levels = sorted(ob.get("no_dollars", []), key=lambda x: -float(x[0]))
+        order_side = "bid"
+        yes_price_of = lambda lvl_p: 1.0 - lvl_p
+    _auto_exit_log({"event": "buy_request", "ticker": ticker, "side": side, "dollars": dollars,
+                    "armed": AUTO_EXIT_ARMED, "n_levels": len(levels)})
+    remaining = float(dollars)
+    fills, spent, got = [], 0.0, 0.0
+    for lvl_p, lvl_s in levels:
+        if remaining <= 0.05:
+            break
+        lvl_p, lvl_s = float(lvl_p), float(lvl_s)
+        cost = 1.0 - lvl_p                             # $ per contract of the side we're buying
+        if cost <= 0 or lvl_s <= 0:
+            continue
+        cnt = round(min(lvl_s, remaining / cost), 2)
+        if cnt < 0.01:
+            continue
+        yp = yes_price_of(lvl_p)
+        body = {"ticker": ticker, "client_order_id": uuid.uuid4().hex, "side": order_side,
+                "count": f"{cnt:.2f}", "price": f"{yp:.4f}",
+                "time_in_force": "fill_or_kill", "self_trade_prevention_type": "taker_at_cross"}
+        cost_c = round(cost * 100)
+        if not AUTO_EXIT_ARMED:
+            fills.append({"price_c": round(yp * 100), "count": cnt, "cost_c": cost_c, "status": "DRY"})
+            spent += cnt * cost; got += cnt; remaining -= cnt * cost
+            continue
+        try:
+            resp = _KALSHI.req("POST", "/portfolio/events/orders", json=body)
+            filled = float(resp.get("fill_count") or 0)
+            fills.append({"price_c": round(yp * 100), "cost_c": cost_c, "count": cnt,
+                          "filled": filled})
+            spent += filled * cost; got += filled; remaining -= filled * cost
+            _auto_exit_log({"event": "buy_order", "ticker": ticker, "price_c": round(yp * 100),
+                            "cost_c": cost_c, "count": cnt, "fill_count": filled})
+        except Exception as e:
+            fills.append({"price_c": round(yp * 100), "count": cnt, "error": str(e)[:80]})
+            _auto_exit_log({"event": "buy_order_error", "ticker": ticker, "error": str(e)[:120]})
+        time.sleep(0.5)
+    if AUTO_EXIT_ARMED:
+        try:
+            refresh_positions()
+        except Exception:
+            pass
+    return {"ok": True, "armed": AUTO_EXIT_ARMED, "side": side, "target_dollars": dollars,
+            "contracts": round(got, 2), "spent_dollars": round(spent, 2), "fills": fills}
 
 
 def auto_exit_check():
@@ -1300,6 +1427,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         "position_check_age_sec": (round(now_ts - STATE["last_position_check"])
                                    if STATE["last_position_check"] else None),
         "auto_exit_armed": AUTO_EXIT_ARMED,
+        "exit_log": recent_exit_log(),
         "obs_age_sec": round(min(obs_ages)) if obs_ages else None,   # freshest obs
         "refresh_age_sec": refresh_age,                              # poll health
         "refresh_sec": REFRESH_SEC,
@@ -1341,6 +1469,45 @@ def api_refresh_positions():
                if STATE["last_positions"] else None)
     return jsonify({"ok": pos_ok, "prices_ok": px_ok, "n_positions": n,
                     "positions_age_sec": age})
+
+
+@app.route("/api/force_exit", methods=["POST"])
+def api_force_exit():
+    """Liquidate one held contract NOW (bypasses the 10-min sweep + debounce), used to act
+    on an explicit operator instruction.  Respects the arm marker: dry-run unless armed."""
+    ticker = request.args.get("ticker", "").strip()
+    if not ticker:
+        return jsonify({"ok": False, "error": "ticker required"}), 400
+    with LOCK:
+        pos = next((p for p in STATE["positions"] if p.get("ticker") == ticker), None)
+    if not pos:
+        return jsonify({"ok": False, "error": "no open position for ticker"}), 404
+    side = "YES" if pos["fp"] > 0 else "NO"
+    _auto_exit_log({"event": "force_exit_request", "ticker": ticker, "side": side, "fp": pos["fp"]})
+    done = liquidate_position(ticker, side)
+    if AUTO_EXIT_ARMED:
+        try:
+            refresh_positions()
+        except Exception:
+            pass
+    with LOCK:
+        remaining = next((p["fp"] for p in STATE["positions"] if p.get("ticker") == ticker), 0.0)
+    return jsonify({"ok": True, "armed": AUTO_EXIT_ARMED, "flat": done, "remaining_fp": remaining})
+
+
+@app.route("/api/buy", methods=["POST"])
+def api_buy():
+    """Buy ~$dollars of a contract at market (?ticker=&side=NO|YES&dollars=10).  Dry-run unless
+    armed.  A reusable building block toward a full buy feature."""
+    ticker = request.args.get("ticker", "").strip()
+    side = request.args.get("side", "NO").strip().upper()
+    try:
+        dollars = float(request.args.get("dollars", "0"))
+    except (TypeError, ValueError):
+        dollars = 0.0
+    if not ticker or side not in ("NO", "YES") or dollars <= 0:
+        return jsonify({"ok": False, "error": "need ticker, side=NO|YES, dollars>0"}), 400
+    return jsonify(buy_contract(ticker, side, dollars))
 
 
 @app.route("/api/data")
@@ -1721,6 +1888,16 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   #positions tr.pos-warn td a{color:#f0c674}
   #positions tbody tr:hover td{background:#161b22}
   #positions tr.pos-warn:hover td{background:#46400f}
+  /* auto-exit log panel under the positions table */
+  #exitlog-wrap{margin:6px 0 4px}
+  .exitlog-sum{cursor:pointer;color:#c9d1d9;font-size:0.9em;font-weight:bold}
+  #exitlog{font-size:0.8em;margin-top:4px}
+  #exitlog th,#exitlog td{padding:2px 8px}
+  #exitlog td{font-family:monospace;color:#8b949e}
+  #exitlog tr.ex-fill td{color:#3fb950}            /* filled order / flat */
+  #exitlog tr.ex-trig td{color:#e3b341}            /* trigger / request */
+  #exitlog tr.ex-warn td{color:#f85149}            /* errors / capped / no-liquidity */
+  #exitlog tr.ex-dry td{color:#6e7681}             /* dry-run */
   #pos-refresh{background:#1f6feb;color:#fff;border:0;border-radius:4px;padding:4px 12px;
     cursor:pointer;font-size:0.82em;align-self:center}
   #pos-refresh:hover{background:#388bfd}
@@ -1878,6 +2055,9 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <th title="distance from predicted high to the bin">Bin dist</th>
   <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th>
 </tr></thead><tbody></tbody></table>
+<details id="exitlog-wrap" open><summary class="exitlog-sum">Exit log <span class="dim">(today)</span> <span class="dim" id="exitlog-meta"></span></summary>
+  <table id="exitlog"><thead><tr><th>Time</th><th>Event</th><th class="txt">Contract</th><th class="txt">Detail</th></tr></thead><tbody></tbody></table>
+</details>
 
 <h2>Surfaced opportunities <span class="dim" id="surf-meta"></span></h2>
 <p class="legend">A bin is surfaced only when its edge (model − Kalshi) is <b>robust to the assumed peak time</b>:
@@ -2301,6 +2481,29 @@ function renderPositions(){
     :`auto-exit check: ${fmtAgo(DATA.position_check_age_sec)} ago`;
   const mode=DATA.auto_exit_armed?'<span class="no">ARMED</span>':'<span class="dim">dry-run</span>';
   $('pos-meta').innerHTML=`— ${POS.length} open · ${warn} flagged · cost ${usd(cost)} / mkt ${usd(mval)} / payout ${usd(pay)}${age} · ${chk} · ${mode}`;
+  renderExitLog();
+}
+const EX_LABEL={force_exit_request:'force exit',exit_trigger:'exit',exit_pending:'pending',
+  liquidate_order:'order',liquidate_done:'flat',liquidate_capped:'capped',
+  liquidate_no_liquidity:'no liquidity',liquidate_dryrun:'dry-run',
+  liquidate_market_error:'price err',liquidate_order_error:'order err',liquidate_exception:'error'};
+function exRowClass(ev){
+  if(ev==='liquidate_order'||ev==='liquidate_done')return 'ex-fill';
+  if(ev==='exit_trigger'||ev==='force_exit_request'||ev==='exit_pending')return 'ex-trig';
+  if(ev==='liquidate_dryrun')return 'ex-dry';
+  return 'ex-warn';
+}
+function renderExitLog(){
+  const tb=$('exitlog').querySelector('tbody'); const L=(DATA.exit_log||[]);
+  if(!L.length){ tb.innerHTML='<tr><td colspan="4" class="dim">No exit actions today.</td></tr>';
+    $('exitlog-meta').textContent=''; return; }
+  // newest first
+  tb.innerHTML=L.slice().reverse().map(e=>{
+    const ct=e.city?`${e.city} <span class="dim">${e.ticker}</span>`:(e.ticker||'');
+    return `<tr class="${exRowClass(e.event)}"><td>${e.z}</td><td>${EX_LABEL[e.event]||e.event}</td>`
+      +`<td class="txt">${ct}</td><td class="txt">${e.detail||''}</td></tr>`;
+  }).join('');
+  $('exitlog-meta').textContent=`· ${L.length} event${L.length>1?'s':''}`;
 }
 function renderSurfaced(){
   const grid=DATA.surf_grid||[], sweep=DATA.surfaced_sweep||[];
