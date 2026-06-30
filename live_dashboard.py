@@ -1585,7 +1585,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 </div>
 <table id="positions"><thead><tr>
   <th class="txt">Location</th><th>Bin</th><th>Side</th>
-  <th title="current price ¢ / your entry price ¢ — current is green when above your entry (in your favor), red otherwise">Price</th>
+  <th title="current price ¢ / entry price ¢ + gain ¢ (current − entry); current & gain green when up, red when down">Price</th>
   <th title="contracts held">Qty</th>
   <th title="cost basis of the open position">Cost</th>
   <th title="current market value (qty × live price of the held side)">Mkt val</th>
@@ -1982,14 +1982,18 @@ function renderPositions(){
     const binlab=(p.floor!=null||p.cap!=null)?binLabel({floor:p.floor,cap:p.cap,subtitle:p.subtitle}):(p.subtitle||p.ticker);
     const sideTag=p.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>';
     cost+=p.cost||0; mval+=p.market_value||0; pay+=p.payout||0;
-    // current price (¢) / entry price (¢): the live held-side price is colored green when
-    // it's above what we paid (in our favor), red otherwise; the entry price stays grey.
+    // current price (¢) / entry price (¢) + gain (¢): the live held-side price and the gain
+    // (current − entry) are colored green when up / red when down; the entry price stays grey.
     let priceCell='<span class="dim">—</span>';
     if(p.side_price!=null){
-      const favor=(p.market_value||0)>(p.cost||0);
+      const curC=Math.round(p.side_price*100);
       const entryC=p.qty?Math.round(p.cost/p.qty*100):null;
-      priceCell=`<span class="${favor?'yes':'no'}">${Math.round(p.side_price*100)}¢</span>`
-        +(entryC!=null?` <span class="dim">/ ${entryC}¢</span>`:'');
+      const cls=(entryC==null||curC>=entryC)?'yes':'no';
+      priceCell=`<span class="${cls}">${curC}¢</span>`;
+      if(entryC!=null){
+        const gain=curC-entryC;
+        priceCell+=` <span class="dim">/ ${entryC}¢</span> <span class="${gain>=0?'yes':'no'}">${gain>=0?'+':''}${gain}</span>`;
+      }
     }
     let modelCell='<span class="dim">no live bin</span>',distCell='—',exitCell='',warnRow;
     if(st){
