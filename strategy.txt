@@ -1,3 +1,5 @@
 Trade a surfaced opportunity when:
   - local time is later than (ensemble predicted peak time − 3hrs), and
   - c <= 10%.
+  - early exit conditions: bin distance <=1 or model sweep percentage exceeds 20
+  - top up: if an edge still satisfies the criterias, add $5 more.

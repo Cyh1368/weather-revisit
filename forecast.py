@@ -344,13 +344,27 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         if hi_v is None or c > hi_v:
             hi_v, hi_t = c, tt
 
-    # obs_max / obs_max_hw computed above (with the turnover check)
-    if obs_max >= hi_v:                          # running obs max already above the curve peak
+    # obs_max / obs_max_hw computed above (with the turnover check).
+    # Peak-latch gate: collapsing the predicted high onto the running obs max (and so
+    # flagging peak_reached + a near-zero CI) is only legitimate when the day is actually
+    # done.  Otherwise a single high reading that merely meets the morning-fit curve's
+    # (under-projected) ceiling latches the peak hours early — e.g. Miami hitting the
+    # curve top at noon while the ensemble still expects the peak ~2pm.  So only take the
+    # obs-max branch when EITHER a turnover is confirmed (``rolled_over``) OR the clock has
+    # reached the pinned/ensemble peak time (last reading's LST-seconds ≥ peak_sec).  When
+    # the phase is not pinned we have no trustworthy peak time, so keep the old behaviour.
+    last_lst = t_last + phase_off                 # last reading in seconds-since-LST-midnight
+    latch_ok = rolled_over or (not pinned) or (last_lst >= peak_sec)
+    if obs_max >= hi_v and latch_ok:             # running obs max already above the curve peak
         peak_rel = max(obs, key=lambda q: q[1])[0]
         predicted_high = obs_max
     else:                                        # curve peak (already cap-clipped in the loop)
         peak_rel = hi_t
-        predicted_high = hi_v
+        # Floor at the running obs max: the day can never finish below what's already
+        # been measured.  When the gate held back a latch (obs_max ≥ hi_v but it's not
+        # yet peak time) this keeps the predicted high at the observed value while
+        # peak_rel stays in the future, so the CI reflects the still-open afternoon.
+        predicted_high = max(hi_v, obs_max)
     peak_se = se_at(peak_rel)[1]
 
     # Daily-high distribution via running-max Monte-Carlo (the contracts settle on
