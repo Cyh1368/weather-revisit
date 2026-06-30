@@ -238,7 +238,7 @@ def reload_today():
 
 
 # ── background refresher ─────────────────────────────────────────────────────
-def _prune_stale():
+def _prune_stale(now=None):
     """Drop any point whose LST date is no longer the station's current day.
 
     ``_ingest``/``refresh_*`` only ever ADD current-day points; without this a
@@ -246,7 +246,7 @@ def _prune_stale():
     so the daily-high fit would span two days and report yesterday's afternoon peak
     as today's high.  Pruning makes the day genuinely renew at local midnight.
     Call under LOCK."""
-    now = datetime.datetime.now(UTC)
+    now = now or datetime.datetime.now(UTC)
     for key in ("raw", "metar", "sixmax"):
         for ic in STATIONS:
             slots = STATE[key].get(ic)
@@ -536,7 +536,7 @@ def load_snapshot():
 
 
 # ── assemble the API payload ─────────────────────────────────────────────────
-def build_payload(windows=None, peaks=None, only=None):
+def build_payload(windows=None, peaks=None, only=None, now=None):
     """``windows`` maps icao -> (from_hour, to_hour) in LOCAL time (each 0-23 or None),
     restricting which observations that station's fit / Monte-Carlo / predicted high
     use — letting the user drop the stale flat overnight plateau that drags the diurnal
@@ -552,10 +552,10 @@ def build_payload(windows=None, peaks=None, only=None):
     # of all of them.  The returned charts/forecasts/model_markets/surfaced_sweep then
     # cover only ``only``; the client merges them into its cached payload by icao.
     only = set(only) if only else None
-    now = datetime.datetime.now(UTC)
+    now = now or datetime.datetime.now(UTC)   # replay can inject a past 'now' (no look-ahead)
     now_ts = now.timestamp()
     with LOCK:
-        _prune_stale()                       # renew the day: drop pre-today points
+        _prune_stale(now)                    # renew the day: drop pre-today points
         raw = {ic: dict(slots) for ic, slots in STATE["raw"].items()}
         metar_raw = {ic: dict(slots) for ic, slots in STATE["metar"].items()}
         six_raw = {ic: dict(slots) for ic, slots in STATE["sixmax"].items()}
@@ -1847,10 +1847,23 @@ function renderLocations(){
 function renderEnsemble(){
   const tb=$('etable').querySelector('tbody'); if(!tb) return;
   const rows=DATA.ensemble||[];
+  // Last-updated display: the ensemble refreshes on a slow cadence (every 30 min; the
+  // underlying NWP models only run ~every 6 h), so show both the absolute clock time of
+  // the last successful fetch and the relative age, flagged stale if it exceeds ~40 min.
+  const age=DATA.ensemble_age_sec;
+  let upd;
+  if(age!=null && DATA.now_ts!=null){
+    const clk=new Date((DATA.now_ts-age)*1000).toISOString().slice(11,16);
+    const cls=age>2400?'stale':'ok';
+    upd=`last updated <span class="${cls}">${clk} UTC · ${fmtAge(age)} ago</span>`;
+  } else {
+    upd='<span class="dim">ensemble not yet fetched</span>';
+  }
   ENS_HAS.clear(); rows.forEach(r=>ENS_HAS.add(r.icao));
   if(!rows.length){
     tb.innerHTML='<tr><td colspan="6" class="dim">No ensemble data yet (first fetch can take ~30 s after start).</td></tr>';
-    $('ens-meta').textContent=''; return; }
+    $('ens-meta').innerHTML='— '+upd; return; }
+  $('ens-meta').innerHTML=`— ${rows.length} stations · ${upd}`;
   tb.innerHTML=rows.map(r=>{
     const t=r.peak_temp_mean==null?'—':`${r.peak_temp_mean.toFixed(1)} ± ${(r.peak_temp_sd??0).toFixed(1)}`;
     const rng=(r.peak_temp_min==null||r.peak_temp_max==null)?'—':`${r.peak_temp_min.toFixed(0)}–${r.peak_temp_max.toFixed(0)}`;
@@ -1859,8 +1872,6 @@ function renderEnsemble(){
       +`<td style="color:#f778ba">${t}</td><td class="dim">${rng}</td>`
       +`<td>${r.peak_z||'—'}</td><td class="dim">±${sd}</td><td class="dim">${r.n??''}</td></tr>`;
   }).join('');
-  const age=DATA.ensemble_age_sec;
-  $('ens-meta').textContent=`— ${rows.length} stations`+(age!=null?` · updated ${fmtAge(age)} ago`:'');
 }
 function renderMetar(){
   $('mtable').querySelector('tbody').innerHTML=(DATA.metar||[]).map(m=>
