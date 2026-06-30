@@ -575,6 +575,14 @@ def seed_ensemble_from_backup():
 
 
 def refresher_loop():
+    # Seed the ensemble from the last archived set FIRST (independent of MADIS, and the
+    # deep backfill below can take minutes): a restart re-uses it instead of re-hitting the
+    # API, and the overlay is populated immediately.  The next live refresh then fires only
+    # once the normal cadence has elapsed since that set (a fresh-enough backup => no
+    # immediate re-fetch).
+    seeded = seed_ensemble_from_backup()
+    last_metar = last_prices = 0
+    last_ensemble = seeded or 0
     # One deep MADIS backfill to the start of the LST day, so the 5-min line is
     # complete for stations that were not being collected earlier today; after
     # that the cheap MADIS_HOURS window keeps it fresh.
@@ -583,12 +591,6 @@ def refresher_loop():
     except Exception as e:
         with LOCK:
             STATE["errors"] = [f"backfill: {e}"]
-    # Seed the ensemble from the last archived set so a restart re-uses it instead of
-    # re-hitting the API; the next live refresh then fires only once the normal cadence
-    # has elapsed since that set (a fresh-enough backup => no immediate re-fetch).
-    seeded = seed_ensemble_from_backup()
-    last_metar = last_prices = 0
-    last_ensemble = seeded or 0
     while True:
         try:
             refresh_madis()
