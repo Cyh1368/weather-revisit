@@ -1707,6 +1707,9 @@ function renderSurfaced(){
     const pass=c.bins.filter(x=>x.side).sort((a,b)=>Math.abs(b.edge)-Math.abs(a.edge));
     const all=c.bins.slice().sort((a,b)=>Math.abs(b.edge)-Math.abs(a.edge));
     c.surf=pass.length>0; c.nPass=pass.length; c.best=pass[0]||all[0]||null;
+    // Bins to actually render: EVERY passing bin (one row each) when surfaced; else the
+    // single best-lean bin so the city still appears.
+    c.show=c.surf?pass:(c.best?[c.best]:[]);
     c.off=(tz[c.icao]==null?99:tz[c.icao]); return c;
   }).filter(c=>c.best);
   if(surfSort==='tz'){
@@ -1721,27 +1724,32 @@ function renderSurfaced(){
     $('surf-meta').textContent=`— report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)} · sweep per-location`; return; }
   let nSurf=0;
   tb.innerHTML=rows.map(c=>{
-    const o=c.best, surfaced=c.surf, cls=surfaced?(o.side==='YES'?'mm-buy':'mm-sell'):''; if(surfaced) nSurf++;
+    const surfaced=c.surf; if(surfaced) nSurf+=c.nPass;
     const name=`<a href="#loc-${c.icao}" onclick="gotoLoc('${c.icao}');return false;">${c.city}</a>`;
     const tzl=TZL[String(c.off)]||'';
     const sw=swOf(c.icao);
-    const swCell=`<td class="txt"><div class="swmini" data-ic="${c.icao}">`
+    const rs=c.show.length>1?` rowspan="${c.show.length}"`:'';   // merge per-city cells over its bin rows
+    const swCell=`<td class="txt"${rs}><div class="swmini" data-ic="${c.icao}">`
       +`<div class="dl-track"></div><div class="dl-fill"></div>`
       +`<input type="range" class="sw-lo" min="${SW_LO}" max="${SW_HI}" step="15" value="${sw.lo}">`
       +`<input type="range" class="sw-hi" min="${SW_LO}" max="${SW_HI}" step="15" value="${sw.hi}">`
       +`<div class="sw-lab">${hmLabel(sw.lo)}–${hmLabel(sw.hi)}</div></div></td>`;
-    const e=100*o.edge, edge=(e>0?'+':'')+e.toFixed(0);
-    const sd=surfaced?(o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>')
+    // one <tr> per shown bin; the first row carries the rowspanned Location / TZ / Sweep cells.
+    return c.show.map((o,i)=>{
+      const cls=surfaced?(o.side==='YES'?'mm-buy':'mm-sell'):'';
+      const e=100*o.edge, edge=(e>0?'+':'')+e.toFixed(0);
+      const sd=o.side?(o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>')
                      :`<span class="dim">${o.lean.toLowerCase()}?</span>`;      // grey lean
-    const more=surfaced&&c.nPass>1?` <span class="dim">(+${c.nPass-1})</span>`:'';
-    const mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
-    const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
-    const edgeCell=surfaced?edge:`<span class="dim">${edge}</span>`;
-    return `<tr class="${cls}"><td class="txt"><b>${name}</b></td><td class="dim">${tzl}</td>${swCell}`
-      +`<td class="txt">${o.bin}${more}</td><td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edgeCell}</td><td class="dim">${sup}</td></tr>`;
+      const mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
+      const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
+      const edgeCell=o.side?edge:`<span class="dim">${edge}</span>`;
+      const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}`:'';
+      return `<tr class="${cls}">${head}`
+        +`<td class="txt">${o.bin}</td><td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edgeCell}</td><td class="dim">${sup}</td></tr>`;
+    }).join('');
   }).join('');
   posSwFills();
-  $('surf-meta').textContent=`— ${nSurf} surfaced / ${rows.length} cities · report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)} · band c=${surfC.c}% · sort: ${surfSort}`;
+  $('surf-meta').textContent=`— ${nSurf} surfaced bins / ${rows.length} cities · report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)} · band c=${surfC.c}% · sort: ${surfSort}`;
 }
 // place the coloured fill on every per-row sweep slider after a (re)render
 function posSwFills(){ document.querySelectorAll('#surfaced .swmini').forEach(d=>{
