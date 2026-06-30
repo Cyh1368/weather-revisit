@@ -1584,7 +1584,9 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <a class="rst" id="pe-reset">reset</a>
 </div>
 <table id="positions"><thead><tr>
-  <th class="txt">Location</th><th>Bin</th><th>Side</th><th title="contracts held">Qty</th>
+  <th class="txt">Location</th><th>Bin</th><th>Side</th>
+  <th title="current market price of the held side, in cents — green = above your cost (in your favor)">Price</th>
+  <th title="contracts held">Qty</th>
   <th title="cost basis of the open position">Cost</th>
   <th title="current market value (qty × live price of the held side)">Mkt val</th>
   <th title="gross payout if the held side settles in-the-money (qty × $1)">Payout</th>
@@ -1970,7 +1972,7 @@ function renderPositions(){
   const usd=v=>v==null?'—':'$'+(+v).toFixed(2);
   const POS=DATA.positions||[];
   if(!POS.length){
-    tb.innerHTML='<tr><td colspan="10" class="dim">No open Kalshi positions.</td></tr>';
+    tb.innerHTML='<tr><td colspan="11" class="dim">No open Kalshi positions.</td></tr>';
     $('pos-meta').textContent=''; return; }
   let warn=0, cost=0, mval=0, pay=0;
   tb.innerHTML=POS.map(p=>{
@@ -1980,6 +1982,12 @@ function renderPositions(){
     const binlab=(p.floor!=null||p.cap!=null)?binLabel({floor:p.floor,cap:p.cap,subtitle:p.subtitle}):(p.subtitle||p.ticker);
     const sideTag=p.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>';
     cost+=p.cost||0; mval+=p.market_value||0; pay+=p.payout||0;
+    // current price of the held side (¢), green when above our cost (position in our favor).
+    let priceCell='<span class="dim">—</span>';
+    if(p.side_price!=null){
+      const favor=(p.market_value||0)>(p.cost||0);
+      priceCell=`<span class="${favor?'yes':'no'}">${Math.round(p.side_price*100)}¢</span>`;
+    }
     let modelCell='<span class="dim">no live bin</span>',distCell='—',exitCell='',warnRow;
     if(st){
       const cLo=posExit.c/100, cHi=1-posExit.c/100;            // adjustable c% band threshold
@@ -1993,7 +2001,7 @@ function renderPositions(){
     } else { warnRow=true; exitCell='<span class="dim">no data</span>'; }
     if(warnRow) warn++;
     return `<tr class="${warnRow?'pos-warn':''}"><td class="txt"><b>${name}</b></td><td>${binlab}</td>`
-      +`<td>${sideTag}</td><td>${(+p.qty).toFixed(2)}</td><td>${usd(p.cost)}</td><td>${usd(p.market_value)}</td>`
+      +`<td>${sideTag}</td><td>${priceCell}</td><td>${(+p.qty).toFixed(2)}</td><td>${usd(p.cost)}</td><td>${usd(p.market_value)}</td>`
       +`<td>${usd(p.payout)}</td><td>${modelCell}</td><td>${distCell}</td><td>${exitCell}</td></tr>`;
   }).join('');
   const age=DATA.positions_age_sec==null?'':` · synced ${DATA.positions_age_sec}s ago`;
