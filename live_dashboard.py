@@ -20,7 +20,7 @@ half is replaced.
 Persistence (the "data collection"):
   data/temp5min_<LSTdate>.csv   5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
 """
-import csv, os, json, time, datetime, threading, random
+import csv, os, json, time, datetime, threading, random, uuid
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -45,6 +45,20 @@ METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourl
 METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
 PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
 POSITIONS_REFRESH_SEC = 45  # live Kalshi portfolio-positions poll cadence (your open contracts)
+# ── Automatic position-exit ──────────────────────────────────────────────────────────
+# Every AUTO_EXIT_CHECK_SEC, evaluate each live position against the exit rules below and,
+# when one fires, liquidate the contract at market with repeated fill-or-kill orders.
+# LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
+# log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
+AUTO_EXIT_CHECK_SEC = 600         # 10-minute exit-criteria sweep
+AUTO_EXIT_ARMED = os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1", "true", "yes", "on")
+AUTO_EXIT_C = 0.20                # exit if the model-sweep band breaches this on the held side
+AUTO_EXIT_DIST = 1.5             # the |bin dist| floor in the combined price rule
+AUTO_EXIT_PRICE_HALF = 0.50       # "price < 50% of entry" threshold (with the dist rule)
+AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" hard stop
+AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
+AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
+AUTO_EXIT_LOG = os.path.join(DATADIR, "auto_exit_log.jsonl")
 ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
                              # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
                              # well under Open-Meteo's free daily quota; 30-min polling
@@ -173,6 +187,8 @@ STATE = {
     "balance": None,                       # live Kalshi cash balance (for portfolio snapshots)
     "last_madis": None,                    # epoch of last successful MADIS refresh
     "last_positions": None,                # epoch of last successful positions refresh
+    "last_position_check": None,           # epoch of last auto-exit criteria sweep
+    "auto_exit_recent": [],                # recent auto-exit actions (for the UI)
     "last_ensemble": None,                 # epoch of last successful ensemble refresh
     "last_metar": None,                    # epoch of last successful METAR refresh
     "last_sixmax": None,                   # epoch of last successful 6h-max refresh
@@ -565,6 +581,189 @@ def backup_portfolio(rows, balance):
         with LOCK:
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("portfolio backup")] \
                               + [f"portfolio backup: {e}"]
+
+
+# ── Automatic position exit engine ──────────────────────────────────────────────────
+def _auto_exit_log(rec):
+    """Append one auto-exit event to the JSONL log and keep a short tail in STATE."""
+    rec = dict(rec)
+    rec.setdefault("ts_utc", datetime.datetime.now(UTC).isoformat())
+    rec["armed"] = AUTO_EXIT_ARMED
+    try:
+        with open(AUTO_EXIT_LOG, "a") as fh:
+            fh.write(json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
+    with LOCK:
+        STATE["auto_exit_recent"] = (STATE["auto_exit_recent"] + [rec])[-30:]
+
+
+def _exit_sweep_window(ens_entry):
+    """Per-station default peak-sweep window (wall minutes), mirroring the dashboard's
+    swDefault: ensemble peak ± its own peak-time sd (floored 30 / capped 120 min), clamped
+    to the server sweep grid [SURF_GRID_LO_MIN, SURF_GRID_HI_MIN].  1–5pm before ensemble."""
+    p = (ens_entry or {}).get("peak_wall_min")
+    if p is None:
+        return (780, 1020)
+    sd = (ens_entry or {}).get("peak_sd_min")
+    hw = 60 if sd is None else max(30, min(120, round(sd)))
+    lo = max(SURF_GRID_LO_MIN, min(SURF_GRID_HI_MIN, p - hw))
+    hi = max(SURF_GRID_LO_MIN, min(SURF_GRID_HI_MIN, p + hw))
+    return (min(lo, hi), max(lo, hi))
+
+
+def evaluate_position_exits(payload):
+    """Return [{position, reasons[]}] for every held position that meets an exit rule.
+
+    Exit when ANY of:
+      1. band c breaches AUTO_EXIT_C on the held side (NO: band top ≥ c; YES: band bottom ≤ 1−c),
+      2. |bin dist| < AUTO_EXIT_DIST  AND  current price < AUTO_EXIT_PRICE_HALF × entry,
+      3. the 6-hour-max floor makes the bin impossible,
+      4. current price < AUTO_EXIT_PRICE_FLOOR × entry.
+    Prices are compared on the held side; entry = cost basis / qty (weighted-avg buy)."""
+    sweep = payload.get("surfaced_sweep", [])
+    grid = payload.get("surf_grid", [])
+    ens_by = {e["icao"]: e for e in payload.get("ensemble", [])}
+    sweep_by = {(b["icao"], b["floor"], b["cap"]): b for b in sweep}
+    impossible_by_ticker = {}
+    for g in payload.get("model_markets", []):
+        for row in g.get("rows", []):
+            if row.get("ticker"):
+                impossible_by_ticker[row["ticker"]] = bool(row.get("impossible"))
+    out = []
+    for p in payload.get("positions", []):
+        reasons = []
+        side = p.get("side")
+        qty = p.get("qty") or 0
+        cost = p.get("cost") or 0
+        entry = (cost / qty) if qty else None          # held-side entry price (0..1)
+        cur = p.get("side_price")                      # current held-side price (0..1)
+        # 1) model-sweep band breach over the default window
+        b = sweep_by.get((p.get("icao"), p.get("floor"), p.get("cap")))
+        if b is not None and grid:
+            lo, hi = _exit_sweep_window(ens_by.get(p.get("icao")))
+            mps = [b["model_ps"][i] for i, pm in enumerate(grid) if lo <= pm <= hi]
+            if mps:
+                mp_lo, mp_hi = min(mps), max(mps)
+                if (side == "NO" and mp_hi >= AUTO_EXIT_C) or \
+                   (side == "YES" and mp_lo <= 1 - AUTO_EXIT_C):
+                    reasons.append(f"band c≥{int(AUTO_EXIT_C*100)}%")
+        # bin distance (|pred_hi − nearest bin edge|; 0 when inside)
+        absd = None
+        ph, fl, cp = p.get("pred_hi"), p.get("floor"), p.get("cap")
+        if ph is not None:
+            if fl is not None and ph < fl:
+                absd = fl - ph
+            elif cp is not None and ph > cp:
+                absd = ph - cp
+            else:
+                absd = 0.0
+        # 2) close-to-bin AND price collapsed vs entry
+        if absd is not None and absd < AUTO_EXIT_DIST and entry and cur is not None \
+                and cur < AUTO_EXIT_PRICE_HALF * entry:
+            reasons.append(f"|dist|<{AUTO_EXIT_DIST} & price<{int(AUTO_EXIT_PRICE_HALF*100)}% entry")
+        # 3) 6-hour-max invalidates the bin
+        if impossible_by_ticker.get(p.get("ticker")):
+            reasons.append("6h-max invalidates bin")
+        # 4) hard price stop vs entry
+        if entry and cur is not None and cur < AUTO_EXIT_PRICE_FLOOR * entry:
+            reasons.append(f"price<{int(AUTO_EXIT_PRICE_FLOOR*100)}% entry")
+        if reasons:
+            out.append({"position": p, "reasons": reasons})
+    return out
+
+
+def _remaining_position(ticker):
+    """Current signed contract count for one ticker (0.0 if flat), from Kalshi."""
+    try:
+        res = _KALSHI.req("GET", "/portfolio/positions", params={"ticker": ticker})
+        for q in res.get("market_positions", []):
+            if q.get("ticker") == ticker:
+                return float(q.get("position_fp") or 0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def liquidate_position(ticker, held_side):
+    """Flatten one contract at market via repeated fill-or-kill orders (one per second) at
+    the current best crossing price, until the position is closed or the safety cap is hit.
+    Closing a long NO = buy YES at the yes_ask; closing a long YES = sell YES at the yes_bid.
+    No live orders are placed unless AUTO_EXIT_ARMED; otherwise this only logs intentions."""
+    order_side = "bid" if held_side == "NO" else "ask"   # NO exit buys YES; YES exit sells YES
+    for attempt in range(1, AUTO_EXIT_MAX_FAK + 1):
+        remaining = abs(_remaining_position(ticker)) if AUTO_EXIT_ARMED else 0.0
+        if AUTO_EXIT_ARMED and remaining <= 0.01:
+            _auto_exit_log({"event": "liquidate_done", "ticker": ticker, "attempts": attempt - 1})
+            return True
+        try:
+            m = _KALSHI.req("GET", f"/markets/{ticker}").get("market", {})
+            yb = round(float(m.get("yes_bid_dollars") or 0) * 100)
+            ya = round(float(m.get("yes_ask_dollars") or 0) * 100)
+        except Exception as e:
+            _auto_exit_log({"event": "liquidate_market_error", "ticker": ticker, "error": str(e)})
+            time.sleep(AUTO_EXIT_FAK_GAP_S)
+            continue
+        price_c = ya if held_side == "NO" else yb       # cross the spread for a guaranteed take
+        if not price_c:
+            _auto_exit_log({"event": "liquidate_no_liquidity", "ticker": ticker,
+                            "yes_bid": yb, "yes_ask": ya, "attempt": attempt})
+            time.sleep(AUTO_EXIT_FAK_GAP_S)
+            continue
+        count = f"{abs(remaining):.2f}" if AUTO_EXIT_ARMED else "0.00"
+        body = {"ticker": ticker, "client_order_id": uuid.uuid4().hex,
+                "side": order_side, "count": count, "price": f"{price_c/100:.4f}",
+                "time_in_force": "fill_or_kill", "self_trade_prevention_type": "taker_at_cross"}
+        if not AUTO_EXIT_ARMED:
+            _auto_exit_log({"event": "liquidate_dryrun", "ticker": ticker, "held_side": held_side,
+                            "would_order": body, "yes_bid": yb, "yes_ask": ya})
+            return False                                  # dry-run: log once, do not loop
+        try:
+            resp = _KALSHI.req("POST", "/portfolio/events/orders", json=body)
+            _auto_exit_log({"event": "liquidate_order", "ticker": ticker, "attempt": attempt,
+                            "price_c": price_c, "count": count,
+                            "fill_count": resp.get("fill_count"),
+                            "avg_fill": resp.get("average_fill_price")})
+        except Exception as e:
+            _auto_exit_log({"event": "liquidate_order_error", "ticker": ticker,
+                            "attempt": attempt, "error": str(e)})
+        time.sleep(AUTO_EXIT_FAK_GAP_S)
+    _auto_exit_log({"event": "liquidate_capped", "ticker": ticker, "max": AUTO_EXIT_MAX_FAK})
+    return False
+
+
+def auto_exit_check():
+    """One exit-criteria sweep over all live positions; liquidate any that trigger."""
+    try:
+        payload = build_payload()
+    except Exception as e:
+        with LOCK:
+            STATE["last_position_check"] = time.time()
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_exit")] \
+                              + [f"auto_exit: {e}"]
+        return
+    exits = evaluate_position_exits(payload)
+    with LOCK:
+        STATE["last_position_check"] = time.time()
+    _auto_exit_log({"event": "check", "n_positions": len(payload.get("positions", [])),
+                    "n_exits": len(exits),
+                    "exits": [{"ticker": e["position"].get("ticker"),
+                               "side": e["position"].get("side"),
+                               "reasons": e["reasons"]} for e in exits]})
+    for e in exits:
+        p = e["position"]
+        _auto_exit_log({"event": "exit_trigger", "ticker": p.get("ticker"), "city": p.get("city"),
+                        "side": p.get("side"), "qty": p.get("qty"), "reasons": e["reasons"]})
+        try:
+            liquidate_position(p.get("ticker"), p.get("side"))
+        except Exception as ex:
+            _auto_exit_log({"event": "liquidate_exception", "ticker": p.get("ticker"), "error": str(ex)})
+    # positions changed after liquidation -> refresh the cache
+    if exits and AUTO_EXIT_ARMED:
+        try:
+            refresh_positions()
+        except Exception:
+            pass
 
 
 # Append-only archive of every distinct ensemble prediction set we receive (the NWP
@@ -1059,6 +1258,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         "positions": positions,
         "positions_age_sec": (round(now_ts - STATE["last_positions"])
                               if STATE["last_positions"] else None),
+        "position_check_age_sec": (round(now_ts - STATE["last_position_check"])
+                                   if STATE["last_position_check"] else None),
+        "auto_exit_armed": AUTO_EXIT_ARMED,
         "obs_age_sec": round(min(obs_ages)) if obs_ages else None,   # freshest obs
         "refresh_age_sec": refresh_age,                              # poll health
         "refresh_sec": REFRESH_SEC,
@@ -2009,6 +2211,7 @@ function binSweepStats(b){            // model band over the location's sweep wi
   }
   return {mpLo,mpHi,med,dist,absd};
 }
+function fmtAgo(s){ s=Math.round(s); if(s<60)return s+'s'; if(s<3600)return Math.round(s/60)+'m'; return Math.round(s/3600)+'h'; }
 function renderPositions(){
   const tb=$('positions').querySelector('tbody');
   const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
@@ -2055,7 +2258,10 @@ function renderPositions(){
       +`<td>${usd(p.payout)}</td><td>${modelCell}</td><td>${distCell}</td><td>${exitCell}</td></tr>`;
   }).join('');
   const age=DATA.positions_age_sec==null?'':` · synced ${DATA.positions_age_sec}s ago`;
-  $('pos-meta').textContent=`— ${POS.length} open · ${warn} flagged · cost ${usd(cost)} / mkt ${usd(mval)} / payout ${usd(pay)}${age}`;
+  const chk=DATA.position_check_age_sec==null?'auto-exit check: pending'
+    :`auto-exit check: ${fmtAgo(DATA.position_check_age_sec)} ago`;
+  const mode=DATA.auto_exit_armed?'<span class="no">ARMED</span>':'<span class="dim">dry-run</span>';
+  $('pos-meta').innerHTML=`— ${POS.length} open · ${warn} flagged · cost ${usd(cost)} / mkt ${usd(mval)} / payout ${usd(pay)}${age} · ${chk} · ${mode}`;
 }
 function renderSurfaced(){
   const grid=DATA.surf_grid||[], sweep=DATA.surfaced_sweep||[];
@@ -2449,7 +2655,25 @@ def start_background():
     refresh_metar()                     # prime the official hourly-METAR overlay
     refresh_sixmax()                    # prime the 6-hour-max (settlement-grade) floors
     refresh_prices()                    # prime live Kalshi quotes
+    refresh_positions()                 # prime your open Kalshi positions (also for the first exit check)
     threading.Thread(target=refresher_loop, daemon=True).start()
+    threading.Thread(target=auto_exit_loop, daemon=True).start()
+
+
+def auto_exit_loop():
+    """Dedicated thread for the 10-minute auto-exit sweep: kept off the data-refresh loop
+    because a liquidation can block for many seconds of FAK retries."""
+    last = 0.0
+    while True:
+        try:
+            if time.time() - last >= AUTO_EXIT_CHECK_SEC:
+                auto_exit_check()
+                last = time.time()
+        except Exception as e:
+            with LOCK:
+                STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_exit")] \
+                                  + [f"auto_exit loop: {e}"]
+        time.sleep(15)
 
 
 if __name__ == "__main__":
