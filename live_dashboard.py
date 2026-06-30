@@ -44,7 +44,10 @@ MADIS_HOURS = 2
 METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourly)
 METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
 PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
-ENSEMBLE_REFRESH_SEC = 1800 # multi-model ensemble poll cadence (NWP runs ~every 6h)
+ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
+                             # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
+                             # well under Open-Meteo's free daily quota; 30-min polling
+                             # (≈900/day) plus restart re-fetches blew the limit (429s).
 MADIS_HW_F = 0.9            # MADIS 5-min is whole-°C: ±0.9°F measurement band
 # Hourly METAR is NOT the 0.1°C it advertises.  Verified empirically (215 obs across
 # 12 stations): every value sits within 0.08°F of a whole °F, while only 12% are whole
@@ -518,12 +521,57 @@ def refresh_ensemble():
             STATE["errors"] = [f"ensemble: {e}"]
         return False
     if not res:
+        with LOCK:
+            STATE["errors"] = ["ensemble: all stations failed (likely Open-Meteo 429 "
+                               "daily-quota); keeping last cached set"]
         return False
+    missing = [ic for ic in STATIONS if ic not in res]
+    if missing:
+        with LOCK:
+            STATE["errors"] = [f"ensemble: {len(missing)} station(s) missing "
+                               f"({','.join(missing)}) — partial fetch / quota; "
+                               "kept last cached values for those"]
     with LOCK:
-        STATE["ensemble"] = res
+        # MERGE, don't replace: a partial fetch (e.g. the tail 429'd) must not blank the
+        # stations it skipped — keep their last-known values.
+        merged = {**STATE["ensemble"], **res}
+        STATE["ensemble"] = merged
         STATE["last_ensemble"] = time.time()
-    backup_ensemble(res)
+    backup_ensemble(merged)
     return True
+
+
+def seed_ensemble_from_backup():
+    """Load the most recent archived ensemble set (data/ensemble_history/*.jsonl) into
+    STATE on startup and return its epoch, or None.  This prevents every dashboard restart
+    from immediately firing a fresh 19-call Open-Meteo refresh (the restart storms that, on
+    top of the steady poll, exhausted the free daily quota) — and means the ensemble is
+    never empty right after a restart."""
+    try:
+        files = sorted(f for f in os.listdir(ENS_BACKUP_DIR) if f.endswith(".jsonl"))
+        if not files:
+            return None
+        path = os.path.join(ENS_BACKUP_DIR, files[-1])
+        with open(path) as fh:
+            last = None
+            for line in fh:
+                if line.strip():
+                    last = line
+        if not last:
+            return None
+        rec = json.loads(last)
+        ens = rec.get("ensemble") or {}
+        if not ens:
+            return None
+        ts = datetime.datetime.fromisoformat(rec["ts_utc"]).timestamp()
+        with LOCK:
+            STATE["ensemble"] = ens
+            STATE["last_ensemble"] = ts
+        global _last_ens_sig                      # don't re-archive an identical set
+        _last_ens_sig = json.dumps(ens, sort_keys=True, default=str)
+        return ts
+    except Exception:
+        return None
 
 
 def refresher_loop():
@@ -535,7 +583,12 @@ def refresher_loop():
     except Exception as e:
         with LOCK:
             STATE["errors"] = [f"backfill: {e}"]
-    last_metar = last_prices = last_ensemble = 0
+    # Seed the ensemble from the last archived set so a restart re-uses it instead of
+    # re-hitting the API; the next live refresh then fires only once the normal cadence
+    # has elapsed since that set (a fresh-enough backup => no immediate re-fetch).
+    seeded = seed_ensemble_from_backup()
+    last_metar = last_prices = 0
+    last_ensemble = seeded or 0
     while True:
         try:
             refresh_madis()

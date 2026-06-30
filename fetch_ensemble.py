@@ -16,6 +16,7 @@ All times are UTC epoch seconds (timeformat=unixtime), so they drop straight
 onto the dashboard chart's shared x-axis with no tz juggling.
 """
 import datetime
+import os
 import requests
 
 try:
@@ -25,7 +26,14 @@ except ImportError:                       # py<3.9 fallback (not expected here)
 
 # Four INDEPENDENT global ensemble systems → the widest cross-source spread.
 MODELS = "gfs_seamless,icon_seamless,ecmwf_ifs025,gem_global"
-ENDPOINT = "https://ensemble-api.open-meteo.com/v1/ensemble"
+
+# Open-Meteo endpoint.  The free (no-key) tier shares a daily request quota that 19
+# stations × a frequent poll can exhaust (HTTP 429 "Daily API request limit exceeded").
+# Set OPEN_METEO_KEY to a paid API key to switch to the commercial endpoint, which carries
+# the much higher plan-based limit — no other code change needed.
+API_KEY = os.environ.get("OPEN_METEO_KEY", "").strip()
+ENDPOINT = ("https://customer-ensemble-api.open-meteo.com/v1/ensemble" if API_KEY
+            else "https://ensemble-api.open-meteo.com/v1/ensemble")
 
 # ICAO -> (lat, lon).  Airport sensor sites, matching the Kalshi settlement station.
 GEO = {
@@ -51,11 +59,14 @@ def fetch_station(ic, tzname, now=None, timeout=60):
     if ic not in GEO:
         return None
     lat, lon = GEO[ic]
-    r = requests.get(ENDPOINT, params={
+    params = {
         "latitude": lat, "longitude": lon, "hourly": "temperature_2m",
         "models": MODELS, "forecast_days": 2, "timeformat": "unixtime",
         "temperature_unit": "fahrenheit", "timezone": "GMT",
-    }, timeout=timeout)
+    }
+    if API_KEY:
+        params["apikey"] = API_KEY
+    r = requests.get(ENDPOINT, params=params, timeout=timeout)
     r.raise_for_status()
     h = r.json().get("hourly", {})
     times = h.get("time") or []
