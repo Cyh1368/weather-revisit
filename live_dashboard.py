@@ -43,8 +43,8 @@ REFRESH_SEC = 20            # MADIS poll cadence (< 30 s -> displayed age < 30 s
 MADIS_HOURS = 2
 METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourly)
 METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
-PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
-POSITIONS_REFRESH_SEC = 45  # live Kalshi portfolio-positions poll cadence (your open contracts)
+PRICES_REFRESH_SEC = 60     # live Kalshi market-quote poll cadence (value updates, 1 min)
+POSITIONS_REFRESH_SEC = 60  # live Kalshi portfolio-positions poll cadence (1 min)
 # ── Automatic position-exit ──────────────────────────────────────────────────────────
 # Every AUTO_EXIT_CHECK_SEC, evaluate each live position against the exit rules below and,
 # when one fires, liquidate the contract at market with repeated fill-or-kill orders.
