@@ -1410,6 +1410,8 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
     <span class="dim" style="font-size:0.78em;max-width:230px">Now set <b>per location</b> in the
       table below — a window around each station's <b style="color:#f778ba">ensemble peak</b>
       ±1 sd of its own ensemble peak-time spread (30m–2h). Drag the tiny slider in any row to override.</span></div>
+  <div class="ctl"><span>Max TTP <b id="ttp-lab"></b> <span class="dim">(time to ensemble peak)</span></span>
+    <input type="range" id="ttp-max" min="0" max="12" step="0.5"></div>
   <div class="knobs">
     <label>≥% peaks edge-signed (p₀)<input type="number" id="k-p0" min="0" max="100" step="5"></label>
     <label>≥% peaks strong (p₁)<input type="number" id="k-p1" min="0" max="100" step="5"></label>
@@ -1424,6 +1426,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <table id="surfaced"><thead><tr>
   <th class="txt">Location</th><th title="time zone">TZ</th>
   <th class="txt" title="per-location peak sweep window — 1–5pm until the ensemble peak ±1 sd of its own peak-time spread loads">Sweep</th>
+  <th title="time to ensemble predicted peak (hours), floored at 0">TTP</th>
   <th class="txt">Bin</th><th>Side</th><th>Kalshi</th>
   <th>Model (sweep)</th><th>Edge</th><th title="share of swept peaks: edge-signed / strong">Support</th>
 </tr></thead><tbody></tbody></table>
@@ -1610,7 +1613,7 @@ function binLabel(r){
 // peak-sweep interval (wall minutes); p0/p1/mp/me = the percentage + strength gates. ──
 // c = model-sweep band threshold: the model_p range over the sweep must sit ENTIRELY below
 // c% (→ NO) or entirely above (100−c)% (→ YES); an ambiguous range like [0%–88%] fails.
-const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:40};   // report window is global (12–7pm)
+const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:40,ttp:3};   // report window is global (12–7pm); ttp=max hours-to-peak filter
 let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
 function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify(surfC)); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
@@ -1641,6 +1644,7 @@ function hmLabel(mins){ let h=Math.floor(mins/60),m=mins%60,ap=h<12?'am':'pm',h1
 function clampNum(v,lo,hi,d){ v=parseFloat(v); if(isNaN(v))return d; return Math.max(lo,Math.min(hi,v)); }
 function syncSurfLabels(){
   $('rw-lab').textContent=hmLabel(surfC.rwLo)+'–'+hmLabel(surfC.rwHi);
+  $('ttp-lab').textContent='< '+(+surfC.ttp).toFixed(1)+'h';
 }
 function syncSurfLegend(){
   $('lg-p0').textContent=surfC.p0; $('lg-p0b').textContent=surfC.p0;
@@ -1658,7 +1662,7 @@ function posAllFills(){ posFill($('rw-lo'),$('rw-hi'),$('rw-fill')); }
 function applySurfToInputs(){
   $('rw-lo').value=surfC.rwLo; $('rw-hi').value=surfC.rwHi;
   $('k-p0').value=surfC.p0; $('k-p1').value=surfC.p1; $('k-mp').value=surfC.mp; $('k-me').value=surfC.me;
-  $('k-c').value=surfC.c;
+  $('k-c').value=surfC.c; $('ttp-max').value=surfC.ttp;
   posAllFills();
 }
 function bindRange(loId,hiId,fillId,setFn){
@@ -1679,6 +1683,8 @@ function initSurfControls(){
     applySurfToInputs(); saveSurf(); syncSurfLegend(); renderSurfaced();
   };
   ['k-p0','k-p1','k-mp','k-me','k-c'].forEach(id=>$(id).addEventListener('change',onKnob));
+  $('ttp-max').addEventListener('input',()=>{ surfC.ttp=clampNum($('ttp-max').value,0,12,3);
+    saveSurf(); syncSurfLabels(); renderSurfaced(); });
   // per-location sweep sliders live INSIDE the surfaced table; delegate their events.
   // During drag (input) only the dragged slider's fill/label update + state is stored;
   // the table re-renders on release (change) so the dragged thumb survives the drag.
@@ -1714,7 +1720,7 @@ function renderSurfaced(){
   // table shows values for all cities; only cities with a passing bin are coloured.
   const cities={};
   sweep.forEach(b=>{
-    const c=cities[b.icao]||(cities[b.icao]={city:b.city,icao:b.icao,bins:[]});
+    const c=cities[b.icao]||(cities[b.icao]={city:b.city,icao:b.icao,bins:[],lmin:b.local_min});
     const inWin=b.local_min!=null&&b.local_min>=surfC.rwLo&&b.local_min<=surfC.rwHi;
     if(!inWin||b.kalshi_p==null) return;
     const sw=swOf(b.icao);
@@ -1750,8 +1756,14 @@ function renderSurfaced(){
     // Bins to actually render: EVERY passing bin (one row each) when surfaced; else the
     // single best-lean bin so the city still appears.
     c.show=c.surf?pass:(c.best?[c.best]:[]);
-    c.off=(tz[c.icao]==null?99:tz[c.icao]); return c;
-  }).filter(c=>c.best);
+    c.off=(tz[c.icao]==null?99:tz[c.icao]);
+    // TTP: hours from the station's current local time to its ensemble predicted peak,
+    // floored at 0 (peak already reached -> 0).  null when no ensemble peak yet.
+    const pk=ENS_PEAK[c.icao];
+    c.ttp=(pk!=null&&c.lmin!=null)?Math.max(0,(pk-c.lmin)/60):null;
+    return c;
+  }).filter(c=>c.best)
+    .filter(c=>c.ttp==null||c.ttp<surfC.ttp);   // TTP filter (keep unknown-peak cities)
   if(surfSort==='tz'){
     rows.sort((a,b)=> a.off!==b.off ? b.off-a.off : Math.abs(b.best.edge)-Math.abs(a.best.edge));
   } else {
@@ -1760,7 +1772,7 @@ function renderSurfaced(){
   $('sort-edge').className=surfSort==='edge'?'on':''; $('sort-tz').className=surfSort==='tz'?'on':'';
   const tb=$('surfaced').querySelector('tbody');
   if(!rows.length){
-    tb.innerHTML='<tr><td colspan="9" class="dim">No cities in the report window yet.</td></tr>';
+    tb.innerHTML='<tr><td colspan="10" class="dim">No cities in the report window yet.</td></tr>';
     $('surf-meta').textContent=`— report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)} · sweep per-location`; return; }
   let nSurf=0;
   tb.innerHTML=rows.map(c=>{
@@ -1774,6 +1786,7 @@ function renderSurfaced(){
       +`<input type="range" class="sw-lo" min="${SW_LO}" max="${SW_HI}" step="15" value="${sw.lo}">`
       +`<input type="range" class="sw-hi" min="${SW_LO}" max="${SW_HI}" step="15" value="${sw.hi}">`
       +`<div class="sw-lab">${hmLabel(sw.lo)}–${hmLabel(sw.hi)}</div></div></td>`;
+    const ttpCell=`<td${rs}>${c.ttp==null?'<span class="dim">—</span>':c.ttp.toFixed(1)}</td>`;
     // one <tr> per shown bin; the first row carries the rowspanned Location / TZ / Sweep cells.
     return c.show.map((o,i)=>{
       const cls=surfaced?(o.side==='YES'?'mm-buy':'mm-sell'):'';
@@ -1783,7 +1796,7 @@ function renderSurfaced(){
       const mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
       const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
       const edgeCell=o.side?edge:`<span class="dim">${edge}</span>`;
-      const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}`:'';
+      const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}${ttpCell}`:'';
       const distTag=o.dist?` <span class="dim">(${o.dist})</span>`:'';
       return `<tr class="${cls}">${head}`
         +`<td class="txt">${o.bin}${distTag}</td><td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edgeCell}</td><td class="dim">${sup}</td></tr>`;

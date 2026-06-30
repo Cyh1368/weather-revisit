@@ -1,0 +1,3 @@
+Trade a surfaced opportunity when:
+  - local time is later than (ensemble predicted peak time − 3hrs), and
+  - c <= 10%.
