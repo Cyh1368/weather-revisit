@@ -638,10 +638,15 @@ def evaluate_position_exits(payload):
         cost = p.get("cost") or 0
         entry = (cost / qty) if qty else None          # held-side entry price (0..1)
         cur = p.get("side_price")                      # current held-side price (0..1)
-        # 1) model-sweep band breach over the default window
+        # 1) model-sweep band breach over the default window.  REQUIRES an ensemble entry
+        # for the station so the window matches what the dashboard shows — without it the
+        # window falls back to a wider default that can catch a high-model_p peak-time tail
+        # and wrongly fire (the model_p of an out-of-the-money bin swings 0%→90% across
+        # extreme peak pins).  No ensemble for the station -> skip this rule, not exit.
         b = sweep_by.get((p.get("icao"), p.get("floor"), p.get("cap")))
-        if b is not None and grid:
-            lo, hi = _exit_sweep_window(ens_by.get(p.get("icao")))
+        ens_entry = ens_by.get(p.get("icao"))
+        if b is not None and grid and ens_entry is not None:
+            lo, hi = _exit_sweep_window(ens_entry)
             mps = [b["model_ps"][i] for i, pm in enumerate(grid) if lo <= pm <= hi]
             if mps:
                 mp_lo, mp_hi = min(mps), max(mps)
@@ -732,8 +737,18 @@ def liquidate_position(ticker, held_side):
     return False
 
 
+_last_exit_tickers = set()        # tickers that triggered on the PREVIOUS sweep (debounce)
+
+
 def auto_exit_check():
-    """One exit-criteria sweep over all live positions; liquidate any that trigger."""
+    """One exit-criteria sweep over all live positions; liquidate any that trigger.
+
+    Two safeguards against acting on bad/transient data (a wrong liquidation is
+    irreversible): (a) skip the whole sweep unless the data is fully ready — ensemble
+    loaded and observations fresh — so we evaluate the same complete picture the dashboard
+    shows; (b) debounce — a position must trigger on TWO consecutive sweeps before it is
+    liquidated, except the monotonic 6h-max-invalidates rule which acts immediately."""
+    global _last_exit_tickers
     try:
         payload = build_payload()
     except Exception as e:
@@ -742,24 +757,42 @@ def auto_exit_check():
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_exit")] \
                               + [f"auto_exit: {e}"]
         return
-    exits = evaluate_position_exits(payload)
+    # (a) data-readiness gate
+    n_ens = len(payload.get("ensemble", []))
+    obs_age = payload.get("obs_age_sec")
+    ready = n_ens >= 15 and obs_age is not None and obs_age <= 900
     with LOCK:
         STATE["last_position_check"] = time.time()
+    if not ready:
+        _auto_exit_log({"event": "check_skip", "reason": "data not ready",
+                        "n_ensemble": n_ens, "obs_age_sec": obs_age})
+        return
+    exits = evaluate_position_exits(payload)
+    triggered = {e["position"].get("ticker"): e for e in exits}
     _auto_exit_log({"event": "check", "n_positions": len(payload.get("positions", [])),
                     "n_exits": len(exits),
-                    "exits": [{"ticker": e["position"].get("ticker"),
-                               "side": e["position"].get("side"),
-                               "reasons": e["reasons"]} for e in exits]})
-    for e in exits:
+                    "exits": [{"ticker": t, "side": e["position"].get("side"),
+                               "reasons": e["reasons"]} for t, e in triggered.items()]})
+    # (b) debounce: act only on tickers confirmed this sweep AND last sweep, or with an
+    # immediate (6h-max) reason.
+    for tk, e in triggered.items():
         p = e["position"]
-        _auto_exit_log({"event": "exit_trigger", "ticker": p.get("ticker"), "city": p.get("city"),
-                        "side": p.get("side"), "qty": p.get("qty"), "reasons": e["reasons"]})
+        immediate = any("6h-max" in r for r in e["reasons"])
+        confirmed = tk in _last_exit_tickers
+        if not (immediate or confirmed):
+            _auto_exit_log({"event": "exit_pending", "ticker": tk, "city": p.get("city"),
+                            "reasons": e["reasons"], "note": "awaiting 2nd confirmation"})
+            continue
+        _auto_exit_log({"event": "exit_trigger", "ticker": tk, "city": p.get("city"),
+                        "side": p.get("side"), "qty": p.get("qty"), "reasons": e["reasons"],
+                        "confirm": "immediate" if immediate else "2nd-sweep"})
         try:
-            liquidate_position(p.get("ticker"), p.get("side"))
+            liquidate_position(tk, p.get("side"))
         except Exception as ex:
-            _auto_exit_log({"event": "liquidate_exception", "ticker": p.get("ticker"), "error": str(ex)})
+            _auto_exit_log({"event": "liquidate_exception", "ticker": tk, "error": str(ex)})
+    _last_exit_tickers = set(triggered)
     # positions changed after liquidation -> refresh the cache
-    if exits and AUTO_EXIT_ARMED:
+    if triggered and AUTO_EXIT_ARMED:
         try:
             refresh_positions()
         except Exception:
