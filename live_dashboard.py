@@ -50,7 +50,7 @@ POSITIONS_REFRESH_SEC = 45  # live Kalshi portfolio-positions poll cadence (your
 # when one fires, liquidate the contract at market with repeated fill-or-kill orders.
 # LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
 # log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
-AUTO_EXIT_CHECK_SEC = 600         # 10-minute exit-criteria sweep
+AUTO_EXIT_CHECK_SEC = 60          # exit-criteria sweep cadence (1 minute)
 # Armed = env AUTO_EXIT_ARMED set, OR the per-host marker file data/AUTO_EXIT_ARMED exists.
 # The marker is per-host (data/ is local, not in git), so "armed by default" persists across
 # restarts on the host that has it WITHOUT arming the other host — running both armed would
@@ -2915,7 +2915,7 @@ def auto_exit_loop():
             with LOCK:
                 STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_exit")] \
                                   + [f"auto_exit loop: {e}"]
-        time.sleep(15)
+        time.sleep(5)
 
 
 if __name__ == "__main__":
