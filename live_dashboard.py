@@ -44,6 +44,7 @@ MADIS_HOURS = 2
 METAR_REFRESH_SEC = 300     # official hourly-METAR poll cadence (changes ~hourly)
 METAR_HOURS = 20            # hourly-METAR look-back (covers the LST day so far)
 PRICES_REFRESH_SEC = 30     # live Kalshi market-quote poll cadence
+POSITIONS_REFRESH_SEC = 45  # live Kalshi portfolio-positions poll cadence (your open contracts)
 ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
                              # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
                              # well under Open-Meteo's free daily quota; 30-min polling
@@ -168,7 +169,9 @@ STATE = {
     "wx": {},                              # ic -> {wx, precip_in, visib, ts} (present weather)
     "ensemble": {},                        # ic -> ensemble summary (fetch_ensemble.fetch_station)
     "prices": [],                          # live Kalshi price rows (snapshot-shaped)
+    "positions": [],                       # live Kalshi portfolio positions (non-zero, raw)
     "last_madis": None,                    # epoch of last successful MADIS refresh
+    "last_positions": None,                # epoch of last successful positions refresh
     "last_ensemble": None,                 # epoch of last successful ensemble refresh
     "last_metar": None,                    # epoch of last successful METAR refresh
     "last_sixmax": None,                   # epoch of last successful 6h-max refresh
@@ -482,6 +485,45 @@ def refresh_prices():
     return True
 
 
+def refresh_positions():
+    """Live Kalshi portfolio positions (your actual open contracts).  Keeps only non-zero
+    market positions; each row carries the signed contract count (``position_fp``), the
+    current cost basis (``market_exposure_dollars``), the cumulative traded value and the
+    realized P/L.  Enrichment (city, bin, market value, payout) happens in build_payload
+    where the model-vs-market tables are available."""
+    global _KALSHI
+    try:
+        if _KALSHI is None:
+            _KALSHI = kalshi_auth.Kalshi()
+        res = _KALSHI.req("GET", "/portfolio/positions", params={"limit": 500})
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("positions")] \
+                              + [f"positions: {e}"]
+        return False
+    rows = []
+    for p in res.get("market_positions", []):
+        try:
+            fp = float(p.get("position_fp") or 0)
+        except (TypeError, ValueError):
+            fp = 0.0
+        if fp == 0:
+            continue
+        rows.append({
+            "ticker": p.get("ticker", ""),
+            "fp": fp,
+            "exposure": float(p.get("market_exposure_dollars") or 0),
+            "traded": float(p.get("total_traded_dollars") or 0),
+            "realized_pnl": float(p.get("realized_pnl_dollars") or 0),
+            "fees": float(p.get("fees_paid_dollars") or 0),
+        })
+    with LOCK:
+        STATE["positions"] = rows
+        STATE["last_positions"] = time.time()
+        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("positions")]
+    return True
+
+
 # Append-only archive of every distinct ensemble prediction set we receive (the NWP
 # runs update only a few times a day, so we de-dupe identical pulls and store one line
 # per genuinely new set).  Daily JSONL keeps each file small enough for the 2GB box.
@@ -581,7 +623,7 @@ def refresher_loop():
     # once the normal cadence has elapsed since that set (a fresh-enough backup => no
     # immediate re-fetch).
     seeded = seed_ensemble_from_backup()
-    last_metar = last_prices = 0
+    last_metar = last_prices = last_positions = 0
     last_ensemble = seeded or 0
     # One deep MADIS backfill to the start of the LST day, so the 5-min line is
     # complete for stations that were not being collected earlier today; after
@@ -601,6 +643,9 @@ def refresher_loop():
             if time.time() - last_prices >= PRICES_REFRESH_SEC:
                 if refresh_prices():
                     last_prices = time.time()
+            if time.time() - last_positions >= POSITIONS_REFRESH_SEC:
+                if refresh_positions():
+                    last_positions = time.time()
             if time.time() - last_ensemble >= ENSEMBLE_REFRESH_SEC:
                 if refresh_ensemble():
                     last_ensemble = time.time()
@@ -921,9 +966,56 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
 
             })
 
+    # ── Your live Kalshi positions, enriched against the model/market tables ──────────
+    # Match each held contract (by ticker) to its model-market bin so the client gets the
+    # city, bin, predicted-high distance, and the surfaced-sweep band for the exit-criteria
+    # flag — plus quantity, cost, market value and payout in dollars.
+    row_by_ticker = {}
+    for g in model_markets:
+        for row in g.get("rows", []):
+            tk = row.get("ticker")
+            if tk:
+                row_by_ticker[tk] = (g, row)
+    positions = []
+    with LOCK:
+        raw_positions = list(STATE["positions"])
+    for p in raw_positions:
+        fp = p["fp"]
+        qty = abs(fp)
+        side = "YES" if fp > 0 else "NO"
+        g = row = None
+        match = row_by_ticker.get(p["ticker"])
+        if match:
+            g, row = match
+        kp = row.get("kalshi_p") if row else None         # market-implied YES mid (0..1)
+        # current price of the side we hold; NO = 1 − yes.  Falls back to Kalshi's own mark
+        # (exposure / qty) when the book is too thin to quote.
+        side_price = (kp if side == "YES" else (1 - kp)) if kp is not None else None
+        market_value = (qty * side_price) if side_price is not None else p["exposure"]
+        positions.append({
+            "ticker": p["ticker"],
+            "icao": g.get("icao") if g else None,
+            "city": g.get("city") if g else None,
+            "kalshi_url": g.get("kalshi_url") if g else None,
+            "floor": row.get("floor") if row else None,
+            "cap": row.get("cap") if row else None,
+            "subtitle": row.get("subtitle") if row else "",
+            "pred_hi": g.get("pred_hi") if g else None,
+            "side": side,
+            "qty": round(qty, 2),
+            "cost": round(p["exposure"], 2),               # cost basis of the open position
+            "market_value": round(market_value, 2),
+            "payout": round(qty * 1.0, 2),                 # gross if the held side settles in-the-money
+            "side_price": round(side_price, 4) if side_price is not None else None,
+        })
+    positions.sort(key=lambda x: (x["city"] or "zz", x["floor"] if x["floor"] is not None else 0))
+
     obs_ages = [now_ts - m[-1][0] for m in merged.values()]
     return {
         "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "positions": positions,
+        "positions_age_sec": (round(now_ts - STATE["last_positions"])
+                              if STATE["last_positions"] else None),
         "obs_age_sec": round(min(obs_ages)) if obs_ages else None,   # freshest obs
         "refresh_age_sec": refresh_age,                              # poll health
         "refresh_sec": REFRESH_SEC,
@@ -1458,22 +1550,20 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <div class="citymap" id="citymap"></div>
 
 <h2>Current positions <span class="dim" id="pos-meta"></span></h2>
-<p class="legend">Track the contracts you hold.  A row is <b style="color:#e3b341">flagged yellow</b> when it no
-  longer satisfies the <b>exit criteria</b> — the model-sweep band sitting entirely on the held side at
-  <b>c=15%</b> <i>and</i> the predicted high more than <b>1.5°</b> from the bin (|bin&nbsp;dist|&gt;1.5);
-  unflagged means both still hold.  Click a location to open its Kalshi market.</p>
-<div class="pos-add">
-  <select id="pos-ic"></select>
-  <select id="pos-bin"></select>
-  <select id="pos-side"><option value="NO">NO</option><option value="YES">YES</option></select>
-  <input id="pos-ct" type="number" min="0" step="1" placeholder="contracts" style="width:78px">
-  <button id="pos-add-btn">add position</button>
-</div>
+<p class="legend">Your <b>live Kalshi positions</b> (synced from your account — nothing to add by hand).
+  A row is <b style="color:#e3b341">flagged yellow</b> when it no longer satisfies the <b>exit criteria</b>
+  — the model-sweep band sitting entirely on the held side at <b>c=15%</b> <i>and</i> the predicted high more
+  than <b>1.5°</b> from the bin (|bin&nbsp;dist|&gt;1.5); unflagged means both still hold.  Click a location
+  to open its Kalshi market.  Dollar columns: <b>cost</b> = paid for the open position, <b>mkt val</b> =
+  current mark, <b>payout</b> = collected if the held side wins.</p>
 <table id="positions"><thead><tr>
   <th class="txt">Location</th><th>Bin</th><th>Side</th><th title="contracts held">Qty</th>
+  <th title="cost basis of the open position">Cost</th>
+  <th title="current market value (qty × live price of the held side)">Mkt val</th>
+  <th title="gross payout if the held side settles in-the-money (qty × $1)">Payout</th>
   <th title="model probability band over the peak sweep">Model (sweep)</th>
   <th title="distance from predicted high to the bin">Bin dist</th>
-  <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th><th></th>
+  <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th>
 </tr></thead><tbody></tbody></table>
 
 <h2>Surfaced opportunities <span class="dim" id="surf-meta"></span></h2>
@@ -1798,15 +1888,14 @@ function initSurfControls(){
 // peak-time sweep.  For each candidate bin we read the server-computed model_p at
 // every swept peak (DATA.surfaced_sweep / DATA.surf_grid), slice to the chosen sweep
 // interval, gate the station by the report window, and apply the percentage rule.
-// ── Current-positions tracker ──────────────────────────────────────────────
-// Positions are stored locally as {icao, floor, cap, side, qty}.  Each is matched against
-// the live surfaced-sweep bin to recompute, under the SAME per-location peak sweep the
-// surfaced table uses, the model-probability band + bin distance, then checked against the
-// EXIT CRITERIA (c=15% band one-sided on the held side AND |bin dist|>1.5).  A row that no
-// longer satisfies both is flagged yellow.
-let POS=JSON.parse(localStorage.getItem('positions')||'[]');
-function savePos(){ localStorage.setItem('positions',JSON.stringify(POS)); }
+// ── Current-positions tracker (read-only; synced from your live Kalshi account) ─────
+// Server enriches each held contract (DATA.positions) with city/bin/dollar figures.  For
+// the exit-criteria flag we re-derive, client-side, the same per-location peak-sweep model
+// band the surfaced table uses (so the c-test honours any per-row sweep override).  A row
+// is flagged yellow unless it still satisfies BOTH: the model band entirely on the held
+// side at c=15% (YES band>85%, NO band<15%) AND |bin dist|>1.5.
 function findPosBin(p){
+  if(p.floor==null&&p.cap==null) return null;
   return (DATA.surfaced_sweep||[]).find(b=>b.icao===p.icao && b.floor===p.floor && b.cap===p.cap);
 }
 function binSweepStats(b){            // model band over the location's sweep window + bin dist
@@ -1826,38 +1915,22 @@ function binSweepStats(b){            // model band over the location's sweep wi
   }
   return {mpLo,mpHi,med,dist,absd};
 }
-function posBinOptions(ic){
-  return (DATA.surfaced_sweep||[]).filter(b=>b.icao===ic)
-    .map(b=>`<option value="${b.floor==null?'':b.floor}|${b.cap==null?'':b.cap}">${binLabel(b)}</option>`).join('');
-}
-function mmMap(){ const m={}; (DATA.model_markets||[]).forEach(g=>m[g.icao]=g); return m; }
-function populatePosBins(){
-  const bsel=$('pos-bin'); const prev=bsel.value;
-  bsel.innerHTML=posBinOptions($('pos-ic').value);
-  if(prev){ bsel.value=prev; if(bsel.value!==prev&&bsel.options.length) bsel.selectedIndex=0; }
-}
-function populatePosControls(){
-  const sweep=DATA.surfaced_sweep||[]; const mm=mmMap();
-  const ics=[...new Set(sweep.map(b=>b.icao))].sort();
-  const sel=$('pos-ic'); const prev=sel.value;
-  sel.innerHTML=ics.map(ic=>`<option value="${ic}">${(mm[ic]&&mm[ic].city)||ic}</option>`).join('');
-  if(prev&&ics.includes(prev)) sel.value=prev;
-  populatePosBins();
-}
 function renderPositions(){
-  const tb=$('positions').querySelector('tbody'); const mm=mmMap();
+  const tb=$('positions').querySelector('tbody');
   const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
-  const cityOf=ic=>(mm[ic]&&mm[ic].city)||ic;
+  const usd=v=>v==null?'—':'$'+(+v).toFixed(2);
+  const POS=DATA.positions||[];
   if(!POS.length){
-    tb.innerHTML='<tr><td colspan="8" class="dim">No positions tracked — add one above.</td></tr>';
+    tb.innerHTML='<tr><td colspan="10" class="dim">No open Kalshi positions.</td></tr>';
     $('pos-meta').textContent=''; return; }
-  let warn=0;
-  tb.innerHTML=POS.map((p,i)=>{
+  let warn=0, cost=0, mval=0, pay=0;
+  tb.innerHTML=POS.map(p=>{
     const b=findPosBin(p); const st=b?binSweepStats(b):null;
-    const url=mm[p.icao]&&mm[p.icao].kalshi_url;
-    const name=url?`<a href="${url}" target="_blank" rel="noopener">${cityOf(p.icao)}</a>`:cityOf(p.icao);
-    const binlab=binLabel({floor:p.floor,cap:p.cap,subtitle:''});
+    const label=p.city||p.ticker;
+    const name=p.kalshi_url?`<a href="${p.kalshi_url}" target="_blank" rel="noopener">${label}</a>`:label;
+    const binlab=(p.floor!=null||p.cap!=null)?binLabel({floor:p.floor,cap:p.cap,subtitle:p.subtitle}):(p.subtitle||p.ticker);
     const sideTag=p.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>';
+    cost+=p.cost||0; mval+=p.market_value||0; pay+=p.payout||0;
     let modelCell='<span class="dim">no live bin</span>',distCell='—',exitCell='',warnRow;
     if(st){
       const cOk=p.side==='YES'?st.mpLo>0.85:st.mpHi<0.15;     // c=15% band one-sided on held side
@@ -1870,23 +1943,11 @@ function renderPositions(){
     } else { warnRow=true; exitCell='<span class="dim">no data</span>'; }
     if(warnRow) warn++;
     return `<tr class="${warnRow?'pos-warn':''}"><td class="txt"><b>${name}</b></td><td>${binlab}</td>`
-      +`<td>${sideTag}</td><td>${p.qty||''}</td><td>${modelCell}</td><td>${distCell}</td><td>${exitCell}</td>`
-      +`<td><span class="pos-rm" data-idx="${i}" title="remove">×</span></td></tr>`;
+      +`<td>${sideTag}</td><td>${(+p.qty).toFixed(2)}</td><td>${usd(p.cost)}</td><td>${usd(p.market_value)}</td>`
+      +`<td>${usd(p.payout)}</td><td>${modelCell}</td><td>${distCell}</td><td>${exitCell}</td></tr>`;
   }).join('');
-  $('pos-meta').textContent=`— ${POS.length} tracked · ${warn} flagged`;
-}
-function initPosControls(){
-  $('pos-ic').addEventListener('change',populatePosBins);
-  $('pos-add-btn').addEventListener('click',()=>{
-    const ic=$('pos-ic').value, bv=$('pos-bin').value; if(!ic||!bv) return;
-    const [fl,cp]=bv.split('|'); const floor=fl===''?null:+fl, cap=cp===''?null:+cp;
-    POS.push({icao:ic,floor,cap,side:$('pos-side').value,qty:parseInt($('pos-ct').value)||0});
-    savePos(); $('pos-ct').value=''; renderPositions();
-  });
-  $('positions').addEventListener('click',e=>{
-    const rm=e.target.closest('.pos-rm'); if(!rm) return;
-    POS.splice(+rm.dataset.idx,1); savePos(); renderPositions();
-  });
+  const age=DATA.positions_age_sec==null?'':` · synced ${DATA.positions_age_sec}s ago`;
+  $('pos-meta').textContent=`— ${POS.length} open · ${warn} flagged · cost ${usd(cost)} / mkt ${usd(mval)} / payout ${usd(pay)}${age}`;
 }
 function renderSurfaced(){
   const grid=DATA.surf_grid||[], sweep=DATA.surfaced_sweep||[];
@@ -2259,11 +2320,11 @@ async function refresh(userDriven, onlyIcao){
     const P=await r.json();
     if(P.partial) mergePartial(P); else DATA=P;
     rebuildEnsMaps();
-    renderStatus();renderCityMap();renderForecasts();renderSurfaced();populatePosControls();renderPositions();renderLocations();renderEnsemble();renderMetar();
+    renderStatus();renderCityMap();renderForecasts();renderSurfaced();renderPositions();renderLocations();renderEnsemble();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
   finally{ if(userDriven && --_recalcN<=0){ _recalcN=0; $('loc-rows').classList.remove('recalc'); } }
 }
-initSurfControls(); initPosControls();
+initSurfControls();
 refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 </script></body></html>"""
 
