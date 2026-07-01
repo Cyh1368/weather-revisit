@@ -59,8 +59,8 @@ AUTO_EXIT_ARM_FILE = os.path.join(DATADIR, "AUTO_EXIT_ARMED")
 AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1", "true", "yes", "on")
                    or os.path.exists(AUTO_EXIT_ARM_FILE))
 AUTO_EXIT_C = 0.20                # exit if the model-sweep band breaches this on the held side
-AUTO_EXIT_DIST = 1.5             # the |bin dist| floor in the combined price rule
-AUTO_EXIT_PRICE_HALF = 0.50       # "price < 50% of entry" threshold (with the dist rule)
+AUTO_EXIT_CLOSE_DIST = 1.0        # close-to-bin rule: fires when |bin dist| ≤ this (°F)
+AUTO_EXIT_CLOSE_C = 0.10          # close-to-bin rule: AND the held-side band breaches this (tighter c)
 AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" hard stop
 AUTO_EXIT_TAKE_PROFIT = 0.96      # take-profit: exit unconditionally when held-side price ≥ this
 AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
@@ -662,7 +662,8 @@ def evaluate_position_exits(payload):
 
     Exit when ANY of:
       1. band c breaches AUTO_EXIT_C on the held side (NO: band top ≥ c; YES: band bottom ≤ 1−c),
-      2. |bin dist| < AUTO_EXIT_DIST  AND  current price < AUTO_EXIT_PRICE_HALF × entry,
+      2. |bin dist| ≤ AUTO_EXIT_CLOSE_DIST  AND  the held-side band breaches AUTO_EXIT_CLOSE_C
+         (NO: band top ≥ c; YES: band bottom ≤ 1−c) — a tighter band cut for near-the-edge bins,
       3. the 6-hour-max floor makes the bin impossible,
       4. current price < AUTO_EXIT_PRICE_FLOOR × entry,
       5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional).
@@ -691,6 +692,7 @@ def evaluate_position_exits(payload):
         # extreme peak pins).  No ensemble for the station -> skip this rule, not exit.
         b = sweep_by.get((p.get("icao"), p.get("floor"), p.get("cap")))
         ens_entry = ens_by.get(p.get("icao"))
+        mp_lo = mp_hi = None                            # held-side band over the sweep window
         if b is not None and grid and ens_entry is not None:
             lo, hi = _exit_sweep_window(ens_entry)
             mps = [b["model_ps"][i] for i, pm in enumerate(grid) if lo <= pm <= hi]
@@ -709,10 +711,12 @@ def evaluate_position_exits(payload):
                 absd = ph - cp
             else:
                 absd = 0.0
-        # 2) close-to-bin AND price collapsed vs entry
-        if absd is not None and absd < AUTO_EXIT_DIST and entry and cur is not None \
-                and cur < AUTO_EXIT_PRICE_HALF * entry:
-            reasons.append(f"|dist|<{AUTO_EXIT_DIST} & price<{int(AUTO_EXIT_PRICE_HALF*100)}% entry")
+        # 2) close-to-bin AND the held-side band breaches the tighter AUTO_EXIT_CLOSE_C.
+        # Requires the sweep band (mp_lo/mp_hi) — no ensemble/window -> rule can't apply.
+        if absd is not None and absd <= AUTO_EXIT_CLOSE_DIST and mp_lo is not None \
+                and ((side == "NO" and mp_hi >= AUTO_EXIT_CLOSE_C)
+                     or (side == "YES" and mp_lo <= 1 - AUTO_EXIT_CLOSE_C)):
+            reasons.append(f"|dist|≤{AUTO_EXIT_CLOSE_DIST} & band c≥{int(AUTO_EXIT_CLOSE_C*100)}%")
         # 3) 6-hour-max invalidates the bin
         if impossible_by_ticker.get(p.get("ticker")):
             reasons.append("6h-max invalidates bin")
