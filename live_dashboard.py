@@ -662,8 +662,9 @@ def evaluate_position_exits(payload):
 
     Exit when ANY of:
       1. band c breaches AUTO_EXIT_C on the held side (NO: band top ≥ c; YES: band bottom ≤ 1−c),
-      2. |bin dist| ≤ AUTO_EXIT_CLOSE_DIST  AND  the held-side band breaches AUTO_EXIT_CLOSE_C
-         (NO: band top ≥ c; YES: band bottom ≤ 1−c) — a tighter band cut for near-the-edge bins,
+      2. 0 ≤ bin dist ≤ AUTO_EXIT_CLOSE_DIST (bin at/above the prediction; a negative distance —
+         the high already overshot the bin — is exempt)  AND  the held-side band breaches
+         AUTO_EXIT_CLOSE_C (NO: band top ≥ c; YES: band bottom ≤ 1−c) — tighter cut near the edge,
       3. the 6-hour-max floor makes the bin impossible,
       4. current price < AUTO_EXIT_PRICE_FLOOR × entry,
       5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional).
@@ -701,22 +702,26 @@ def evaluate_position_exits(payload):
                 if (side == "NO" and mp_hi >= AUTO_EXIT_C) or \
                    (side == "YES" and mp_lo <= 1 - AUTO_EXIT_C):
                     reasons.append(f"band c≥{int(AUTO_EXIT_C*100)}%")
-        # bin distance (|pred_hi − nearest bin edge|; 0 when inside)
-        absd = None
+        # bin distance to the predicted high — SIGNED: + when the bin sits above the prediction
+        # (pred below the bin, the high must still rise into it), − when the bin sits below the
+        # prediction (the high already overshot the bin), 0 when the prediction is inside.
+        signed = None
         ph, fl, cp = p.get("pred_hi"), p.get("floor"), p.get("cap")
         if ph is not None:
             if fl is not None and ph < fl:
-                absd = fl - ph
+                signed = fl - ph                       # bin above prediction (+)
             elif cp is not None and ph > cp:
-                absd = ph - cp
+                signed = cp - ph                       # bin below prediction (−)
             else:
-                absd = 0.0
+                signed = 0.0
         # 2) close-to-bin AND the held-side band breaches the tighter AUTO_EXIT_CLOSE_C.
-        # Requires the sweep band (mp_lo/mp_hi) — no ensemble/window -> rule can't apply.
-        if absd is not None and absd <= AUTO_EXIT_CLOSE_DIST and mp_lo is not None \
+        # Only when the distance is NON-negative (bin at/above the prediction): a negative
+        # distance means the high already overshot the bin, so the position is not at risk of
+        # the high rising into it — don't force it out.  Requires the sweep band (mp_lo/mp_hi).
+        if signed is not None and 0 <= signed <= AUTO_EXIT_CLOSE_DIST and mp_lo is not None \
                 and ((side == "NO" and mp_hi >= AUTO_EXIT_CLOSE_C)
                      or (side == "YES" and mp_lo <= 1 - AUTO_EXIT_CLOSE_C)):
-            reasons.append(f"|dist|≤{AUTO_EXIT_CLOSE_DIST} & band c≥{int(AUTO_EXIT_CLOSE_C*100)}%")
+            reasons.append(f"dist≤{AUTO_EXIT_CLOSE_DIST} & band c≥{int(AUTO_EXIT_CLOSE_C*100)}%")
         # 3) 6-hour-max invalidates the bin
         if impossible_by_ticker.get(p.get("ticker")):
             reasons.append("6h-max invalidates bin")
@@ -767,52 +772,74 @@ def _remaining_position(ticker):
 
 
 def liquidate_position(ticker, held_side):
-    """Flatten one contract at market via repeated fill-or-kill orders (one per second) at
-    the current best crossing price, until the position is closed or the safety cap is hit.
-    Closing a long NO = buy YES at the yes_ask; closing a long YES = sell YES at the yes_bid.
-    No live orders are placed unless AUTO_EXIT_ARMED; otherwise this only logs intentions."""
-    order_side = "bid" if held_side == "NO" else "ask"   # NO exit buys YES; YES exit sells YES
-    for attempt in range(1, AUTO_EXIT_MAX_FAK + 1):
-        remaining = abs(_remaining_position(ticker)) if AUTO_EXIT_ARMED else 0.0
-        if AUTO_EXIT_ARMED and remaining <= 0.01:
-            _auto_exit_log({"event": "liquidate_done", "ticker": ticker, "attempts": attempt - 1})
+    """Flatten a position by WALKING the order book — the SAME mechanism buy_contract uses —
+    placing one fill-or-kill order per price level sized to that level's resting volume, so a
+    large position fills across many levels instead of a single all-or-nothing FOK for the whole
+    size that gets killed when the top level is too thin (the failure that left a 38-contract
+    Houston position stuck, spamming ``fill_or_kill_insufficient_resting_volume`` until capped).
+    Closing a long NO buys YES (into the NO bids); closing a long YES sells YES (into the YES
+    bids).  Re-polls the book each pass until flat or the pass cap is hit.  No live orders unless
+    AUTO_EXIT_ARMED; otherwise it logs the intended walk once and places nothing."""
+    if held_side == "NO":                       # buy YES to flatten -> take NO bids, buy at 1−no
+        book_key, order_side = "no_dollars", "bid"
+        yes_price_of = lambda lvl_p: 1.0 - lvl_p
+    else:                                        # sell YES to flatten -> take YES bids, sell at yes
+        book_key, order_side = "yes_dollars", "ask"
+        yes_price_of = lambda lvl_p: lvl_p
+
+    def _book_levels():
+        ob = _KALSHI.req("GET", f"/markets/{ticker}/orderbook").get("orderbook_fp", {})
+        return sorted(ob.get(book_key, []), key=lambda x: -float(x[0]))   # best (highest bid) first
+
+    if not AUTO_EXIT_ARMED:
+        try:
+            levels = _book_levels()
+        except Exception as e:
+            levels = []
+            _auto_exit_log({"event": "liquidate_market_error", "ticker": ticker, "error": str(e)})
+        _auto_exit_log({"event": "liquidate_dryrun", "ticker": ticker, "held_side": held_side,
+                        "n_levels": len(levels)})
+        return False                                       # dry-run: log intent, place nothing
+
+    for pass_i in range(1, AUTO_EXIT_MAX_FAK + 1):         # outer passes (re-poll between passes)
+        remaining = abs(_remaining_position(ticker))
+        if remaining <= 0.01:
+            _auto_exit_log({"event": "liquidate_done", "ticker": ticker, "attempts": pass_i - 1})
             return True
         try:
-            # The single /markets/{ticker} summary returns null bid/ask; the series LIST
-            # endpoint (same source the dashboard prices use) carries the live book.
-            series = ticker.split("-")[0]
-            resp = _KALSHI.req("GET", "/markets",
-                               params={"series_ticker": series, "status": "open", "limit": 80})
-            m = next((x for x in resp.get("markets", []) if x.get("ticker") == ticker), {})
-            yb = round(float(m.get("yes_bid_dollars") or 0) * 100)
-            ya = round(float(m.get("yes_ask_dollars") or 0) * 100)
+            levels = _book_levels()
         except Exception as e:
             _auto_exit_log({"event": "liquidate_market_error", "ticker": ticker, "error": str(e)})
             time.sleep(AUTO_EXIT_FAK_GAP_S)
             continue
-        price_c = ya if held_side == "NO" else yb       # cross the spread for a guaranteed take
-        if not price_c:
-            _auto_exit_log({"event": "liquidate_no_liquidity", "ticker": ticker,
-                            "yes_bid": yb, "yes_ask": ya, "attempt": attempt})
+        if not levels:
+            _auto_exit_log({"event": "liquidate_no_liquidity", "ticker": ticker, "attempt": pass_i})
             time.sleep(AUTO_EXIT_FAK_GAP_S)
             continue
-        count = f"{abs(remaining):.2f}" if AUTO_EXIT_ARMED else "0.00"
-        body = {"ticker": ticker, "client_order_id": uuid.uuid4().hex,
-                "side": order_side, "count": count, "price": f"{price_c/100:.4f}",
-                "time_in_force": "fill_or_kill", "self_trade_prevention_type": "taker_at_cross"}
-        if not AUTO_EXIT_ARMED:
-            _auto_exit_log({"event": "liquidate_dryrun", "ticker": ticker, "held_side": held_side,
-                            "would_order": body, "yes_bid": yb, "yes_ask": ya})
-            return False                                  # dry-run: log once, do not loop
-        try:
-            resp = _KALSHI.req("POST", "/portfolio/events/orders", json=body)
-            _auto_exit_log({"event": "liquidate_order", "ticker": ticker, "attempt": attempt,
-                            "price_c": price_c, "count": count,
-                            "fill_count": resp.get("fill_count"),
-                            "avg_fill": resp.get("average_fill_price")})
-        except Exception as e:
-            _auto_exit_log({"event": "liquidate_order_error", "ticker": ticker,
-                            "attempt": attempt, "error": str(e)})
+        for lvl_p, lvl_s in levels:                        # walk best price first
+            if remaining <= 0.01:
+                break
+            lvl_p, lvl_s = float(lvl_p), float(lvl_s)
+            if lvl_s <= 0:
+                continue
+            cnt = round(min(lvl_s, remaining), 2)          # size the FOK to this level's volume
+            if cnt < 0.01:
+                continue
+            yp = yes_price_of(lvl_p)
+            body = {"ticker": ticker, "client_order_id": uuid.uuid4().hex, "side": order_side,
+                    "count": f"{cnt:.2f}", "price": f"{yp:.4f}",
+                    "time_in_force": "fill_or_kill", "self_trade_prevention_type": "taker_at_cross"}
+            try:
+                resp = _KALSHI.req("POST", "/portfolio/events/orders", json=body)
+                filled = float(resp.get("fill_count") or 0)
+                _auto_exit_log({"event": "liquidate_order", "ticker": ticker, "attempt": pass_i,
+                                "price_c": round(yp * 100), "count": cnt, "fill_count": filled})
+                if filled > 0:
+                    remaining -= filled                    # a taken level (race) fills 0 -> roll on
+            except Exception as e:
+                _auto_exit_log({"event": "liquidate_order_error", "ticker": ticker,
+                                "attempt": pass_i, "error": str(e)[:120]})
+            time.sleep(0.3)
         time.sleep(AUTO_EXIT_FAK_GAP_S)
     _auto_exit_log({"event": "liquidate_capped", "ticker": ticker, "max": AUTO_EXIT_MAX_FAK})
     return False
