@@ -817,7 +817,9 @@ def recent_exit_log(limit=50):
     actionable = {"force_exit_request", "exit_trigger", "exit_pending", "liquidate_order",
                   "liquidate_done", "liquidate_capped", "liquidate_no_liquidity",
                   "liquidate_dryrun", "liquidate_market_error", "liquidate_order_error",
-                  "liquidate_exception"}
+                  "liquidate_exception",
+                  # auto-buy (placed positions) events
+                  "buy_signal", "buy_order", "buy_result", "buy_order_error", "buy_exception"}
     today = datetime.datetime.now(UTC).strftime("%Y-%m-%d")
     out = []
     try:
@@ -846,8 +848,20 @@ def recent_exit_log(limit=50):
             detail = f"dry-run {wo.get('side')} @ {wo.get('price')}"
         elif ev in ("liquidate_order_error", "liquidate_market_error", "liquidate_exception"):
             detail = str(r.get("error", ""))[:80]
+        elif ev == "buy_signal":
+            detail = (f"{r.get('side')} ~${r.get('dollars')} · edge {r.get('edge')} "
+                      f"(model {r.get('model_p')} vs mkt {r.get('kalshi_p')})")
+        elif ev == "buy_order":
+            detail = f"{r.get('count')} @ {r.get('cost_c')}¢ (fill {r.get('fill_count')})"
+        elif ev == "buy_result":
+            res = r.get("result") or {}
+            detail = (f"{res.get('side')} {res.get('contracts')} contracts "
+                      f"${res.get('spent_dollars')}" + ("" if res.get("armed") else " (dry-run)"))
+        elif ev in ("buy_order_error", "buy_exception"):
+            detail = str(r.get("error", ""))[:80]
         else:
             detail = ""
+        # buy_order/buy_result come from buy_contract, which doesn't carry city; keep the ticker
         out.append({"z": str(r.get("ts_utc", ""))[11:19], "event": ev,
                     "ticker": r.get("ticker", ""), "city": r.get("city", ""),
                     "armed": r.get("armed"), "detail": detail})
@@ -2093,6 +2107,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   #exitlog tr.ex-trig td{color:#e3b341}            /* trigger / request */
   #exitlog tr.ex-warn td{color:#f85149}            /* errors / capped / no-liquidity */
   #exitlog tr.ex-dry td{color:#6e7681}             /* dry-run */
+  #exitlog tr.ex-buy td{color:#58a6ff}             /* auto-buy placed / order */
   #pos-refresh{background:#1f6feb;color:#fff;border:0;border-radius:4px;padding:4px 12px;
     cursor:pointer;font-size:0.82em;align-self:center}
   #pos-refresh:hover{background:#388bfd}
@@ -2250,7 +2265,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <th title="distance from predicted high to the bin">Bin dist</th>
   <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th>
 </tr></thead><tbody></tbody></table>
-<details id="exitlog-wrap" open><summary class="exitlog-sum">Exit log <span class="dim">(today)</span> <span class="dim" id="exitlog-meta"></span></summary>
+<details id="exitlog-wrap" open><summary class="exitlog-sum">Action log <span class="dim">(buys &amp; exits, today)</span> <span class="dim" id="exitlog-meta"></span></summary>
   <table id="exitlog"><thead><tr><th>Time</th><th>Event</th><th class="txt">Contract</th><th class="txt">Detail</th></tr></thead><tbody></tbody></table>
 </details>
 
@@ -2681,16 +2696,20 @@ function renderPositions(){
 const EX_LABEL={force_exit_request:'force exit',exit_trigger:'exit',exit_pending:'pending',
   liquidate_order:'order',liquidate_done:'flat',liquidate_capped:'capped',
   liquidate_no_liquidity:'no liquidity',liquidate_dryrun:'dry-run',
-  liquidate_market_error:'price err',liquidate_order_error:'order err',liquidate_exception:'error'};
+  liquidate_market_error:'price err',liquidate_order_error:'order err',liquidate_exception:'error',
+  buy_signal:'buy signal',buy_order:'buy',buy_result:'placed',
+  buy_order_error:'buy err',buy_exception:'buy err'};
 function exRowClass(ev){
   if(ev==='liquidate_order'||ev==='liquidate_done')return 'ex-fill';
   if(ev==='exit_trigger'||ev==='force_exit_request'||ev==='exit_pending')return 'ex-trig';
   if(ev==='liquidate_dryrun')return 'ex-dry';
+  if(ev==='buy_order'||ev==='buy_result')return 'ex-buy';
+  if(ev==='buy_signal')return 'ex-trig';
   return 'ex-warn';
 }
 function renderExitLog(){
   const tb=$('exitlog').querySelector('tbody'); const L=(DATA.exit_log||[]);
-  if(!L.length){ tb.innerHTML='<tr><td colspan="4" class="dim">No exit actions today.</td></tr>';
+  if(!L.length){ tb.innerHTML='<tr><td colspan="4" class="dim">No buy/exit actions today.</td></tr>';
     $('exitlog-meta').textContent=''; return; }
   // newest first
   tb.innerHTML=L.slice().reverse().map(e=>{
