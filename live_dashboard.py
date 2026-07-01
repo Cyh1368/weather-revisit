@@ -61,6 +61,15 @@ AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1"
 AUTO_EXIT_C = 0.20                # exit if the model-sweep band breaches this on the held side
 AUTO_EXIT_SYNTH_MARGIN = 1.0      # synth-margin exit (above bins): exit when band bottom is no
                                   # longer ≥ this °F above synth_high (stale data may miss the high)
+AUTO_EXIT_SYNTH_MARGIN_POSTPEAK = 0.25  # relaxed synth bar once the ensemble peak has passed AND
+                                  # fresh obs confirm a decline: synth_high is a ratchet, so every
+                                  # close bin drifts under the 1.0°F bar by late afternoon even as
+                                  # the falling temperature makes the bin *safer* — 2026-07-01 this
+                                  # force-sold a winning MIN 86-87° NO at 4pm local with the high
+                                  # stalled 1.8°F below the bin (gave back ~$15). Post-peak, exit
+                                  # only on a real threat, not proximity.
+AUTO_EXIT_DECLINE_N = 3           # consecutive non-rising obs required to confirm the decline
+AUTO_EXIT_DECLINE_FRESH_S = 45 * 60  # decline only counts if the latest ob is this fresh
 AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" hard stop
 AUTO_EXIT_TAKE_PROFIT = 0.96      # take-profit: exit unconditionally when held-side price ≥ this
 AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
@@ -707,7 +716,9 @@ def evaluate_position_exits(payload):
     Exit when ANY of:
       1. band c breaches AUTO_EXIT_C on the held side (NO: band top ≥ c; YES: band bottom ≤ 1−c),
       2. synth-margin (ABOVE bins only): NO band bottom (floor−0.5) no longer ≥ AUTO_EXIT_SYNTH
-         _MARGIN above synth_high = max(pred, MADIS-max+band).  BELOW bins (band top < pred) exempt,
+         _MARGIN above synth_high = max(pred, MADIS-max+band).  BELOW bins (band top < pred) exempt.
+         Peak-aware: once the ensemble peak has passed and fresh obs confirm a decline, the bar
+         relaxes to AUTO_EXIT_SYNTH_MARGIN_POSTPEAK (exit on real threat, not ratchet proximity),
       3. the 6-hour-max floor makes the bin impossible,
       4. current price < AUTO_EXIT_PRICE_FLOOR × entry,
       5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional).
@@ -755,9 +766,21 @@ def evaluate_position_exits(payload):
         lo_edge, hi_edge = _bin_bounds(p.get("floor"), p.get("cap"))
         sh = _synth_high(ph, p.get("obs_max"))
         below = ph is not None and hi_edge < ph        # bin below the prediction -> exempt
-        if side == "NO" and not below and sh is not None and lo_edge != float("-inf") \
-                and lo_edge - sh < AUTO_EXIT_SYNTH_MARGIN:
-            reasons.append(f"band bottom <synth_high+{AUTO_EXIT_SYNTH_MARGIN}")
+        if side == "NO" and not below and sh is not None and lo_edge != float("-inf"):
+            # Peak-aware bar: synth_high only ratchets up, so by late afternoon every
+            # close bin drifts under the 1.0°F proximity bar even while a falling
+            # temperature makes it SAFER.  Once the ensemble peak has passed and fresh
+            # obs confirm the decline, require a real threat (0.25°F) instead.
+            past_peak = (ens_entry is not None and b is not None
+                         and b.get("local_min") is not None
+                         and ens_entry.get("peak_wall_min") is not None
+                         and b["local_min"] > ens_entry["peak_wall_min"])
+            bar = AUTO_EXIT_SYNTH_MARGIN
+            if past_peak and _station_declining(p.get("icao")):
+                bar = AUTO_EXIT_SYNTH_MARGIN_POSTPEAK
+            if lo_edge - sh < bar:
+                reasons.append(f"band bottom <synth_high+{bar}"
+                               + (" (post-peak)" if bar != AUTO_EXIT_SYNTH_MARGIN else ""))
         # 3) 6-hour-max invalidates the bin
         if impossible_by_ticker.get(p.get("ticker")):
             reasons.append("6h-max invalidates bin")
@@ -770,6 +793,26 @@ def evaluate_position_exits(payload):
         if reasons:
             out.append({"position": p, "reasons": reasons})
     return out
+
+
+def _station_declining(icao):
+    """True when the station's afternoon rise is confirmed over: the last
+    AUTO_EXIT_DECLINE_N MADIS readings are non-rising, the latest reading is fresh
+    (≤ AUTO_EXIT_DECLINE_FRESH_S old), and it sits ≥1°F below the day's max (so a
+    flat whole-°C plateau AT the peak doesn't count as a decline).  Any doubt —
+    too few points, stale feed — returns False (conservative: normal exit bar)."""
+    with LOCK:
+        slots = dict(STATE["raw"].get(icao) or {})
+    if len(slots) < AUTO_EXIT_DECLINE_N + 1:
+        return False
+    eps = sorted(slots)
+    if time.time() - eps[-1] > AUTO_EXIT_DECLINE_FRESH_S:
+        return False
+    temps = [slots[e] for e in eps]
+    last = temps[-(AUTO_EXIT_DECLINE_N + 1):]
+    if any(last[i + 1] > last[i] for i in range(len(last) - 1)):
+        return False
+    return temps[-1] <= max(temps) - 1.0
 
 
 def evaluate_data_issue_exits(payload):
