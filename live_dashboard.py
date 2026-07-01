@@ -777,7 +777,11 @@ def evaluate_data_issue_exits(payload):
     observations stale, etc.) so the model-based rules in evaluate_position_exits cannot be
     evaluated.  Only price-based rules — which don't depend on the weather model — apply:
       - take-profit: current price ≥ AUTO_EXIT_TAKE_PROFIT (lock the near-certain gain), and
-      - capital protection: current price < entry (cap the loss while we're flying blind).
+      - catastrophic stop: current price < AUTO_EXIT_PRICE_FLOOR × entry (same hard stop as
+        normal mode).  NOT "price < entry": model-blind ≠ position wrong, and a NO bought at
+        ~55-65¢ routinely wobbles a tick under entry on spread bounce alone — during a routine
+        MADIS gap that rule force-sold good positions on the least information (seen live on
+        the 2026-07-01 Minneapolis position).
     Prices are on the held side; entry = cost basis / qty (weighted-avg buy)."""
     out = []
     for p in payload.get("positions", []):
@@ -788,11 +792,24 @@ def evaluate_data_issue_exits(payload):
         cur = p.get("side_price")
         if cur is not None and cur >= AUTO_EXIT_TAKE_PROFIT:
             reasons.append(f"take-profit price≥{int(AUTO_EXIT_TAKE_PROFIT*100)}%")
-        if entry and cur is not None and cur < entry:
-            reasons.append("data unavailable & price<entry")
+        if entry and cur is not None and cur < AUTO_EXIT_PRICE_FLOOR * entry:
+            reasons.append(f"data unavailable & price<{int(AUTO_EXIT_PRICE_FLOOR*100)}% entry")
         if reasons:
             out.append({"position": p, "reasons": reasons})
     return out
+
+
+def _exec_exit_price(ticker, held_side):
+    """Best executable held-side exit price ($/contract we'd actually receive) from the live
+    order book — the price liquidate_position's first order would hit.  For a NO position we
+    take NO bids (best no_dollars level); for YES, YES bids.  None on empty book / error."""
+    book_key = "no_dollars" if held_side == "NO" else "yes_dollars"
+    try:
+        ob = _KALSHI.req("GET", f"/markets/{ticker}/orderbook").get("orderbook_fp", {})
+        prices = [float(p) for p, s in ob.get(book_key, []) if float(s) > 0]
+        return max(prices) if prices else None
+    except Exception:
+        return None
 
 
 def _remaining_position(ticker):
@@ -884,7 +901,8 @@ def liquidate_position(ticker, held_side):
 def recent_exit_log(limit=50):
     """Today's actionable auto-exit events (newest last), normalized for the UI.  Skips the
     routine per-sweep 'check'/'check_skip' heartbeats to keep the panel signal-only."""
-    actionable = {"force_exit_request", "exit_trigger", "exit_pending", "liquidate_order",
+    actionable = {"force_exit_request", "exit_trigger", "exit_pending", "exit_abort_quote",
+                  "liquidate_order",
                   "liquidate_done", "liquidate_capped", "liquidate_no_liquidity",
                   "liquidate_dryrun", "liquidate_market_error", "liquidate_order_error",
                   "liquidate_exception",
@@ -1089,6 +1107,29 @@ def auto_exit_check():
             _auto_exit_log({"event": "exit_pending", "ticker": tk, "city": p.get("city"),
                             "reasons": e["reasons"], "note": "awaiting 2nd confirmation"})
             continue
+        # Executable-quote confirmation for PURELY price-triggered exits: the trigger rules
+        # compare the payload mid, but liquidation fills into the held-side bid — a phantom
+        # mid (one-sided/thin book) can satisfy a rule at a price no order could realize.
+        # Re-verify against the live top-of-book before acting; if it no longer satisfies
+        # the trigger, skip this sweep (the ticker stays debounce-confirmed for the next).
+        # Model/obs-triggered exits (band, synth, 6h-max) don't depend on price — no check.
+        price_reasons = [r for r in e["reasons"]
+                         if r.startswith("take-profit") or ("price<" in r and "entry" in r)]
+        if price_reasons and len(price_reasons) == len(e["reasons"]):
+            ex = _exec_exit_price(tk, p.get("side"))
+            qty = p.get("qty") or 0
+            entry = ((p.get("cost") or 0) / qty) if qty else None
+            ok = ex is not None and (
+                any(r.startswith("take-profit") for r in price_reasons)
+                and ex >= AUTO_EXIT_TAKE_PROFIT
+                or any("price<" in r and "entry" in r and not r.startswith("take-profit")
+                       for r in price_reasons)
+                and entry and ex < AUTO_EXIT_PRICE_FLOOR * entry)
+            if not ok:
+                _auto_exit_log({"event": "exit_abort_quote", "ticker": tk,
+                                "exec_price": ex, "reasons": e["reasons"],
+                                "note": "executable top-of-book no longer satisfies trigger"})
+                continue
         _auto_exit_log({"event": "exit_trigger", "ticker": tk, "city": p.get("city"),
                         "side": p.get("side"), "qty": p.get("qty"), "reasons": e["reasons"],
                         "confirm": "immediate" if immediate else "2nd-sweep"})
