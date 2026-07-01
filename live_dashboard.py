@@ -59,8 +59,8 @@ AUTO_EXIT_ARM_FILE = os.path.join(DATADIR, "AUTO_EXIT_ARMED")
 AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1", "true", "yes", "on")
                    or os.path.exists(AUTO_EXIT_ARM_FILE))
 AUTO_EXIT_C = 0.20                # exit if the model-sweep band breaches this on the held side
-AUTO_EXIT_CLOSE_DIST = 1.0        # close-to-bin rule: fires when |bin dist| ≤ this (°F)
-AUTO_EXIT_CLOSE_C = 0.10          # close-to-bin rule: AND the held-side band breaches this (tighter c)
+AUTO_EXIT_SYNTH_MARGIN = 1.0      # synth-margin exit (above bins): exit when band bottom is no
+                                  # longer ≥ this °F above synth_high (stale data may miss the high)
 AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" hard stop
 AUTO_EXIT_TAKE_PROFIT = 0.96      # take-profit: exit unconditionally when held-side price ≥ this
 AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
@@ -78,7 +78,8 @@ AUTO_BUY_P1 = 0.25                # min strong-edge fraction across the peak swe
 AUTO_BUY_MINP = 0.75             # "strong" model prob threshold (mp); NO side uses 1-mp
 AUTO_BUY_MINE = 0.30             # "strong" min edge (me), model_p - kalshi_p
 AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (NO: mpHi<c)
-AUTO_BUY_DIST = 2.0               # bin distance floor: pred-high must sit >this °F outside the bin
+AUTO_BUY_SYNTH_MARGIN = 1.5       # above-bin entry: band bottom must sit ≥ this °F above synth_high
+                                  # (the official high can exceed our sampled data by ~1°F)
 AUTO_BUY_PEAK_LEAD_MIN = 180      # only fire once local time is within this many minutes of peak
 # NO-only: the auto-buy engine never buys YES contracts (data-noise risk on the held side, and a
 # comparable NO contract is always available); only NO entries can qualify.
@@ -657,14 +658,40 @@ def _exit_sweep_window(ens_entry):
     return (min(lo, hi), max(lo, hi))
 
 
+def _bin_bounds(floor, cap):
+    """Continuous raw-temp membership edges (lo, hi) for a Kalshi HIGH bin, accounting for
+    round-half-up settlement and the open-bin cap-1/floor+1 semantics (matches dash.yes_prob):
+      * both strikes -> [floor-0.5, cap+0.5)      * cap only ("≤cap-1") -> (-inf, cap-0.5)
+      * floor only ("≥floor+1") -> [floor+0.5, +inf)."""
+    lo, hi = float("-inf"), float("inf")
+    if floor is not None and cap is not None:
+        lo, hi = floor - 0.5, cap + 0.5
+    elif cap is not None:
+        hi = cap - 0.5
+    elif floor is not None:
+        lo = floor + 0.5
+    return lo, hi
+
+
+def _synth_high(pred, obs_max):
+    """Highest plausible true daily high: max(model prediction, observed MADIS max + its ±band).
+    The official high can exceed our hourly/5-min-sampled data by ~1°F; MADIS_HW_F covers the
+    5-min measurement band.  Returns None if neither input is available."""
+    cands = []
+    if isinstance(pred, (int, float)):
+        cands.append(float(pred))
+    if isinstance(obs_max, (int, float)):
+        cands.append(float(obs_max) + MADIS_HW_F)
+    return max(cands) if cands else None
+
+
 def evaluate_position_exits(payload):
     """Return [{position, reasons[]}] for every held position that meets an exit rule.
 
     Exit when ANY of:
       1. band c breaches AUTO_EXIT_C on the held side (NO: band top ≥ c; YES: band bottom ≤ 1−c),
-      2. 0 ≤ bin dist ≤ AUTO_EXIT_CLOSE_DIST (bin at/above the prediction; a negative distance —
-         the high already overshot the bin — is exempt)  AND  the held-side band breaches
-         AUTO_EXIT_CLOSE_C (NO: band top ≥ c; YES: band bottom ≤ 1−c) — tighter cut near the edge,
+      2. synth-margin (ABOVE bins only): NO band bottom (floor−0.5) no longer ≥ AUTO_EXIT_SYNTH
+         _MARGIN above synth_high = max(pred, MADIS-max+band).  BELOW bins (band top < pred) exempt,
       3. the 6-hour-max floor makes the bin impossible,
       4. current price < AUTO_EXIT_PRICE_FLOOR × entry,
       5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional).
@@ -702,26 +729,19 @@ def evaluate_position_exits(payload):
                 if (side == "NO" and mp_hi >= AUTO_EXIT_C) or \
                    (side == "YES" and mp_lo <= 1 - AUTO_EXIT_C):
                     reasons.append(f"band c≥{int(AUTO_EXIT_C*100)}%")
-        # bin distance to the predicted high — SIGNED: + when the bin sits above the prediction
-        # (pred below the bin, the high must still rise into it), − when the bin sits below the
-        # prediction (the high already overshot the bin), 0 when the prediction is inside.
-        signed = None
-        ph, fl, cp = p.get("pred_hi"), p.get("floor"), p.get("cap")
-        if ph is not None:
-            if fl is not None and ph < fl:
-                signed = fl - ph                       # bin above prediction (+)
-            elif cp is not None and ph > cp:
-                signed = cp - ph                       # bin below prediction (−)
-            else:
-                signed = 0.0
-        # 2) close-to-bin AND the held-side band breaches the tighter AUTO_EXIT_CLOSE_C.
-        # Only when the distance is NON-negative (bin at/above the prediction): a negative
-        # distance means the high already overshot the bin, so the position is not at risk of
-        # the high rising into it — don't force it out.  Requires the sweep band (mp_lo/mp_hi).
-        if signed is not None and 0 <= signed <= AUTO_EXIT_CLOSE_DIST and mp_lo is not None \
-                and ((side == "NO" and mp_hi >= AUTO_EXIT_CLOSE_C)
-                     or (side == "YES" and mp_lo <= 1 - AUTO_EXIT_CLOSE_C)):
-            reasons.append(f"dist≤{AUTO_EXIT_CLOSE_DIST} & band c≥{int(AUTO_EXIT_CLOSE_C*100)}%")
+        # 2) synth-margin exit (ABOVE bins only).  synth_high = max(pred, MADIS-max + band) is
+        # the highest plausible true high — the official source can exceed our sampled data by
+        # ~1°F.  For a NO on a bin ABOVE the high (band bottom above the prediction) we exit once
+        # the band bottom is no longer ≥ AUTO_EXIT_SYNTH_MARGIN above synth_high (stale data may
+        # have missed the real high rising toward the bin).  A BELOW bin (band top under the
+        # prediction; the high already overshot it) is exempt — a higher real high only helps.
+        ph = p.get("pred_hi")
+        lo_edge, hi_edge = _bin_bounds(p.get("floor"), p.get("cap"))
+        sh = _synth_high(ph, p.get("obs_max"))
+        below = ph is not None and hi_edge < ph        # bin below the prediction -> exempt
+        if side == "NO" and not below and sh is not None and lo_edge != float("-inf") \
+                and lo_edge - sh < AUTO_EXIT_SYNTH_MARGIN:
+            reasons.append(f"band bottom <synth_high+{AUTO_EXIT_SYNTH_MARGIN}")
         # 3) 6-hour-max invalidates the bin
         if impossible_by_ticker.get(p.get("ticker")):
             reasons.append("6h-max invalidates bin")
@@ -1092,8 +1112,9 @@ def evaluate_buy_candidates(payload):
     peak-sweep window (ensemble peak ± sd, the same window evaluate_position_exits uses), ALL hold:
       - sign-consistency  frac(edge<0) ≥ AUTO_BUY_P0            (edge = model_p − kalshi_p)
       - strong-edge frac  frac(model_p<1−mp & edge<−me) ≥ AUTO_BUY_P1
-      - band one-sided    max(model_p) < AUTO_BUY_C
-      - bin distance      |pred_hi − nearest edge| > AUTO_BUY_DIST   (pred-high well outside the bin)
+      - band one-sided    max(model_p) < AUTO_BUY_C            (the "c-band")
+      - synth safety      ABOVE bins only: floor−0.5 ≥ synth_high + AUTO_BUY_SYNTH_MARGIN, where
+                          synth_high = max(pred, MADIS-max+band); BELOW bins (cap+0.5 < pred) skip it
       - weather is DRY    the station's fresh present-weather reading classifies 'dry'
     and the timing gate  local_min ≥ peak_wall_min − AUTO_BUY_PEAK_LEAD_MIN."""
     grid = payload.get("surf_grid", [])
@@ -1131,22 +1152,20 @@ def evaluate_buy_candidates(payload):
         neg_strong = sum(1 for mp, e in zip(mps, edges)
                          if mp < 1 - AUTO_BUY_MINP and e < -AUTO_BUY_MINE) / n
         mp_hi = max(mps)
-        # bin distance: |pred_hi − nearest bin edge|, 0 when the prediction sits inside the bin.
-        ph, fl, cp = b.get("pred_hi"), b.get("floor"), b.get("cap")
-        absd = None
-        if ph is not None:
-            if fl is not None and ph < fl:
-                absd = fl - ph
-            elif cp is not None and ph > cp:
-                absd = ph - cp
-            else:
-                absd = 0.0
-        # NO-only entry: never buy YES.  Qualify only when the whole band is one-sided low
-        # (mpHi<c) AND the predicted high sits more than AUTO_BUY_DIST outside the bin.
-        side = None
-        if (neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1 and mp_hi < AUTO_BUY_C
-                and absd is not None and absd > AUTO_BUY_DIST):
-            side = "NO"
+        # NO-only value gate (the "c-band"): one-sided-low band + strong negative edge.
+        value = (neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1 and mp_hi < AUTO_BUY_C)
+        # Synth safety, ABOVE bins only.  synth_high = max(pred, MADIS-max + band) is the highest
+        # plausible true high (the official source can beat our sampled data by ~1°F).  For a NO on
+        # a bin ABOVE the high (band bottom above the prediction) require the band bottom (floor−0.5)
+        # to sit ≥ AUTO_BUY_SYNTH_MARGIN above synth_high.  A BELOW bin (band top < pred; the high
+        # overshoots it) carries NO synth requirement — the c-band alone decides it.
+        ph = b.get("pred_hi")
+        lo_edge, hi_edge = _bin_bounds(b.get("floor"), b.get("cap"))
+        sh = _synth_high(ph, b.get("obs_max"))
+        below = ph is not None and hi_edge < ph
+        synth_ok = below or (sh is not None and lo_edge != float("-inf")
+                             and lo_edge - sh >= AUTO_BUY_SYNTH_MARGIN)
+        side = "NO" if (value and synth_ok) else None
         if not side:
             continue
         med = sorted(mps)[(n - 1) >> 1]
@@ -1644,8 +1663,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                 "subtitle": row.get("subtitle", ""), "floor": floor, "cap": cap,
                 "ticker": row.get("ticker"),
                 "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps, "local_min": lmin,
-                "pred_hi": g.get("pred_hi"),
-
+                "pred_hi": g.get("pred_hi"), "obs_max": g.get("obs_max"),
             })
 
     # ── Your live Kalshi positions, enriched against the model/market tables ──────────
@@ -1683,6 +1701,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             "cap": row.get("cap") if row else None,
             "subtitle": row.get("subtitle") if row else "",
             "pred_hi": g.get("pred_hi") if g else None,
+            "obs_max": g.get("obs_max") if g else None,
             "side": side,
             "qty": round(qty, 2),
             "cost": round(p["exposure"], 2),               # cost basis of the open position
