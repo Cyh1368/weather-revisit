@@ -2897,6 +2897,9 @@ function binSweepStats(b){            // model band over the EXIT window (peak±
   if(!idx.length) return null;
   const mps=idx.map(i=>b.model_ps[i]);
   const mpLo=Math.min(...mps), mpHi=Math.max(...mps);
+  // +2°F magnitude sweep: max model_p over the window with the high shifted up 2°F
+  // (the auto-buy entry gate requires this to stay under c too)
+  const mpUpHi=b.model_ps_up?Math.max(...idx.map(i=>b.model_ps_up[i])):null;
   const sm=mps.slice().sort((a,b)=>a-b), med=sm[(sm.length-1)>>1];
   let dist=null, absd=null; const ph=b.pred_hi;
   if(ph!=null){
@@ -2905,7 +2908,7 @@ function binSweepStats(b){            // model band over the EXIT window (peak±
     else dist=0;
     absd=Math.abs(dist);
   }
-  return {mpLo,mpHi,med,dist,absd};
+  return {mpLo,mpHi,mpUpHi,med,dist,absd};
 }
 function fmtAgo(s){ s=Math.round(s); if(s<60)return s+'s'; if(s<3600)return Math.round(s/60)+'m'; return Math.round(s/3600)+'h'; }
 function renderPositions(){
@@ -2915,7 +2918,9 @@ function renderPositions(){
   const POS=DATA.positions||[];
   if(!POS.length){
     tb.innerHTML='<tr><td colspan="12" class="dim">No open Kalshi positions.</td></tr>';
-    $('pos-meta').textContent=''; return; }
+    $('pos-meta').textContent='';
+    renderExitLog();               // the action log must render even with zero positions
+    return; }
   let warn=0, cost=0, mval=0, pay=0;
   tb.innerHTML=POS.map(p=>{
     const b=findPosBin(p); const st=b?binSweepStats(b):null;
@@ -2944,6 +2949,10 @@ function renderPositions(){
       const distOk=st.absd!=null&&st.absd>posExit.d;
       const exitOk=cOk&&distOk; warnRow=!exitOk;
       modelCell=st.mpLo===st.mpHi?pct(st.med):`${pct(st.med)} <span class="dim">[${pct(st.mpLo)}–${pct(st.mpHi)}]</span>`;
+      // +2°F magnitude sweep: red when the shifted band breaches the entry c-band — this
+      // bin only looks safe if the model's peak magnitude is exactly right
+      if(st.mpUpHi!=null)
+        modelCell+=` <span class="${st.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +2°F (magnitude sweep)">↑2° ${pct(st.mpUpHi)}</span>`;
       distCell=st.dist==null?'—':(st.dist===0?'in':(st.dist>0?'+':'')+st.dist.toFixed(1));
       const miss=[]; if(!cOk)miss.push('c'); if(!distOk)miss.push('dist');
       exitCell=exitOk?'<span class="yes">ok</span>':`<span class="no">exit</span> <span class="dim">(${miss.join('+')})</span>`;
@@ -3013,6 +3022,7 @@ function renderSurfaced(){
     if(!idx.length) return;
     const mps=idx.map(i=>b.model_ps[i]), edges=mps.map(mp=>mp-b.kalshi_p), n=mps.length;
     const mpLo=Math.min(...mps), mpHi=Math.max(...mps);
+    const mpUpHi=b.model_ps_up?Math.max(...idx.map(i=>b.model_ps_up[i])):null;  // +2°F magnitude sweep
     const posFrac=edges.filter(e=>e>0).length/n, negFrac=edges.filter(e=>e<0).length/n;
     const posStrong=mps.filter((mp,i)=>mp>minP&&edges[i]>minE).length/n;
     const negStrong=mps.filter((mp,i)=>mp<(1-minP)&&edges[i]<-minE).length/n;
@@ -3031,7 +3041,7 @@ function renderSurfaced(){
       else dist='in';
     }
     c.bins.push({bin:binLabel(b),dist,side,lean:medEdge>0?'YES':'NO',kp:b.kalshi_p,
-      mpMed:med,mpLo,mpHi,edge:medEdge,
+      mpMed:med,mpLo,mpHi,mpUpHi,edge:medEdge,
       supSign:(medEdge>0?posFrac:negFrac),supStrong:(medEdge>0?posStrong:negStrong)});
   });
   const rows=Object.values(cities).map(c=>{
@@ -3078,7 +3088,11 @@ function renderSurfaced(){
       const e=100*o.edge, edge=(e>0?'+':'')+e.toFixed(0);
       const sd=o.side?(o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>')
                      :`<span class="dim">${o.lean.toLowerCase()}?</span>`;      // grey lean
-      const mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
+      let mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
+      // +2°F magnitude sweep: for a NO lean, red = shifted band breaches the c-band, so the
+      // auto-buy magnitude gate would BLOCK this bin even if it surfaces here
+      if(o.mpUpHi!=null)
+        mr+=` <span class="${o.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +2°F (auto-buy magnitude gate: must stay < c)">↑2° ${pct(o.mpUpHi)}</span>`;
       const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
       const edgeCell=o.side?edge:`<span class="dim">${edge}</span>`;
       const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}${ttpCell}`:'';
