@@ -81,6 +81,16 @@ AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (NO: mpHi<c
 AUTO_BUY_SYNTH_MARGIN = 1.5       # above-bin entry: band bottom must sit ≥ this °F above synth_high
                                   # (the official high can exceed our sampled data by ~1°F)
 AUTO_BUY_PEAK_LEAD_MIN = 180      # only fire once local time is within this many minutes of peak
+# Execution-quality gates.  The edge tests above run on kalshi_p, the YES MID — but a NO
+# buy fills at the NO ask (1 − yes_bid), which is worse than 1 − mid by half the spread,
+# and Kalshi charges a fee on top.  So a candidate must ALSO clear, at its executable
+# price: (a) a hard price ceiling — NO above ~70¢ is expensive insurance (2026-06-29
+# review rule #3); (b) a positive worst-case net: (1 − max sweep model_p) − no_cost −
+# fee ≥ AUTO_BUY_MIN_NET.  buy_contract then refuses book levels above the same ceiling
+# instead of walking arbitrarily deep into a thin book.
+AUTO_BUY_MAX_NO_PRICE = 0.70      # max $ paid per NO contract at the touch
+AUTO_BUY_MIN_NET = 0.02           # min worst-case $ profit per contract net of fee
+AUTO_BUY_FEE_MAX = 0.0175         # fee upper bound (0.07·p·(1−p) maxes at p=0.5)
 # NO-only: the auto-buy engine never buys YES contracts (data-noise risk on the held side, and a
 # comparable NO contract is always available); only NO entries can qualify.
 AUTO_EXIT_LOG = os.path.join(DATADIR, "auto_exit_log.jsonl")
@@ -939,7 +949,7 @@ def _book_for(ticker):
             "no_bid": f("no_bid_dollars"), "no_ask": f("no_ask_dollars")}
 
 
-def buy_contract(ticker, side, dollars):
+def buy_contract(ticker, side, dollars, max_cost=None):
     """Buy ~``dollars`` worth of ``side`` ('NO'|'YES') at market by WALKING the order book with
     fill-or-kill orders sized to each price level's resting volume (a single FAK for the whole
     size is killed when one level lacks the full volume — ``fill_or_kill_insufficient_resting
@@ -947,6 +957,9 @@ def buy_contract(ticker, side, dollars):
     level costing (1−yes_price) per NO; buying YES = the symmetric walk down the NO bids.  One
     order per level, newest price first, until ~``dollars`` is spent or the book is exhausted.
     Reusable building block for a future buy feature.  Live only when AUTO_EXIT_ARMED.
+    ``max_cost`` (optional, $ per contract of the side being bought) is a hard price
+    ceiling: the walk stops at the first level costing more, instead of spending the
+    whole ``dollars`` into a thin book at prices the entry gate never validated.
     Returns a summary dict with the fills."""
     try:
         ob = _KALSHI.req("GET", f"/markets/{ticker}/orderbook").get("orderbook_fp", {})
@@ -973,7 +986,7 @@ def buy_contract(ticker, side, dollars):
         order_side = "bid"
         yes_price_of = lambda lvl_p: 1.0 - lvl_p
     _auto_exit_log({"event": "buy_request", "ticker": ticker, "side": side, "dollars": dollars,
-                    "armed": AUTO_EXIT_ARMED, "n_levels": len(levels)})
+                    "max_cost": max_cost, "armed": AUTO_EXIT_ARMED, "n_levels": len(levels)})
     remaining = float(dollars)
     fills, spent, got = [], 0.0, 0.0
     for lvl_p, lvl_s in levels:
@@ -981,6 +994,9 @@ def buy_contract(ticker, side, dollars):
             break
         lvl_p, lvl_s = float(lvl_p), float(lvl_s)
         cost = 1.0 - lvl_p                             # $ per contract of the side we're buying
+        if max_cost is not None and cost > max_cost + 1e-9:
+            # levels are best-first, so every deeper level only costs more — stop here
+            break
         if cost <= 0 or lvl_s <= 0:
             continue
         cnt = round(min(lvl_s, remaining / cost), 2)
@@ -1087,6 +1103,11 @@ def auto_exit_check():
 _auto_bought_tickers = set()      # tickers already auto-bought this process (dedup guard)
 
 
+def _kalshi_fee(price):
+    """Kalshi trading fee in $ per contract at a $ ``price`` (0.07·p·(1−p))."""
+    return 0.07 * price * (1.0 - price)
+
+
 def _station_is_dry(icao):
     """True only when the station has a FRESH present-weather reading classified 'dry'.
     Fog/mist, precip, and thunderstorms all fail; a missing or stale (> WX_MAX_AGE_S)
@@ -1116,6 +1137,9 @@ def evaluate_buy_candidates(payload):
       - synth safety      ABOVE bins only: floor−0.5 ≥ synth_high + AUTO_BUY_SYNTH_MARGIN, where
                           synth_high = max(pred, MADIS-max+band); BELOW bins (cap+0.5 < pred) skip it
       - weather is DRY    the station's fresh present-weather reading classifies 'dry'
+      - executable price  NO fills at 1−yes_bid: require a quoted bid, cost ≤
+                          AUTO_BUY_MAX_NO_PRICE, and worst-case net after the Kalshi fee
+                          (1 − max model_p − cost − fee) ≥ AUTO_BUY_MIN_NET
     and the timing gate  local_min ≥ peak_wall_min − AUTO_BUY_PEAK_LEAD_MIN."""
     grid = payload.get("surf_grid", [])
     ens_by = {e["icao"]: e for e in payload.get("ensemble", [])}
@@ -1168,10 +1192,30 @@ def evaluate_buy_candidates(payload):
         side = "NO" if (value and synth_ok) else None
         if not side:
             continue
+        # Execution gate: price the actual fill, not the mid.  A NO buy sells YES into
+        # the YES bid, so the executable cost is 1 − yes_bid.  Require a quoted bid, the
+        # hard price ceiling, and a positive worst-case net (worst model_p across the
+        # sweep window) after the Kalshi fee.  No bid ⇒ nothing to fill against ⇒ skip.
+        yb = b.get("yes_bid")
+        if yb is None:
+            continue
+        no_cost = 1.0 - yb / 100.0
+        if no_cost > AUTO_BUY_MAX_NO_PRICE:
+            continue
+        net_worst = (1.0 - mp_hi) - no_cost - _kalshi_fee(no_cost)
+        if net_worst < AUTO_BUY_MIN_NET:
+            continue
+        # Ceiling passed down to buy_contract: never fill a book level costing more than
+        # the entry price we validated, and never one whose worst-case net goes negative
+        # (fee bounded above by AUTO_BUY_FEE_MAX so the ceiling stays a simple constant).
+        max_cost = min(AUTO_BUY_MAX_NO_PRICE, no_cost,
+                       (1.0 - mp_hi) - AUTO_BUY_MIN_NET - AUTO_BUY_FEE_MAX)
         med = sorted(mps)[(n - 1) >> 1]
         out.append({"ticker": ticker, "side": side, "icao": ic, "city": b.get("city", ic),
                     "bin": b.get("subtitle", ""), "kalshi_p": kp, "model_p_med": round(med, 4),
-                    "edge": round(med - kp, 4), "local_min": lmin, "peak_wall_min": peak})
+                    "edge": round(med - kp, 4), "local_min": lmin, "peak_wall_min": peak,
+                    "no_cost": round(no_cost, 4), "net_worst": round(net_worst, 4),
+                    "max_cost": round(max_cost, 4)})
     return out
 
 
@@ -1213,9 +1257,11 @@ def auto_buy_check():
             continue
         _auto_exit_log({"event": "buy_signal", "ticker": tk, "city": c["city"], "bin": c["bin"],
                         "side": c["side"], "edge": c["edge"], "model_p": c["model_p_med"],
-                        "kalshi_p": c["kalshi_p"], "dollars": AUTO_BUY_DOLLARS})
+                        "kalshi_p": c["kalshi_p"], "dollars": AUTO_BUY_DOLLARS,
+                        "no_cost": c.get("no_cost"), "net_worst": c.get("net_worst"),
+                        "max_cost": c.get("max_cost")})
         try:
-            res = buy_contract(tk, c["side"], AUTO_BUY_DOLLARS)
+            res = buy_contract(tk, c["side"], AUTO_BUY_DOLLARS, max_cost=c.get("max_cost"))
             _auto_exit_log({"event": "buy_result", "ticker": tk, "result": res})
             # Guard against re-buying every sweep: once we place an order (or a dry-run),
             # mark the ticker.  Live fills also show up in positions next refresh.
@@ -1652,11 +1698,16 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         if not dists:
             continue
         lmin = local_min_by.get(ic)
+        # Condition each swept distribution on the 6h-max floor (same renormalization
+        # build_model_markets applies), so the auto-buy/surfaced probabilities don't
+        # keep dead below-floor mass that makes NO on the surviving bins look cheap.
+        floor_ser = six_floor_by_series.get(g.get("series", ""))
+        cond = {pm: dash.condition_dist_floor(dists[pm], floor_ser) for pm in SURF_GRID}
         for row in g.get("rows", []):
             if row.get("impossible") or row.get("kalshi_p") is None:
                 continue
             floor, cap = row.get("floor"), row.get("cap")
-            model_ps = [round(dash.yes_prob(dists[pm], floor, cap) or 0.0, 4)
+            model_ps = [round(dash.yes_prob(cond[pm], floor, cap) or 0.0, 4)
                         for pm in SURF_GRID]
             surfaced_sweep.append({
                 "icao": ic, "city": g.get("city", ic), "series": g.get("series", ""),
@@ -1664,6 +1715,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                 "ticker": row.get("ticker"),
                 "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps, "local_min": lmin,
                 "pred_hi": g.get("pred_hi"), "obs_max": g.get("obs_max"),
+                # executable quotes (cents) — the auto-buy fee/spread gate prices the
+                # actual NO fill (1 − yes_bid), not the mid kalshi_p is built from
+                "yes_bid": row.get("yes_bid"), "yes_ask": row.get("yes_ask"),
             })
 
     # ── Your live Kalshi positions, enriched against the model/market tables ──────────

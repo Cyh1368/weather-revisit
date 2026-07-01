@@ -740,6 +740,26 @@ def yes_prob(dist, floor, cap):
     return None
 
 
+def condition_dist_floor(dist, floor_f):
+    """Condition a daily-high distribution on ``high >= floor_f`` and renormalize.
+
+    The METAR 6-hour-max group proves the station already reached ``floor_f``, so any
+    mass the model still puts below it belongs to outcomes that can no longer happen.
+    Simply zeroing those bins (the old behavior) silently deleted that mass and left
+    every surviving bin under-weighted — a NO on the true settling bin kept looking
+    cheap after the very correction meant to rule it out.  Renormalizing moves the
+    dead mass onto the surviving bins instead.  If the floor invalidates the entire
+    distribution (model badly wrong), return it unchanged rather than divide by zero.
+    """
+    if floor_f is None or not dist:
+        return dist
+    kept = {k: v for k, v in dist.items() if k >= floor_f}
+    tot = sum(kept.values())
+    if tot <= 0:
+        return dist
+    return {k: v / tot for k, v in kept.items()}
+
+
 def build_model_markets(snap, floors=None):
     """Per-city model-vs-market table for the daily-high bins.
 
@@ -752,7 +772,9 @@ def build_model_markets(snap, floors=None):
     settled daily high in whole °F, derived from the METAR 6-hour-max group.  Any
     bin whose entire range sits below that floor (``cap < floor``) is impossible —
     the day already reached a temperature it can't fall under — so it is flagged
-    ``impossible`` and its model prob is pinned to 0 (the UI strikes it out).
+    ``impossible`` and its model prob is pinned to 0 (the UI strikes it out).  The
+    distribution itself is conditioned on ``high >= floor`` (renormalized) first, so
+    the impossible mass is redistributed onto the bins that can still settle.
     """
     floors = floors or {}
     fc = snap.get("forecasts", {}) or {}
@@ -783,8 +805,8 @@ def build_model_markets(snap, floors=None):
     out = []
     for ser, prs in by_ser.items():
         meta = info[ser]
-        dist = meta["dist"]
         floor_f = floors.get(ser)
+        dist = condition_dist_floor(meta["dist"], floor_f)
         rows = []
         for pr in prs:
             floor, cap = to_int(pr.get("floor_strike")), to_int(pr.get("cap_strike"))
