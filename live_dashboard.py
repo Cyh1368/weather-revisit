@@ -1841,6 +1841,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             if tk:
                 row_by_ticker[tk] = (g, row)
     positions = []
+    ens_by_ic = {e["icao"]: e for e in ensemble}
     with LOCK:
         raw_positions = list(STATE["positions"])
     for p in raw_positions:
@@ -1856,6 +1857,16 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         # (exposure / qty) when the book is too thin to quote.
         side_price = (kp if side == "YES" else (1 - kp)) if kp is not None else None
         market_value = (qty * side_price) if side_price is not None else p["exposure"]
+        # Peak-aware synth-exit status (mirrors evaluate_position_exits rule 2): which
+        # regime the station is in, and the exit bar this position's synth rule uses now.
+        ic = g.get("icao") if g else None
+        peak = (ens_by_ic.get(ic) or {}).get("peak_wall_min")
+        lmin = local_min_by.get(ic)
+        past_peak = peak is not None and lmin is not None and lmin > peak
+        declining = past_peak and _station_declining(ic)
+        peak_state = ("post-peak-decline" if declining else
+                      "past-peak" if past_peak else
+                      "pre-peak" if (peak is not None and lmin is not None) else None)
         positions.append({
             "ticker": p["ticker"],
             "icao": g.get("icao") if g else None,
@@ -1872,6 +1883,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             "market_value": round(market_value, 2),
             "payout": round(qty * 1.0, 2),                 # gross if the held side settles in-the-money
             "side_price": round(side_price, 4) if side_price is not None else None,
+            "peak_state": peak_state,
+            "synth_bar": (AUTO_EXIT_SYNTH_MARGIN_POSTPEAK if declining
+                          else AUTO_EXIT_SYNTH_MARGIN),
         })
     positions.sort(key=lambda x: (x["city"] or "zz", x["floor"] if x["floor"] is not None else 0))
 
@@ -2511,6 +2525,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <th title="gross payout if the held side settles in-the-money (qty × $1)">Payout</th>
   <th title="model probability band over the peak sweep">Model (sweep)</th>
   <th title="distance from predicted high to the bin">Bin dist</th>
+  <th title="peak-aware synth exit: pre-peak / past peak / post-peak with confirmed obs decline (relaxed exit bar); hover for the active bar">Peak</th>
   <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th>
 </tr></thead><tbody></tbody></table>
 <details id="exitlog-wrap" open><summary class="exitlog-sum">Action log <span class="dim">(buys &amp; exits, today)</span> <span class="dim" id="exitlog-meta"></span></summary>
@@ -2899,7 +2914,7 @@ function renderPositions(){
   const usd=v=>v==null?'—':'$'+(+v).toFixed(2);
   const POS=DATA.positions||[];
   if(!POS.length){
-    tb.innerHTML='<tr><td colspan="11" class="dim">No open Kalshi positions.</td></tr>';
+    tb.innerHTML='<tr><td colspan="12" class="dim">No open Kalshi positions.</td></tr>';
     $('pos-meta').textContent=''; return; }
   let warn=0, cost=0, mval=0, pay=0;
   tb.innerHTML=POS.map(p=>{
@@ -2934,9 +2949,18 @@ function renderPositions(){
       exitCell=exitOk?'<span class="yes">ok</span>':`<span class="no">exit</span> <span class="dim">(${miss.join('+')})</span>`;
     } else { warnRow=true; exitCell='<span class="dim">no data</span>'; }
     if(warnRow) warn++;
+    // peak-aware synth-exit regime (server-computed, mirrors the auto-exit rule):
+    // post-peak ↓ = obs decline confirmed, relaxed exit bar; hover shows the active bar.
+    let peakCell='<span class="dim">—</span>';
+    if(p.peak_state){
+      const bt=`synth exit bar: ${p.synth_bar}°F`;
+      peakCell=p.peak_state==='post-peak-decline'?`<span class="yes" title="${bt}">post-peak ↓</span>`
+        :p.peak_state==='past-peak'?`<span title="${bt}">past peak</span>`
+        :`<span class="dim" title="${bt}">pre-peak</span>`;
+    }
     return `<tr class="${warnRow?'pos-warn':''}"><td class="txt"><b>${name}</b></td><td>${binlab}</td>`
       +`<td>${sideTag}</td><td>${priceCell}</td><td>${(+p.qty).toFixed(2)}</td><td>${usd(p.cost)}</td><td>${usd(p.market_value)}</td>`
-      +`<td>${usd(p.payout)}</td><td>${modelCell}</td><td>${distCell}</td><td>${exitCell}</td></tr>`;
+      +`<td>${usd(p.payout)}</td><td>${modelCell}</td><td>${distCell}</td><td>${peakCell}</td><td>${exitCell}</td></tr>`;
   }).join('');
   const age=DATA.positions_age_sec==null?'':` · synced ${DATA.positions_age_sec}s ago`;
   const chk=DATA.position_check_age_sec==null?'auto-exit check: pending'
