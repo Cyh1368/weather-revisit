@@ -78,8 +78,14 @@ AUTO_BUY_P1 = 0.25                # min strong-edge fraction across the peak swe
 AUTO_BUY_MINP = 0.75             # "strong" model prob threshold (mp); NO side uses 1-mp
 AUTO_BUY_MINE = 0.30             # "strong" min edge (me), model_p - kalshi_p
 AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (NO: mpHi<c)
-AUTO_BUY_SYNTH_MARGIN = 1.5       # above-bin entry: band bottom must sit ≥ this °F above synth_high
-                                  # (the official high can exceed our sampled data by ~1°F)
+AUTO_BUY_SYNTH_MARGIN = 2.5       # above-bin entry: band bottom must sit ≥ this °F above synth_high.
+                                  # 2.5 not 1.5: the official continuous high can exceed our sampled
+                                  # data by ~1°F AND a 1°F-margin NO is inside our own measurement
+                                  # noise (2026-06-29 review: every loser/knife-edge was ≤1°F clear)
+AUTO_BUY_MAG_SWEEP_F = 2          # magnitude sweep: the c-band gate must ALSO hold with the whole
+                                  # high distribution shifted +this °F (model under-predicting the
+                                  # remaining afternoon rise is the documented loss mode — peak
+                                  # *time* robustness alone doesn't catch a peak *magnitude* miss)
 AUTO_BUY_PEAK_LEAD_MIN = 180      # only fire once local time is within this many minutes of peak
 # Execution-quality gates.  The edge tests above run on kalshi_p, the YES MID — but a NO
 # buy fills at the NO ask (1 − yes_bid), which is worse than 1 − mid by half the spread,
@@ -1134,6 +1140,7 @@ def evaluate_buy_candidates(payload):
       - sign-consistency  frac(edge<0) ≥ AUTO_BUY_P0            (edge = model_p − kalshi_p)
       - strong-edge frac  frac(model_p<1−mp & edge<−me) ≥ AUTO_BUY_P1
       - band one-sided    max(model_p) < AUTO_BUY_C            (the "c-band")
+      - magnitude sweep   the c-band also holds with the high shifted +AUTO_BUY_MAG_SWEEP_F °F
       - synth safety      ABOVE bins only: floor−0.5 ≥ synth_high + AUTO_BUY_SYNTH_MARGIN, where
                           synth_high = max(pred, MADIS-max+band); BELOW bins (cap+0.5 < pred) skip it
       - weather is DRY    the station's fresh present-weather reading classifies 'dry'
@@ -1176,8 +1183,18 @@ def evaluate_buy_candidates(payload):
         neg_strong = sum(1 for mp, e in zip(mps, edges)
                          if mp < 1 - AUTO_BUY_MINP and e < -AUTO_BUY_MINE) / n
         mp_hi = max(mps)
-        # NO-only value gate (the "c-band"): one-sided-low band + strong negative edge.
-        value = (neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1 and mp_hi < AUTO_BUY_C)
+        # Magnitude sweep: the c-band must ALSO hold with the high shifted +AUTO_BUY_MAG_SWEEP_F °F
+        # (model_ps_up).  A NO that only works if the model's peak magnitude is right is the
+        # documented loss mode; missing shifted probs -> fail closed.
+        mps_up = b.get("model_ps_up")
+        if mps_up:
+            mp_up_hi = max(mps_up[i] for i, pm in enumerate(grid) if lo <= pm <= hi)
+        else:
+            mp_up_hi = 1.0
+        # NO-only value gate (the "c-band"): one-sided-low band + strong negative edge,
+        # robust to a +AUTO_BUY_MAG_SWEEP_F °F magnitude miss.
+        value = (neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1
+                 and mp_hi < AUTO_BUY_C and mp_up_hi < AUTO_BUY_C)
         # Synth safety, ABOVE bins only.  synth_high = max(pred, MADIS-max + band) is the highest
         # plausible true high (the official source can beat our sampled data by ~1°F).  For a NO on
         # a bin ABOVE the high (band bottom above the prediction) require the band bottom (floor−0.5)
@@ -1214,6 +1231,7 @@ def evaluate_buy_candidates(payload):
         out.append({"ticker": ticker, "side": side, "icao": ic, "city": b.get("city", ic),
                     "bin": b.get("subtitle", ""), "kalshi_p": kp, "model_p_med": round(med, 4),
                     "edge": round(med - kp, 4), "local_min": lmin, "peak_wall_min": peak,
+                    "model_p_up_hi": round(mp_up_hi, 4),
                     "no_cost": round(no_cost, 4), "net_worst": round(net_worst, 4),
                     "max_cost": round(max_cost, 4)})
     return out
@@ -1709,11 +1727,19 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             floor, cap = row.get("floor"), row.get("cap")
             model_ps = [round(dash.yes_prob(cond[pm], floor, cap) or 0.0, 4)
                         for pm in SURF_GRID]
+            # Magnitude sweep: the same bin evaluated as if the true high runs
+            # AUTO_BUY_MAG_SWEEP_F °F above the model (shift the bin down ≡ shift the
+            # distribution up).  Auto-buy requires its c-band to hold here too.
+            mf = None if floor is None else floor - AUTO_BUY_MAG_SWEEP_F
+            mc = None if cap is None else cap - AUTO_BUY_MAG_SWEEP_F
+            model_ps_up = [round(dash.yes_prob(cond[pm], mf, mc) or 0.0, 4)
+                           for pm in SURF_GRID]
             surfaced_sweep.append({
                 "icao": ic, "city": g.get("city", ic), "series": g.get("series", ""),
                 "subtitle": row.get("subtitle", ""), "floor": floor, "cap": cap,
                 "ticker": row.get("ticker"),
-                "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps, "local_min": lmin,
+                "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps,
+                "model_ps_up": model_ps_up, "local_min": lmin,
                 "pred_hi": g.get("pred_hi"), "obs_max": g.get("obs_max"),
                 # executable quotes (cents) — the auto-buy fee/spread gate prices the
                 # actual NO fill (1 − yes_bid), not the mid kalshi_p is built from
