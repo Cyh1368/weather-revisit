@@ -2707,9 +2707,13 @@ function findPosBin(p){
   if(p.floor==null&&p.cap==null) return null;
   return (DATA.surfaced_sweep||[]).find(b=>b.icao===p.icao && b.floor===p.floor && b.cap===p.cap);
 }
-function binSweepStats(b){            // model band over the location's sweep window + bin dist
+function binSweepStats(b){            // model band over the EXIT window (peak±sd) + bin dist
+  // Positions use swDefault, NOT swOf: the auto-exit engine evaluates the band over the fixed
+  // ensemble peak±sd window (server _exit_sweep_window), so the position table must show that
+  // exact window — never the user-dragged surfaced-table slider (swByLoc), which would display
+  // a wider band than the exit ever sees and make the UI disagree with the actual exit.
   const grid=DATA.surf_grid||[]; if(b.kalshi_p==null) return null;
-  const sw=swOf(b.icao); const idx=[];
+  const sw=swDefault(b.icao); const idx=[];
   grid.forEach((pm,i)=>{ if(pm>=sw.lo&&pm<=sw.hi) idx.push(i); });
   if(!idx.length) return null;
   const mps=idx.map(i=>b.model_ps[i]);
