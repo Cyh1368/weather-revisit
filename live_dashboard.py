@@ -62,8 +62,23 @@ AUTO_EXIT_C = 0.20                # exit if the model-sweep band breaches this o
 AUTO_EXIT_DIST = 1.5             # the |bin dist| floor in the combined price rule
 AUTO_EXIT_PRICE_HALF = 0.50       # "price < 50% of entry" threshold (with the dist rule)
 AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" hard stop
+AUTO_EXIT_TAKE_PROFIT = 0.96      # take-profit: exit unconditionally when held-side price ≥ this
 AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
 AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
+# ── Automatic entry (auto-buy) ────────────────────────────────────────────────────────
+# Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any station-bin that satisfies the
+# surfaced-opportunity rule with a STRONGER one-sided band (AUTO_BUY_C=0.10 instead of the
+# UI's 0.40) AND whose station local time is past AUTO_BUY_PEAK_LEAD_MIN before the ensemble
+# predicted peak.  Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
+AUTO_BUY_ENABLED = True
+AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
+AUTO_BUY_DOLLARS = 10.0           # $ notional bought per qualifying bin
+AUTO_BUY_P0 = 0.75                # min sign-consistency fraction across the peak sweep
+AUTO_BUY_P1 = 0.25                # min strong-edge fraction across the peak sweep
+AUTO_BUY_MINP = 0.75             # "strong" model prob threshold (mp); NO side uses 1-mp
+AUTO_BUY_MINE = 0.20             # "strong" min edge (me), model_p - kalshi_p
+AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (YES: mpLo>1-c; NO: mpHi<c)
+AUTO_BUY_PEAK_LEAD_MIN = 150      # only fire once local time is within this many minutes of peak
 AUTO_EXIT_LOG = os.path.join(DATADIR, "auto_exit_log.jsonl")
 ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
                              # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
@@ -646,7 +661,8 @@ def evaluate_position_exits(payload):
       1. band c breaches AUTO_EXIT_C on the held side (NO: band top ≥ c; YES: band bottom ≤ 1−c),
       2. |bin dist| < AUTO_EXIT_DIST  AND  current price < AUTO_EXIT_PRICE_HALF × entry,
       3. the 6-hour-max floor makes the bin impossible,
-      4. current price < AUTO_EXIT_PRICE_FLOOR × entry.
+      4. current price < AUTO_EXIT_PRICE_FLOOR × entry,
+      5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional).
     Prices are compared on the held side; entry = cost basis / qty (weighted-avg buy)."""
     sweep = payload.get("surfaced_sweep", [])
     grid = payload.get("surf_grid", [])
@@ -700,6 +716,32 @@ def evaluate_position_exits(payload):
         # 4) hard price stop vs entry
         if entry and cur is not None and cur < AUTO_EXIT_PRICE_FLOOR * entry:
             reasons.append(f"price<{int(AUTO_EXIT_PRICE_FLOOR*100)}% entry")
+        # 5) take-profit: lock the near-certain gain unconditionally (no entry needed)
+        if cur is not None and cur >= AUTO_EXIT_TAKE_PROFIT:
+            reasons.append(f"take-profit price≥{int(AUTO_EXIT_TAKE_PROFIT*100)}%")
+        if reasons:
+            out.append({"position": p, "reasons": reasons})
+    return out
+
+
+def evaluate_data_issue_exits(payload):
+    """Fallback exit rules for when the model data is NOT trustworthy (ensemble missing,
+    observations stale, etc.) so the model-based rules in evaluate_position_exits cannot be
+    evaluated.  Only price-based rules — which don't depend on the weather model — apply:
+      - take-profit: current price ≥ AUTO_EXIT_TAKE_PROFIT (lock the near-certain gain), and
+      - capital protection: current price < entry (cap the loss while we're flying blind).
+    Prices are on the held side; entry = cost basis / qty (weighted-avg buy)."""
+    out = []
+    for p in payload.get("positions", []):
+        reasons = []
+        qty = p.get("qty") or 0
+        cost = p.get("cost") or 0
+        entry = (cost / qty) if qty else None
+        cur = p.get("side_price")
+        if cur is not None and cur >= AUTO_EXIT_TAKE_PROFIT:
+            reasons.append(f"take-profit price≥{int(AUTO_EXIT_TAKE_PROFIT*100)}%")
+        if entry and cur is not None and cur < entry:
+            reasons.append("data unavailable & price<entry")
         if reasons:
             out.append({"position": p, "reasons": reasons})
     return out
@@ -842,6 +884,18 @@ def buy_contract(ticker, side, dollars):
         ob = _KALSHI.req("GET", f"/markets/{ticker}/orderbook").get("orderbook_fp", {})
     except Exception as e:
         return {"ok": False, "error": f"orderbook: {e}"}
+    # Available-balance guard: never try to spend more cash than the account holds.  Buying
+    # contracts debits cash = count × price (+ Kalshi fees), so require the cash balance to
+    # cover the target with a small fee buffer; otherwise refuse and report what's available.
+    try:
+        bal = _KALSHI.req("GET", "/portfolio/balance")
+        available = float(bal.get("balance_dollars") or 0)
+    except Exception:
+        available = None
+    if available is not None and dollars > available * 0.95:   # ~5% headroom for fees
+        return {"ok": False, "error": "insufficient_balance",
+                "available_dollars": round(available, 2), "requested_dollars": dollars,
+                "max_spendable_dollars": round(available * 0.95, 2)}
     if side == "NO":                                   # take YES bids; sell YES at that price
         levels = sorted(ob.get("yes_dollars", []), key=lambda x: -float(x[0]))
         order_side = "ask"
@@ -918,15 +972,23 @@ def auto_exit_check():
     with LOCK:
         STATE["last_position_check"] = time.time()
     if not ready:
+        # Data not trustworthy: skip the model-based rules but still run the price-only
+        # fallback (take-profit + capital-protection) so a blind period can't trap us in a
+        # losing position or make us miss a near-certain payout.
+        exits = evaluate_data_issue_exits(payload)
+        triggered = {e["position"].get("ticker"): e for e in exits}
         _auto_exit_log({"event": "check_skip", "reason": "data not ready",
-                        "n_ensemble": n_ens, "obs_age_sec": obs_age})
-        return
-    exits = evaluate_position_exits(payload)
-    triggered = {e["position"].get("ticker"): e for e in exits}
-    _auto_exit_log({"event": "check", "n_positions": len(payload.get("positions", [])),
-                    "n_exits": len(exits),
-                    "exits": [{"ticker": t, "side": e["position"].get("side"),
-                               "reasons": e["reasons"]} for t, e in triggered.items()]})
+                        "n_ensemble": n_ens, "obs_age_sec": obs_age,
+                        "n_data_issue_exits": len(exits),
+                        "exits": [{"ticker": t, "side": e["position"].get("side"),
+                                   "reasons": e["reasons"]} for t, e in triggered.items()]})
+    else:
+        exits = evaluate_position_exits(payload)
+        triggered = {e["position"].get("ticker"): e for e in exits}
+        _auto_exit_log({"event": "check", "n_positions": len(payload.get("positions", [])),
+                        "n_exits": len(exits),
+                        "exits": [{"ticker": t, "side": e["position"].get("side"),
+                                   "reasons": e["reasons"]} for t, e in triggered.items()]})
     # (b) debounce: act only on tickers confirmed this sweep AND last sweep, or with an
     # immediate (6h-max) reason.
     for tk, e in triggered.items():
@@ -951,6 +1013,117 @@ def auto_exit_check():
             refresh_positions()
         except Exception:
             pass
+
+
+# ── Automatic entry (auto-buy) ────────────────────────────────────────────────────────
+_auto_bought_tickers = set()      # tickers already auto-bought this process (dedup guard)
+
+
+def evaluate_buy_candidates(payload):
+    """Return [{ticker, side, icao, city, bin, edge, ...}] for every station-bin that meets
+    the auto-buy entry rule.  This mirrors the client-side surfaced-opportunity test but with
+    a stronger one-sided band (AUTO_BUY_C) and an extra timing gate: the station's current
+    local time must be within AUTO_BUY_PEAK_LEAD_MIN of its ensemble predicted peak.
+
+    A bin qualifies when, over its per-station peak-sweep window (ensemble peak ± sd, the same
+    window evaluate_position_exits uses), ALL hold on one side:
+      - sign-consistency  frac(edge>0) ≥ AUTO_BUY_P0            (edge = model_p − kalshi_p)
+      - strong-edge frac  frac(model_p>mp & edge>me) ≥ AUTO_BUY_P1
+      - band one-sided    min(model_p) > 1−AUTO_BUY_C           (YES; NO uses max<AUTO_BUY_C)
+    and the timing gate  local_min ≥ peak_wall_min − AUTO_BUY_PEAK_LEAD_MIN."""
+    grid = payload.get("surf_grid", [])
+    ens_by = {e["icao"]: e for e in payload.get("ensemble", [])}
+    out = []
+    for b in payload.get("surfaced_sweep", []):
+        ticker = b.get("ticker")
+        kp = b.get("kalshi_p")
+        if not ticker or kp is None:
+            continue
+        ic = b.get("icao")
+        ens_entry = ens_by.get(ic)
+        if ens_entry is None:                              # need the ensemble for the window+peak
+            continue
+        peak = ens_entry.get("peak_wall_min")
+        lmin = b.get("local_min")
+        if peak is None or lmin is None:                   # can't apply the timing gate
+            continue
+        # timing gate: only fire once we're within AUTO_BUY_PEAK_LEAD_MIN before the peak
+        if lmin < peak - AUTO_BUY_PEAK_LEAD_MIN:
+            continue
+        lo, hi = _exit_sweep_window(ens_entry)             # per-station peak-sweep window (wall min)
+        mps = [b["model_ps"][i] for i, pm in enumerate(grid) if lo <= pm <= hi]
+        if not mps:
+            continue
+        n = len(mps)
+        edges = [mp - kp for mp in mps]
+        pos_frac = sum(1 for e in edges if e > 0) / n
+        neg_frac = sum(1 for e in edges if e < 0) / n
+        pos_strong = sum(1 for mp, e in zip(mps, edges)
+                         if mp > AUTO_BUY_MINP and e > AUTO_BUY_MINE) / n
+        neg_strong = sum(1 for mp, e in zip(mps, edges)
+                         if mp < 1 - AUTO_BUY_MINP and e < -AUTO_BUY_MINE) / n
+        mp_lo, mp_hi = min(mps), max(mps)
+        side = None
+        if pos_frac >= AUTO_BUY_P0 and pos_strong >= AUTO_BUY_P1 and mp_lo > 1 - AUTO_BUY_C:
+            side = "YES"
+        elif neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1 and mp_hi < AUTO_BUY_C:
+            side = "NO"
+        if not side:
+            continue
+        med = sorted(mps)[(n - 1) >> 1]
+        out.append({"ticker": ticker, "side": side, "icao": ic, "city": b.get("city", ic),
+                    "bin": b.get("subtitle", ""), "kalshi_p": kp, "model_p_med": round(med, 4),
+                    "edge": round(med - kp, 4), "local_min": lmin, "peak_wall_min": peak})
+    return out
+
+
+def auto_buy_check():
+    """One entry-criteria sweep: buy AUTO_BUY_DOLLARS of every qualifying station-bin we do
+    not already hold (and have not already auto-bought this process).  Shares the auto-exit
+    data-readiness gate and the AUTO_EXIT_ARMED marker (dry-run when not armed)."""
+    if not AUTO_BUY_ENABLED:
+        return
+    try:
+        payload = build_payload()
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_buy")] \
+                              + [f"auto_buy: {e}"]
+        return
+    # data-readiness gate: only act on the same complete picture the dashboard shows
+    n_ens = len(payload.get("ensemble", []))
+    obs_age = payload.get("obs_age_sec")
+    if not (n_ens >= 15 and obs_age is not None and obs_age <= 900):
+        _auto_exit_log({"event": "buy_check_skip", "reason": "data not ready",
+                        "n_ensemble": n_ens, "obs_age_sec": obs_age})
+        return
+    # No double-down: never place an order for a station-bin (ticker) we already hold — on
+    # EITHER side — nor one we already auto-bought this process.  The ticker comes straight
+    # from Kalshi on every position, so this set is the authoritative station-bin guard.
+    held = {p.get("ticker") for p in payload.get("positions", []) if p.get("ticker")}
+    candidates = evaluate_buy_candidates(payload)
+    _auto_exit_log({"event": "buy_check", "n_candidates": len(candidates),
+                    "candidates": [{"ticker": c["ticker"], "side": c["side"],
+                                    "edge": c["edge"]} for c in candidates]})
+    for c in candidates:
+        tk = c["ticker"]
+        if tk in held:
+            _auto_exit_log({"event": "buy_skip", "ticker": tk, "reason": "already holding station-bin"})
+            continue
+        if tk in _auto_bought_tickers:
+            _auto_exit_log({"event": "buy_skip", "ticker": tk, "reason": "already auto-bought"})
+            continue
+        _auto_exit_log({"event": "buy_signal", "ticker": tk, "city": c["city"], "bin": c["bin"],
+                        "side": c["side"], "edge": c["edge"], "model_p": c["model_p_med"],
+                        "kalshi_p": c["kalshi_p"], "dollars": AUTO_BUY_DOLLARS})
+        try:
+            res = buy_contract(tk, c["side"], AUTO_BUY_DOLLARS)
+            _auto_exit_log({"event": "buy_result", "ticker": tk, "result": res})
+            # Guard against re-buying every sweep: once we place an order (or a dry-run),
+            # mark the ticker.  Live fills also show up in positions next refresh.
+            _auto_bought_tickers.add(tk)
+        except Exception as ex:
+            _auto_exit_log({"event": "buy_exception", "ticker": tk, "error": str(ex)})
 
 
 # Append-only archive of every distinct ensemble prediction set we receive (the NWP
@@ -1390,6 +1563,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             surfaced_sweep.append({
                 "icao": ic, "city": g.get("city", ic), "series": g.get("series", ""),
                 "subtitle": row.get("subtitle", ""), "floor": floor, "cap": cap,
+                "ticker": row.get("ticker"),
                 "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps, "local_min": lmin,
                 "pred_hi": g.get("pred_hi"),
 
@@ -2305,7 +2479,7 @@ function binLabel(r){
 // peak-sweep interval (wall minutes); p0/p1/mp/me = the percentage + strength gates. ──
 // c = model-sweep band threshold: the model_p range over the sweep must sit ENTIRELY below
 // c% (→ NO) or entirely above (100−c)% (→ YES); an ambiguous range like [0%–88%] fails.
-const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:40,ttp:3};   // report window is global (12–7pm); ttp=max hours-to-peak filter
+const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:10,ttp:2.5};   // report window is global (12–7pm); ttp=max hours-to-peak filter — defaults match the auto-buy rule (AUTO_BUY_C=0.10, 2.5h peak lead)
 let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
 function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify(surfC)); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
@@ -2924,14 +3098,18 @@ def start_background():
 
 
 def auto_exit_loop():
-    """Dedicated thread for the 10-minute auto-exit sweep: kept off the data-refresh loop
-    because a liquidation can block for many seconds of FAK retries."""
-    last = 0.0
+    """Dedicated thread for the auto-exit + auto-buy sweeps: kept off the data-refresh loop
+    because an order can block for many seconds of FAK retries.  Exits and entries share this
+    one thread so two order flows never submit concurrently."""
+    last = last_buy = 0.0
     while True:
         try:
             if time.time() - last >= AUTO_EXIT_CHECK_SEC:
                 auto_exit_check()
                 last = time.time()
+            if time.time() - last_buy >= AUTO_BUY_CHECK_SEC:
+                auto_buy_check()
+                last_buy = time.time()
         except Exception as e:
             with LOCK:
                 STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_exit")] \
