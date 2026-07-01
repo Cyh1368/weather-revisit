@@ -67,18 +67,21 @@ AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liq
 AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # ── Automatic entry (auto-buy) ────────────────────────────────────────────────────────
 # Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any station-bin that satisfies the
-# surfaced-opportunity rule with a STRONGER one-sided band (AUTO_BUY_C=0.10 instead of the
-# UI's 0.40) AND whose station local time is past AUTO_BUY_PEAK_LEAD_MIN before the ensemble
+# surfaced-opportunity rule with a stronger strong-edge gate (AUTO_BUY_MINE=0.30 vs the UI's
+# 0.20) AND whose station local time is past AUTO_BUY_PEAK_LEAD_MIN before the ensemble
 # predicted peak.  Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
 AUTO_BUY_ENABLED = True
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
-AUTO_BUY_DOLLARS = 10.0           # $ notional bought per qualifying bin
+AUTO_BUY_DOLLARS = 3.0            # $ notional bought per qualifying bin
 AUTO_BUY_P0 = 0.75                # min sign-consistency fraction across the peak sweep
 AUTO_BUY_P1 = 0.25                # min strong-edge fraction across the peak sweep
 AUTO_BUY_MINP = 0.75             # "strong" model prob threshold (mp); NO side uses 1-mp
-AUTO_BUY_MINE = 0.20             # "strong" min edge (me), model_p - kalshi_p
-AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (YES: mpLo>1-c; NO: mpHi<c)
-AUTO_BUY_PEAK_LEAD_MIN = 150      # only fire once local time is within this many minutes of peak
+AUTO_BUY_MINE = 0.30             # "strong" min edge (me), model_p - kalshi_p
+AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (NO: mpHi<c)
+AUTO_BUY_DIST = 2.0               # bin distance floor: pred-high must sit >this °F outside the bin
+AUTO_BUY_PEAK_LEAD_MIN = 180      # only fire once local time is within this many minutes of peak
+# NO-only: the auto-buy engine never buys YES contracts (data-noise risk on the held side, and a
+# comparable NO contract is always available); only NO entries can qualify.
 AUTO_EXIT_LOG = os.path.join(DATADIR, "auto_exit_log.jsonl")
 ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
                              # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
@@ -1033,20 +1036,38 @@ def auto_exit_check():
 _auto_bought_tickers = set()      # tickers already auto-bought this process (dedup guard)
 
 
+def _station_is_dry(icao):
+    """True only when the station has a FRESH present-weather reading classified 'dry'.
+    Fog/mist, precip, and thunderstorms all fail; a missing or stale (> WX_MAX_AGE_S)
+    reading also fails, so the auto-buy engine stays out whenever it can't confirm dry
+    conditions."""
+    with LOCK:
+        w = STATE["wx"].get(icao)
+    if not w or time.time() - w.get("ts", 0) > WX_MAX_AGE_S:
+        return False
+    t_f, td_f = w.get("temp"), w.get("dewp")
+    spread = (t_f - td_f) if isinstance(t_f, (int, float)) and isinstance(td_f, (int, float)) else None
+    st = fetch_metar.classify_wx(w.get("wx"), w.get("precip_in"), w.get("visib"), spread=spread)
+    return st.get("label") == "dry"
+
+
 def evaluate_buy_candidates(payload):
     """Return [{ticker, side, icao, city, bin, edge, ...}] for every station-bin that meets
     the auto-buy entry rule.  This mirrors the client-side surfaced-opportunity test but with
     a stronger one-sided band (AUTO_BUY_C) and an extra timing gate: the station's current
     local time must be within AUTO_BUY_PEAK_LEAD_MIN of its ensemble predicted peak.
 
-    A bin qualifies when, over its per-station peak-sweep window (ensemble peak ± sd, the same
-    window evaluate_position_exits uses), ALL hold on one side:
-      - sign-consistency  frac(edge>0) ≥ AUTO_BUY_P0            (edge = model_p − kalshi_p)
-      - strong-edge frac  frac(model_p>mp & edge>me) ≥ AUTO_BUY_P1
-      - band one-sided    min(model_p) > 1−AUTO_BUY_C           (YES; NO uses max<AUTO_BUY_C)
+    NO-only: the engine never buys YES.  A bin qualifies for a NO buy when, over its per-station
+    peak-sweep window (ensemble peak ± sd, the same window evaluate_position_exits uses), ALL hold:
+      - sign-consistency  frac(edge<0) ≥ AUTO_BUY_P0            (edge = model_p − kalshi_p)
+      - strong-edge frac  frac(model_p<1−mp & edge<−me) ≥ AUTO_BUY_P1
+      - band one-sided    max(model_p) < AUTO_BUY_C
+      - bin distance      |pred_hi − nearest edge| > AUTO_BUY_DIST   (pred-high well outside the bin)
+      - weather is DRY    the station's fresh present-weather reading classifies 'dry'
     and the timing gate  local_min ≥ peak_wall_min − AUTO_BUY_PEAK_LEAD_MIN."""
     grid = payload.get("surf_grid", [])
     ens_by = {e["icao"]: e for e in payload.get("ensemble", [])}
+    dry_cache = {}                                      # icao -> is-dry (evaluate each station once)
     out = []
     for b in payload.get("surfaced_sweep", []):
         ticker = b.get("ticker")
@@ -1056,6 +1077,11 @@ def evaluate_buy_candidates(payload):
         ic = b.get("icao")
         ens_entry = ens_by.get(ic)
         if ens_entry is None:                              # need the ensemble for the window+peak
+            continue
+        # DRY-only entry: skip the whole station unless its present weather is confirmed dry
+        if ic not in dry_cache:
+            dry_cache[ic] = _station_is_dry(ic)
+        if not dry_cache[ic]:
             continue
         peak = ens_entry.get("peak_wall_min")
         lmin = b.get("local_min")
@@ -1070,17 +1096,25 @@ def evaluate_buy_candidates(payload):
             continue
         n = len(mps)
         edges = [mp - kp for mp in mps]
-        pos_frac = sum(1 for e in edges if e > 0) / n
         neg_frac = sum(1 for e in edges if e < 0) / n
-        pos_strong = sum(1 for mp, e in zip(mps, edges)
-                         if mp > AUTO_BUY_MINP and e > AUTO_BUY_MINE) / n
         neg_strong = sum(1 for mp, e in zip(mps, edges)
                          if mp < 1 - AUTO_BUY_MINP and e < -AUTO_BUY_MINE) / n
-        mp_lo, mp_hi = min(mps), max(mps)
+        mp_hi = max(mps)
+        # bin distance: |pred_hi − nearest bin edge|, 0 when the prediction sits inside the bin.
+        ph, fl, cp = b.get("pred_hi"), b.get("floor"), b.get("cap")
+        absd = None
+        if ph is not None:
+            if fl is not None and ph < fl:
+                absd = fl - ph
+            elif cp is not None and ph > cp:
+                absd = ph - cp
+            else:
+                absd = 0.0
+        # NO-only entry: never buy YES.  Qualify only when the whole band is one-sided low
+        # (mpHi<c) AND the predicted high sits more than AUTO_BUY_DIST outside the bin.
         side = None
-        if pos_frac >= AUTO_BUY_P0 and pos_strong >= AUTO_BUY_P1 and mp_lo > 1 - AUTO_BUY_C:
-            side = "YES"
-        elif neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1 and mp_hi < AUTO_BUY_C:
+        if (neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1 and mp_hi < AUTO_BUY_C
+                and absd is not None and absd > AUTO_BUY_DIST):
             side = "NO"
         if not side:
             continue
