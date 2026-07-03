@@ -436,6 +436,7 @@ def refresh_metar():
         wx = fetch_metar.fetch_wx(STATIONS)
         with LOCK:
             STATE["wx"] = wx
+        backup_wx(wx)
     except Exception as e:
         with LOCK:
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("wx")] \
@@ -1513,6 +1514,32 @@ def auto_buy_check():
 # per genuinely new set).  Daily JSONL keeps each file small enough for the 2GB box.
 ENS_BACKUP_DIR = os.path.join(DATADIR, "ensemble_history")
 _last_ens_sig = None
+
+# Same append-only-when-changed archive for present weather, so the replayer can
+# re-apply the rain/fog forecast levers (wx wasn't persisted before 2026-07-02, which
+# left every replay running the dry-day fit regardless of actual conditions).
+WX_BACKUP_DIR = os.path.join(DATADIR, "wx_history")
+_last_wx_sig = None
+
+
+def backup_wx(wx):
+    """Append the present-weather set to data/wx_history/wx_<UTCdate>.jsonl when its
+    content differs from the last archived set (obs only change every 5–60 min)."""
+    global _last_wx_sig
+    try:
+        sig = json.dumps(wx, sort_keys=True, default=str)
+        if sig == _last_wx_sig:
+            return
+        os.makedirs(WX_BACKUP_DIR, exist_ok=True)
+        now = datetime.datetime.now(UTC)
+        path = os.path.join(WX_BACKUP_DIR, f"wx_{now:%Y-%m-%d}.jsonl")
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"ts_utc": now.isoformat(), "wx": wx},
+                                default=str) + "\n")
+        _last_wx_sig = sig
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [f"wx backup: {e}"]
 
 
 def backup_ensemble(res):

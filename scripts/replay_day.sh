@@ -38,6 +38,26 @@ for f in prices temp5min metar sixmax forecasts; do
 done
 [[ "$missing_required" == 1 ]] && exit 1
 
+# Ensemble + present-weather archives (jsonl, one line per new set). Stage the
+# previous UTC day too — the set active at local-day start was usually archived
+# the previous UTC day. Optional: days before the archives existed (ensemble
+# < 2026-06-30, wx < 2026-07-02) replay with the dashboard's fallbacks.
+PREV=$(date -u -d "$DATE -1 day" +%F)
+for sub in ensemble_history wx_history; do
+  pfx="${sub%_history}"
+  mkdir -p "$DST/$sub"
+  rm -f "$DST/$sub"/*.jsonl   # don't let another day's sets leak into this replay
+  for d in "$PREV" "$DATE"; do
+    src="$SRC/$sub/${pfx}_${d}.jsonl"
+    if [[ -f "$src" ]]; then
+      cp -f "$src" "$DST/$sub/"
+      echo "staged $sub/$(basename "$src") ($(du -h "$src" | cut -f1))"
+    else
+      echo "missing (optional): $src — replay proceeds without it"
+    fi
+  done
+done
+
 if [[ "${2:-}" == "--no-serve" ]]; then
   echo "Staged. Serve with: REPLAY_DATE=$DATE python3 replayer.py   (-> http://localhost:8100)"
 else

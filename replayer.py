@@ -14,16 +14,17 @@ The frontend is the dashboard's own HTML/JS, served verbatim with a replay contr
 (time slider + transport) injected and a ``fetch`` shim that appends ``at=<epoch>`` to
 every ``/api/data`` call, so the tables / charts / sliders render identically.
 
-Known data-availability gaps (persisted history doesn't include them):
-  * Ensemble overlay/table is empty — the ensemble was never written to disk; the peak
-    pin falls back to the static per-station prior (exactly the dashboard's own
-    pre-ensemble fallback state).
-  * Present-weather (rain/fog) wasn't persisted, so the fit runs dry-day (no wx levers).
+Ensemble and present-weather are replayed from the live archives
+(data/replay/ensemble_history/*.jsonl and data/replay/wx_history/*.jsonl — the record
+active at T is loaded, so the overlay / peak pin / wx levers match what the live model
+saw).  Days before the archives existed (ensemble < 2026-06-30, wx < 2026-07-02) fall
+back to the dashboard's own empty-state behaviour: static peak prior, dry-day fit.
 
-Run:  python3 replayer.py    ->  http://localhost:8100
-Data: data/replay/{prices,temp5min,metar,sixmax}_<DATE>.csv  (scp from Lightsail)
+Run:  scripts/replay_day.sh YYYY-MM-DD    ->  http://localhost:8100
+Data: data/replay/{prices,temp5min,metar,sixmax,forecasts}_<DATE>.csv
+      data/replay/{ensemble,wx}_history/*.jsonl
 """
-import os, csv, glob, bisect, datetime, io
+import os, csv, glob, bisect, datetime, io, json
 from datetime import timezone
 from zoneinfo import ZoneInfo
 from flask import Flask, request, jsonify, Response
@@ -131,6 +132,34 @@ def _load_small():
     return temp5, metar, six, fcast
 
 
+def _load_jsonl_series(subdir, key):
+    """Time-sorted [(ts, payload)] from every data/replay/<subdir>/*.jsonl line.
+    The live dashboard archives one line per genuinely NEW set (deduped), so files
+    are a handful of lines/day — full load is fine.  Stage the previous UTC day's
+    file too (replay_day.sh does): the set active at local-day start was usually
+    archived the previous UTC day."""
+    out = []
+    d = os.path.join(DATADIR, subdir)
+    for p in sorted(glob.glob(os.path.join(d, "*.jsonl"))):
+        with open(p) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    out.append((_ep(rec["ts_utc"]), rec[key]))
+                except (ValueError, KeyError):
+                    continue
+    out.sort(key=lambda r: r[0])
+    return [t for t, _ in out], [v for _, v in out]
+
+
+def _at_or_before(ts_list, vals, T):
+    """Latest archived payload at or before T (no look-ahead), or (None, {})."""
+    i = bisect.bisect_right(ts_list, T) - 1
+    return (ts_list[i], vals[i]) if i >= 0 else (None, {})
+
+
 def recovered_peaks(Tdt):
     """The peak pin the live model used at the latest minute <= T, per station."""
     T = Tdt.timestamp()
@@ -150,8 +179,12 @@ def load_state_at(Tdt):
             L.STATE["raw"][ic] = {}
             L.STATE["metar"][ic] = {}
             L.STATE["sixmax"][ic] = {}
-        L.STATE["wx"] = {}            # present-weather not persisted -> dry-day fit
-        L.STATE["ensemble"] = {}      # ensemble not persisted -> empty overlay
+        # ensemble + present weather: the archived set the live model had at T
+        # (empty for days before the archives existed -> dashboard's own fallbacks)
+        ens_ts, ens = _at_or_before(ENS_TS, ENS_VALS, T)
+        L.STATE["ensemble"] = ens or {}
+        wx_ts, wx = _at_or_before(WX_TS, WX_VALS, T)
+        L.STATE["wx"] = wx or {}
         for ts, ic, v in TEMP5:
             if ts > T: break
             if ic in L.STATE["raw"]:
@@ -167,7 +200,7 @@ def load_state_at(Tdt):
         L.STATE["prices"] = PRICES.rows_at_or_before(Tdt)
         L.STATE["last_madis"] = L.STATE["last_metar"] = T
         L.STATE["last_sixmax"] = L.STATE["last_prices"] = T
-        L.STATE["last_ensemble"] = None
+        L.STATE["last_ensemble"] = ens_ts
         L.STATE["errors"] = []
 
 
@@ -288,11 +321,14 @@ DATE = os.environ.get("REPLAY_DATE") or _discover_date()
 PRICES = TickFile(os.path.join(DATADIR, f"prices_{DATE}.csv"))
 TICKS_DT = PRICES.tick_ts
 TEMP5, METAR, SIX, FCAST = _load_small()
+ENS_TS, ENS_VALS = _load_jsonl_series("ensemble_history", "ensemble")
+WX_TS, WX_VALS = _load_jsonl_series("wx_history", "wx")
 _HTML = _build_html()
 
 if __name__ == "__main__":
     print(f"Replayer for {DATE}: {len(TICKS_DT)} ticks "
           f"({TICKS_DT[0]:%H:%M} .. {TICKS_DT[-1]:%H:%M} UTC), "
-          f"{len(TEMP5)} temp5 / {len(METAR)} metar / {len(SIX)} sixmax rows.")
+          f"{len(TEMP5)} temp5 / {len(METAR)} metar / {len(SIX)} sixmax rows, "
+          f"{len(ENS_TS)} ensemble / {len(WX_TS)} wx sets.")
     print(f"  http://localhost:{PORT}")
     app.run(host="0.0.0.0", port=PORT, threaded=True)
