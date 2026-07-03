@@ -46,7 +46,10 @@ source files to the box — that is how the remote tree got dirty in the past).
 - **`git pull --ff-only` fails** — remote has commits local doesn't. Run
   `git fetch origin && git log HEAD..origin/main --oneline` locally, reconcile,
   then redeploy.
-- **Process not online / HTTP != 200** — inspect:
+- **":8099 not up yet" retries** — normal for the first minutes after a restart:
+  live_dashboard runs its MADIS/ensemble startup seed before binding the port,
+  and the script polls for up to ~6 min. Only a final non-200 is a failure.
+- **Process not online / HTTP != 200 after the polling window** — inspect:
   `ssh -i /home/chengyou1368/polymarket-bot/keys/LightsailDefaultKey-eu-west-1.pem ubuntu@52.208.3.202 "pm2 logs weather-dashboard --lines 50 --nostream"`.
   A Python traceback at startup means the deployed commit is broken on
   Python 3.12 (the box) even if it ran locally on 3.14 — fix locally, redeploy.

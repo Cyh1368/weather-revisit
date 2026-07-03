@@ -12,8 +12,10 @@
 #   6. pm2 restart weather-dashboard (add --collector to also restart
 #      weather-collector — only needed when collector.py / forecast.py /
 #      fetch_metar.py / kalshi_auth.py changed)
-#   7. health check: process online after 5 s, port 8099 answering, no fresh
-#      Traceback in the pm2 log
+#   7. health check: process online after 5 s, then poll :8099 for up to 6 min
+#      (live_dashboard runs its MADIS/ensemble startup seed BEFORE binding the
+#      port, and a slow MADIS server stretches that to minutes), and flag fresh
+#      Tracebacks in the pm2 log
 #
 # Usage:
 #   scripts/deploy_lightsail.sh                 # dashboard only
@@ -95,9 +97,17 @@ for n in names:
     if st!='online': bad=1
 sys.exit(bad)")" || { echo "$STATUS"; echo "ERROR: a process is not online — check: pm2 logs weather-dashboard --lines 50 --nostream"; exit 1; }
 echo "$STATUS"
-HTTP="$(rssh "curl -s -o /dev/null -w '%{http_code}' --max-time 20 http://127.0.0.1:8099/ || true")"
+# The dashboard seeds MADIS/ensemble state BEFORE app.run() binds :8099 — with a
+# slow MADIS server that takes minutes, so poll instead of probing once.
+HTTP=000
+for i in $(seq 1 12); do
+  HTTP="$(rssh "curl -s -o /dev/null -w '%{http_code}' --max-time 25 http://127.0.0.1:8099/ || true")"
+  [[ "$HTTP" == "200" ]] && break
+  echo "  :8099 not up yet (HTTP $HTTP, try $i/12 — startup seed still running); retrying in 30 s"
+  sleep 30
+done
 if [[ "$HTTP" != "200" ]]; then
-  echo "ERROR: dashboard on :8099 answered HTTP $HTTP (expected 200)."
+  echo "ERROR: dashboard on :8099 still HTTP $HTTP after ~6 min."
   echo "Check: ssh -i $KEY $HOST 'pm2 logs weather-dashboard --lines 50 --nostream'"
   exit 1
 fi
