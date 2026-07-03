@@ -70,6 +70,24 @@ AUTO_EXIT_SYNTH_MARGIN_POSTPEAK = 0.25  # relaxed synth bar once the ensemble pe
                                   # only on a real threat, not proximity.
 AUTO_EXIT_DECLINE_N = 3           # consecutive non-rising obs required to confirm the decline
 AUTO_EXIT_DECLINE_FRESH_S = 45 * 60  # decline only counts if the latest ob is this fresh
+AUTO_EXIT_PHYS_LOCK_F = 1.5       # physical lock: once the peak has passed with a confirmed
+                                  # decline, a NO whose bin bottom sits ≥ this °F above the
+                                  # observed day-max (+MADIS_HW_F) cannot lose — the temperature
+                                  # would have to re-rise past its own peak.  Suppress the
+                                  # model-band exits (band-c, synth-margin) there: 2026-07-02 they
+                                  # sold SEA 70-71° NO (day max 65°) and SFO ≥72° NO (day max 70°),
+                                  # both settled winners.  Price rules (stop/take-profit) still apply.
+AUTO_EXIT_DANGER_F = 1.5          # danger zone: a NO whose bin bottom is within this °F of a
+                                  # still-rising synth_high can die to a 1°F model miss — the
+                                  # documented loss mode.  There the +1°F magnitude sweep becomes
+                                  # an IMMEDIATE exit criterion (no 2-sweep debounce: when the
+                                  # temp is rising toward the bin, an hour of hesitation is how
+                                  # a 60¢ exit becomes a 5¢ one — SFO B70.5 2026-07-02).
+AUTO_EXIT_MAX_RISK_DOLLARS = 5.0  # worst-case-loss cap per position: when a magnitude-sweep risk
+                                  # flag is up and no full exit applies, trim the position so its
+                                  # cost basis (= max loss for a NO) is back under this.  Sizing,
+                                  # not forecasting, is the protection that works when the model
+                                  # itself is what's wrong (DC B100.5 had ~$26 on one bin).
 AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" hard stop
 AUTO_EXIT_TAKE_PROFIT = 0.96      # take-profit: exit unconditionally when held-side price ≥ this
 AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
@@ -91,10 +109,23 @@ AUTO_BUY_SYNTH_MARGIN = 2.5       # above-bin entry: band bottom must sit ≥ th
                                   # 2.5 not 1.5: the official continuous high can exceed our sampled
                                   # data by ~1°F AND a 1°F-margin NO is inside our own measurement
                                   # noise (2026-06-29 review: every loser/knife-edge was ≤1°F clear)
-AUTO_BUY_MAG_SWEEP_F = 2          # magnitude sweep: the c-band gate must ALSO hold with the whole
+AUTO_BUY_MAG_SWEEP_F = 1          # magnitude sweep: the c-band gate must ALSO hold with the whole
                                   # high distribution shifted +this °F (model under-predicting the
                                   # remaining afternoon rise is the documented loss mode — peak
-                                  # *time* robustness alone doesn't catch a peak *magnitude* miss)
+                                  # *time* robustness alone doesn't catch a peak *magnitude* miss).
+                                  # 2→1 (2026-07-02): 2°F on top of the 2.5°F synth margin proved
+                                  # too strict in practice.  The same shift is also applied DOWN
+                                  # (model_ps_down) for BELOW bins, where the loss mode is the
+                                  # mirror image: the model OVER-predicting the high so it stalls
+                                  # in the bin (band-calibration study: settled high lands below
+                                  # the band bottom ~9-12% of rows at 3-6h lead, correlated across
+                                  # stations on weather-capped days like 2026-07-01).
+AUTO_BUY_DANGER_F = 2.5           # buy-side danger zone: an ABOVE bin whose bottom is within this
+                                  # °F of the synth high must ALSO survive the stricter
+                                  # +AUTO_BUY_DANGER_MAG_F sweep — close-in NOs are the ones a 1°F
+                                  # under-prediction kills (CHI B93.5 bought at model_p=0.0 on a
+                                  # day the bin hit).  Max loss avoided beats edge captured.
+AUTO_BUY_DANGER_MAG_F = 2         # the stricter magnitude shift required inside the danger zone
 AUTO_BUY_PEAK_LEAD_MIN = 180      # only fire once local time is within this many minutes of peak
 # Execution-quality gates.  The edge tests above run on kalshi_p, the YES MID — but a NO
 # buy fills at the NO ask (1 − yes_bid), which is worse than 1 − mid by half the spread,
@@ -721,7 +752,17 @@ def evaluate_position_exits(payload):
          relaxes to AUTO_EXIT_SYNTH_MARGIN_POSTPEAK (exit on real threat, not ratchet proximity),
       3. the 6-hour-max floor makes the bin impossible,
       4. current price < AUTO_EXIT_PRICE_FLOOR × entry,
-      5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional).
+      5. current price ≥ AUTO_EXIT_TAKE_PROFIT (take-profit, unconditional),
+      6. danger-zone +1°F magnitude-sweep breach (IMMEDIATE, no debounce): bin bottom within
+         AUTO_EXIT_DANGER_F of a still-rising synth_high AND the +1°F-shifted band breaches
+         AUTO_EXIT_C — the "we under-predicted by 1°F" loss mode,
+      7. nervous take-profit: +1°F sweep breach outside the danger zone while the position is
+         in profit — take the bid now rather than ride a model-flagged risk to settlement,
+      8. risk-cap trim (IMMEDIATE): sweep risk up, no full exit applies, and cost basis (= max
+         loss) > AUTO_EXIT_MAX_RISK_DOLLARS — partially liquidate back under the cap
+         (trim_keep = contracts to keep).
+    A physically-locked position (post-peak, declining, bin unreachably above the day max)
+    suppresses all model-based rules (1, 2, 6, 7, 8); price rules still apply.
     Prices are compared on the held side; entry = cost basis / qty (weighted-avg buy)."""
     sweep = payload.get("surfaced_sweep", [])
     grid = payload.get("surf_grid", [])
@@ -747,15 +788,32 @@ def evaluate_position_exits(payload):
         # extreme peak pins).  No ensemble for the station -> skip this rule, not exit.
         b = sweep_by.get((p.get("icao"), p.get("floor"), p.get("cap")))
         ens_entry = ens_by.get(p.get("icao"))
-        mp_lo = mp_hi = None                            # held-side band over the sweep window
+        lo_edge, hi_edge = _bin_bounds(p.get("floor"), p.get("cap"))
+        past_peak = (ens_entry is not None and b is not None
+                     and b.get("local_min") is not None
+                     and ens_entry.get("peak_wall_min") is not None
+                     and b["local_min"] > ens_entry["peak_wall_min"])
+        # Physical lock: post-peak + confirmed decline + bin bottom unreachably above the
+        # observed day-max -> the model band is noise here; suppress model-based exits.
+        obs_max = p.get("obs_max")
+        declining = _station_declining(p.get("icao")) if side == "NO" else False
+        phys_locked = (side == "NO" and past_peak and declining
+                       and isinstance(obs_max, (int, float))
+                       and lo_edge != float("-inf")
+                       and lo_edge - (float(obs_max) + MADIS_HW_F) >= AUTO_EXIT_PHYS_LOCK_F)
+        mp_lo = mp_hi = mp_up_hi = None                 # held-side bands over the sweep window
         if b is not None and grid and ens_entry is not None:
             lo, hi = _exit_sweep_window(ens_entry)
-            mps = [b["model_ps"][i] for i, pm in enumerate(grid) if lo <= pm <= hi]
-            if mps:
+            idx = [i for i, pm in enumerate(grid) if lo <= pm <= hi]
+            if idx:
+                mps = [b["model_ps"][i] for i in idx]
                 mp_lo, mp_hi = min(mps), max(mps)
-                if (side == "NO" and mp_hi >= AUTO_EXIT_C) or \
-                   (side == "YES" and mp_lo <= 1 - AUTO_EXIT_C):
-                    reasons.append(f"band c≥{int(AUTO_EXIT_C*100)}%")
+                if b.get("model_ps_up"):                # +1°F magnitude-shifted band
+                    mp_up_hi = max(b["model_ps_up"][i] for i in idx)
+        if not phys_locked and mp_hi is not None:
+            if (side == "NO" and mp_hi >= AUTO_EXIT_C) or \
+               (side == "YES" and mp_lo <= 1 - AUTO_EXIT_C):
+                reasons.append(f"band c≥{int(AUTO_EXIT_C*100)}%")
         # 2) synth-margin exit (ABOVE bins only).  synth_high = max(pred, MADIS-max + band) is
         # the highest plausible true high — the official source can exceed our sampled data by
         # ~1°F.  For a NO on a bin ABOVE the high (band bottom above the prediction) we exit once
@@ -763,24 +821,36 @@ def evaluate_position_exits(payload):
         # have missed the real high rising toward the bin).  A BELOW bin (band top under the
         # prediction; the high already overshot it) is exempt — a higher real high only helps.
         ph = p.get("pred_hi")
-        lo_edge, hi_edge = _bin_bounds(p.get("floor"), p.get("cap"))
-        sh = _synth_high(ph, p.get("obs_max"))
+        sh = _synth_high(ph, obs_max)
         below = ph is not None and hi_edge < ph        # bin below the prediction -> exempt
-        if side == "NO" and not below and sh is not None and lo_edge != float("-inf"):
+        if side == "NO" and not phys_locked and not below and sh is not None \
+                and lo_edge != float("-inf"):
             # Peak-aware bar: synth_high only ratchets up, so by late afternoon every
             # close bin drifts under the 1.0°F proximity bar even while a falling
             # temperature makes it SAFER.  Once the ensemble peak has passed and fresh
             # obs confirm the decline, require a real threat (0.25°F) instead.
-            past_peak = (ens_entry is not None and b is not None
-                         and b.get("local_min") is not None
-                         and ens_entry.get("peak_wall_min") is not None
-                         and b["local_min"] > ens_entry["peak_wall_min"])
             bar = AUTO_EXIT_SYNTH_MARGIN
-            if past_peak and _station_declining(p.get("icao")):
+            if past_peak and declining:
                 bar = AUTO_EXIT_SYNTH_MARGIN_POSTPEAK
             if lo_edge - sh < bar:
                 reasons.append(f"band bottom <synth_high+{bar}"
                                + (" (post-peak)" if bar != AUTO_EXIT_SYNTH_MARGIN else ""))
+        # 6) danger-zone magnitude-sweep exit + 7) nervous take-profit.  sweep_risk = the
+        # +1°F-shifted band breaches AUTO_EXIT_C: the model saying "if I'm under-predicting
+        # by just 1°F, this bin is live" — the documented loss mode.  In the danger zone
+        # (bin bottom close to a still-rising synth high) that is a full IMMEDIATE exit;
+        # outside it, if the position is in profit, take the bid now instead of waiting for
+        # the 96¢ take-profit ("sell into strength" — the market usually reprices later).
+        sweep_risk = (side == "NO" and not phys_locked and not below
+                      and mp_up_hi is not None and mp_up_hi >= AUTO_EXIT_C)
+        danger = (sweep_risk and sh is not None and lo_edge != float("-inf")
+                  and lo_edge - sh < AUTO_EXIT_DANGER_F
+                  and not (past_peak and declining))
+        if danger:
+            reasons.append(f"danger +1F sweep c≥{int(AUTO_EXIT_C*100)}%")
+        elif sweep_risk and entry and cur is not None \
+                and cur >= entry and cur < AUTO_EXIT_TAKE_PROFIT:
+            reasons.append("nervous take-profit (+1F sweep risk, bid≥entry)")
         # 3) 6-hour-max invalidates the bin
         if impossible_by_ticker.get(p.get("ticker")):
             reasons.append("6h-max invalidates bin")
@@ -790,8 +860,24 @@ def evaluate_position_exits(payload):
         # 5) take-profit: lock the near-certain gain unconditionally (no entry needed)
         if cur is not None and cur >= AUTO_EXIT_TAKE_PROFIT:
             reasons.append(f"take-profit price≥{int(AUTO_EXIT_TAKE_PROFIT*100)}%")
+        # 8) risk-cap trim: sweep risk is up but nothing above fully exits (e.g. underwater,
+        # so the nervous take-profit can't fire) and the worst-case loss (= cost basis for a
+        # NO) exceeds the cap -> shrink the position back under the cap.  IMMEDIATE.
+        trim_keep = None
+        if not reasons and sweep_risk and qty and cost > AUTO_EXIT_MAX_RISK_DOLLARS:
+            trim_keep = round(qty * AUTO_EXIT_MAX_RISK_DOLLARS / cost, 2)
+            reasons.append(f"risk-cap trim cost>${AUTO_EXIT_MAX_RISK_DOLLARS:g}")
         if reasons:
-            out.append({"position": p, "reasons": reasons})
+            out.append({"position": p, "reasons": reasons, "trim_keep": trim_keep,
+                        # counterfactual context: logged with the trigger so exit quality
+                        # can be reconciled against settlement after the fact
+                        "ctx": {"mp_hi": mp_hi, "mp_up_hi": mp_up_hi,
+                                "synth_high": sh,
+                                "lo_edge": (lo_edge if lo_edge != float("-inf") else None),
+                                "obs_max": obs_max, "pred_hi": ph,
+                                "cur": cur, "entry": (round(entry, 4) if entry else None),
+                                "cost": cost, "phys_locked": phys_locked,
+                                "past_peak": past_peak, "declining": declining}})
     return out
 
 
@@ -856,19 +942,22 @@ def _exec_exit_price(ticker, held_side):
 
 
 def _remaining_position(ticker):
-    """Current signed contract count for one ticker (0.0 if flat), from Kalshi."""
+    """Current signed contract count for one ticker (0.0 if flat), from Kalshi.
+    None on API error — callers must NOT treat an error as flat (2026-07-02: a
+    SEA liquidation read error-as-0.0 and logged liquidate_done with no order)."""
     try:
         res = _KALSHI.req("GET", "/portfolio/positions", params={"ticker": ticker})
         for q in res.get("market_positions", []):
             if q.get("ticker") == ticker:
                 return float(q.get("position_fp") or 0)
+        return 0.0
     except Exception:
-        pass
-    return 0.0
+        return None
 
 
-def liquidate_position(ticker, held_side):
-    """Flatten a position by WALKING the order book — the SAME mechanism buy_contract uses —
+def liquidate_position(ticker, held_side, keep=0.0):
+    """Flatten a position (or, with ``keep`` > 0, trim it down to ``keep`` contracts — the
+    risk-cap rule) by WALKING the order book — the SAME mechanism buy_contract uses —
     placing one fill-or-kill order per price level sized to that level's resting volume, so a
     large position fills across many levels instead of a single all-or-nothing FOK for the whole
     size that gets killed when the top level is too thin (the failure that left a 38-contract
@@ -898,9 +987,19 @@ def liquidate_position(ticker, held_side):
         return False                                       # dry-run: log intent, place nothing
 
     for pass_i in range(1, AUTO_EXIT_MAX_FAK + 1):         # outer passes (re-poll between passes)
-        remaining = abs(_remaining_position(ticker))
+        rp = _remaining_position(ticker)
+        if rp is None:                                     # API error ≠ flat: retry, never "done"
+            _auto_exit_log({"event": "liquidate_position_error", "ticker": ticker,
+                            "attempt": pass_i})
+            time.sleep(AUTO_EXIT_FAK_GAP_S)
+            continue
+        remaining = abs(rp) - keep                         # contracts still to unload
         if remaining <= 0.01:
-            _auto_exit_log({"event": "liquidate_done", "ticker": ticker, "attempts": pass_i - 1})
+            # Flat before any order was placed is anomalous (the exit trigger thought we
+            # held qty>0) — log it distinctly so it can be audited, not as a normal done.
+            _auto_exit_log({"event": "liquidate_done" if pass_i > 1 else "liquidate_already_flat",
+                            "ticker": ticker, "attempts": pass_i - 1,
+                            **({"kept": keep} if keep else {})})
             return True
         try:
             levels = _book_levels()
@@ -948,7 +1047,7 @@ def recent_exit_log(limit=50):
                   "liquidate_order",
                   "liquidate_done", "liquidate_capped", "liquidate_no_liquidity",
                   "liquidate_dryrun", "liquidate_market_error", "liquidate_order_error",
-                  "liquidate_exception",
+                  "liquidate_exception", "liquidate_position_error", "liquidate_already_flat",
                   # auto-buy (placed positions) events
                   "buy_signal", "buy_order", "buy_result", "buy_order_error", "buy_exception"}
     today = datetime.datetime.now(UTC).strftime("%Y-%m-%d")
@@ -1144,7 +1243,11 @@ def auto_exit_check():
     # immediate (6h-max) reason.
     for tk, e in triggered.items():
         p = e["position"]
-        immediate = any("6h-max" in r for r in e["reasons"])
+        # Immediate (no debounce): monotonic 6h-max, the danger-zone magnitude sweep (temp
+        # rising toward the bin — an hour of hesitation is how a 60¢ exit becomes a 5¢ one),
+        # and the risk-cap trim (which only ever reduces size, never fully exits).
+        immediate = any("6h-max" in r or r.startswith("danger") or r.startswith("risk-cap")
+                        for r in e["reasons"])
         confirmed = tk in _last_exit_tickers
         if not (immediate or confirmed):
             _auto_exit_log({"event": "exit_pending", "ticker": tk, "city": p.get("city"),
@@ -1157,7 +1260,8 @@ def auto_exit_check():
         # the trigger, skip this sweep (the ticker stays debounce-confirmed for the next).
         # Model/obs-triggered exits (band, synth, 6h-max) don't depend on price — no check.
         price_reasons = [r for r in e["reasons"]
-                         if r.startswith("take-profit") or ("price<" in r and "entry" in r)]
+                         if r.startswith(("take-profit", "nervous take-profit"))
+                         or ("price<" in r and "entry" in r)]
         if price_reasons and len(price_reasons) == len(e["reasons"]):
             ex = _exec_exit_price(tk, p.get("side"))
             qty = p.get("qty") or 0
@@ -1165,7 +1269,12 @@ def auto_exit_check():
             ok = ex is not None and (
                 any(r.startswith("take-profit") for r in price_reasons)
                 and ex >= AUTO_EXIT_TAKE_PROFIT
-                or any("price<" in r and "entry" in r and not r.startswith("take-profit")
+                # nervous take-profit sells into strength: only act while the actual
+                # executable bid still locks a non-losing exit
+                or any(r.startswith("nervous take-profit") for r in price_reasons)
+                and entry and ex >= entry
+                or any("price<" in r and "entry" in r and not r.startswith(("take-profit",
+                                                                            "nervous"))
                        for r in price_reasons)
                 and entry and ex < AUTO_EXIT_PRICE_FLOOR * entry)
             if not ok:
@@ -1173,11 +1282,14 @@ def auto_exit_check():
                                 "exec_price": ex, "reasons": e["reasons"],
                                 "note": "executable top-of-book no longer satisfies trigger"})
                 continue
+        keep = e.get("trim_keep") or 0.0
         _auto_exit_log({"event": "exit_trigger", "ticker": tk, "city": p.get("city"),
                         "side": p.get("side"), "qty": p.get("qty"), "reasons": e["reasons"],
-                        "confirm": "immediate" if immediate else "2nd-sweep"})
+                        "confirm": "immediate" if immediate else "2nd-sweep",
+                        **({"trim_keep": keep} if keep else {}),
+                        "ctx": e.get("ctx")})
         try:
-            liquidate_position(tk, p.get("side"))
+            liquidate_position(tk, p.get("side"), keep=keep)
         except Exception as ex:
             _auto_exit_log({"event": "liquidate_exception", "ticker": tk, "error": str(ex)})
     _last_exit_tickers = set(triggered)
@@ -1224,7 +1336,9 @@ def evaluate_buy_candidates(payload):
       - sign-consistency  frac(edge<0) ≥ AUTO_BUY_P0            (edge = model_p − kalshi_p)
       - strong-edge frac  frac(model_p<1−mp & edge<−me) ≥ AUTO_BUY_P1
       - band one-sided    max(model_p) < AUTO_BUY_C            (the "c-band")
-      - magnitude sweep   the c-band also holds with the high shifted +AUTO_BUY_MAG_SWEEP_F °F
+      - magnitude sweep   the c-band also holds with the high shifted +AUTO_BUY_MAG_SWEEP_F °F;
+                          BELOW bins additionally require it with the high shifted −the same
+                          (over-prediction is their loss mode — the high stalls in the bin)
       - synth safety      ABOVE bins only: floor−0.5 ≥ synth_high + AUTO_BUY_SYNTH_MARGIN, where
                           synth_high = max(pred, MADIS-max+band); BELOW bins (cap+0.5 < pred) skip it
       - weather is DRY    the station's fresh present-weather reading classifies 'dry'
@@ -1275,8 +1389,14 @@ def evaluate_buy_candidates(payload):
             mp_up_hi = max(mps_up[i] for i, pm in enumerate(grid) if lo <= pm <= hi)
         else:
             mp_up_hi = 1.0
+        mps_down = b.get("model_ps_down")
+        if mps_down:
+            mp_down_hi = max(mps_down[i] for i, pm in enumerate(grid) if lo <= pm <= hi)
+        else:
+            mp_down_hi = 1.0
         # NO-only value gate (the "c-band"): one-sided-low band + strong negative edge,
-        # robust to a +AUTO_BUY_MAG_SWEEP_F °F magnitude miss.
+        # robust to a ±AUTO_BUY_MAG_SWEEP_F °F magnitude miss.  The up-shift guards every
+        # bin (under-prediction); the down-shift is applied to BELOW bins further down.
         value = (neg_frac >= AUTO_BUY_P0 and neg_strong >= AUTO_BUY_P1
                  and mp_hi < AUTO_BUY_C and mp_up_hi < AUTO_BUY_C)
         # Synth safety, ABOVE bins only.  synth_high = max(pred, MADIS-max + band) is the highest
@@ -1290,7 +1410,22 @@ def evaluate_buy_candidates(payload):
         below = ph is not None and hi_edge < ph
         synth_ok = below or (sh is not None and lo_edge != float("-inf")
                              and lo_edge - sh >= AUTO_BUY_SYNTH_MARGIN)
-        side = "NO" if (value and synth_ok) else None
+        # BELOW bins: the c-band must also survive the high running AUTO_BUY_MAG_SWEEP_F °F
+        # BELOW the model (fail closed if the shifted probs are missing).
+        down_ok = (not below) or mp_down_hi < AUTO_BUY_C
+        # Danger-zone entries (ABOVE bin whose bottom is within AUTO_BUY_DANGER_F of the synth
+        # high) must survive the stricter +AUTO_BUY_DANGER_MAG_F sweep too: a close-in NO is
+        # the one a 1°F under-prediction kills, and not owning it is the cheapest protection.
+        # Fail closed if the shifted probs are missing.
+        mps_up2 = b.get("model_ps_up2")
+        if mps_up2:
+            mp_up2_hi = max(mps_up2[i] for i, pm in enumerate(grid) if lo <= pm <= hi)
+        else:
+            mp_up2_hi = 1.0
+        in_danger = (not below and sh is not None and lo_edge != float("-inf")
+                     and lo_edge - sh < AUTO_BUY_DANGER_F)
+        danger_ok = (not in_danger) or mp_up2_hi < AUTO_BUY_C
+        side = "NO" if (value and synth_ok and down_ok and danger_ok) else None
         if not side:
             continue
         # Execution gate: price the actual fill, not the mid.  A NO buy sells YES into
@@ -1315,7 +1450,8 @@ def evaluate_buy_candidates(payload):
         out.append({"ticker": ticker, "side": side, "icao": ic, "city": b.get("city", ic),
                     "bin": b.get("subtitle", ""), "kalshi_p": kp, "model_p_med": round(med, 4),
                     "edge": round(med - kp, 4), "local_min": lmin, "peak_wall_min": peak,
-                    "model_p_up_hi": round(mp_up_hi, 4),
+                    "model_p_up_hi": round(mp_up_hi, 4), "model_p_down_hi": round(mp_down_hi, 4),
+                    "model_p_up2_hi": round(mp_up2_hi, 4), "in_danger": in_danger,
                     "no_cost": round(no_cost, 4), "net_worst": round(net_worst, 4),
                     "max_cost": round(max_cost, 4)})
     return out
@@ -1818,12 +1954,27 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             mc = None if cap is None else cap - AUTO_BUY_MAG_SWEEP_F
             model_ps_up = [round(dash.yes_prob(cond[pm], mf, mc) or 0.0, 4)
                            for pm in SURF_GRID]
+            # Down-shift twin (true high AUTO_BUY_MAG_SWEEP_F °F BELOW the model ≡ shift
+            # the bin up).  Auto-buy requires the c-band to hold here too for BELOW bins,
+            # whose loss mode is the model over-predicting so the high stalls in the bin.
+            df = None if floor is None else floor + AUTO_BUY_MAG_SWEEP_F
+            dc = None if cap is None else cap + AUTO_BUY_MAG_SWEEP_F
+            model_ps_down = [round(dash.yes_prob(cond[pm], df, dc) or 0.0, 4)
+                             for pm in SURF_GRID]
+            # Stricter up-shift (+AUTO_BUY_DANGER_MAG_F): required of danger-zone entries,
+            # where a 1°F under-prediction is fatal and the +1°F sweep alone is too lenient.
+            m2f = None if floor is None else floor - AUTO_BUY_DANGER_MAG_F
+            m2c = None if cap is None else cap - AUTO_BUY_DANGER_MAG_F
+            model_ps_up2 = [round(dash.yes_prob(cond[pm], m2f, m2c) or 0.0, 4)
+                            for pm in SURF_GRID]
             surfaced_sweep.append({
                 "icao": ic, "city": g.get("city", ic), "series": g.get("series", ""),
                 "subtitle": row.get("subtitle", ""), "floor": floor, "cap": cap,
                 "ticker": row.get("ticker"),
                 "kalshi_p": row.get("kalshi_p"), "model_ps": model_ps,
-                "model_ps_up": model_ps_up, "local_min": lmin,
+                "model_ps_up": model_ps_up, "model_ps_down": model_ps_down,
+                "model_ps_up2": model_ps_up2,
+                "local_min": lmin,
                 "pred_hi": g.get("pred_hi"), "obs_max": g.get("obs_max"),
                 # executable quotes (cents) — the auto-buy fee/spread gate prices the
                 # actual NO fill (1 − yes_bid), not the mid kalshi_p is built from
@@ -2506,6 +2657,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   than <b>1.5°</b> from the bin (|bin&nbsp;dist|&gt;1.5); unflagged means both still hold.  Click a location
   to open its Kalshi market.  Dollar columns: <b>cost</b> = paid for the open position, <b>mkt val</b> =
   current mark, <b>payout</b> = collected if the held side wins.</p>
+__CRITERIA__
 <div class="surf-controls">
   <div class="ctl"><span>Exit band <b id="pe-c-lab"></b>
     <span class="dim">model band must stay one-sided below c% (NO) / above 100−c% (YES)</span></span>
@@ -2897,9 +3049,10 @@ function binSweepStats(b){            // model band over the EXIT window (peak±
   if(!idx.length) return null;
   const mps=idx.map(i=>b.model_ps[i]);
   const mpLo=Math.min(...mps), mpHi=Math.max(...mps);
-  // +2°F magnitude sweep: max model_p over the window with the high shifted up 2°F
-  // (the auto-buy entry gate requires this to stay under c too)
+  // ±1°F magnitude sweep: max model_p over the window with the high shifted up/down 1°F
+  // (the auto-buy entry gate requires ↑ under c for every bin, ↓ under c for below bins)
   const mpUpHi=b.model_ps_up?Math.max(...idx.map(i=>b.model_ps_up[i])):null;
+  const mpDownHi=b.model_ps_down?Math.max(...idx.map(i=>b.model_ps_down[i])):null;
   const sm=mps.slice().sort((a,b)=>a-b), med=sm[(sm.length-1)>>1];
   let dist=null, absd=null; const ph=b.pred_hi;
   if(ph!=null){
@@ -2908,7 +3061,7 @@ function binSweepStats(b){            // model band over the EXIT window (peak±
     else dist=0;
     absd=Math.abs(dist);
   }
-  return {mpLo,mpHi,mpUpHi,med,dist,absd};
+  return {mpLo,mpHi,mpUpHi,mpDownHi,med,dist,absd};
 }
 function fmtAgo(s){ s=Math.round(s); if(s<60)return s+'s'; if(s<3600)return Math.round(s/60)+'m'; return Math.round(s/3600)+'h'; }
 function renderPositions(){
@@ -2949,10 +3102,13 @@ function renderPositions(){
       const distOk=st.absd!=null&&st.absd>posExit.d;
       const exitOk=cOk&&distOk; warnRow=!exitOk;
       modelCell=st.mpLo===st.mpHi?pct(st.med):`${pct(st.med)} <span class="dim">[${pct(st.mpLo)}–${pct(st.mpHi)}]</span>`;
-      // +2°F magnitude sweep: red when the shifted band breaches the entry c-band — this
-      // bin only looks safe if the model's peak magnitude is exactly right
+      // ±1°F magnitude sweep: red when a shifted band breaches the entry c-band — this
+      // bin only looks safe if the model's peak magnitude is exactly right.  The ↓ shift
+      // is shown for BELOW bins (dist<0), where over-prediction is the loss mode.
       if(st.mpUpHi!=null)
-        modelCell+=` <span class="${st.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +2°F (magnitude sweep)">↑2° ${pct(st.mpUpHi)}</span>`;
+        modelCell+=` <span class="${st.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +1°F (magnitude sweep)">↑1° ${pct(st.mpUpHi)}</span>`;
+      if(st.mpDownHi!=null&&st.dist!=null&&st.dist<0)
+        modelCell+=` <span class="${st.mpDownHi<cLo?'dim':'no'}" title="max model prob with the high −1°F (below-bin magnitude sweep)">↓1° ${pct(st.mpDownHi)}</span>`;
       distCell=st.dist==null?'—':(st.dist===0?'in':(st.dist>0?'+':'')+st.dist.toFixed(1));
       const miss=[]; if(!cOk)miss.push('c'); if(!distOk)miss.push('dist');
       exitCell=exitOk?'<span class="yes">ok</span>':`<span class="no">exit</span> <span class="dim">(${miss.join('+')})</span>`;
@@ -3022,7 +3178,8 @@ function renderSurfaced(){
     if(!idx.length) return;
     const mps=idx.map(i=>b.model_ps[i]), edges=mps.map(mp=>mp-b.kalshi_p), n=mps.length;
     const mpLo=Math.min(...mps), mpHi=Math.max(...mps);
-    const mpUpHi=b.model_ps_up?Math.max(...idx.map(i=>b.model_ps_up[i])):null;  // +2°F magnitude sweep
+    const mpUpHi=b.model_ps_up?Math.max(...idx.map(i=>b.model_ps_up[i])):null;      // +1°F magnitude sweep
+    const mpDownHi=b.model_ps_down?Math.max(...idx.map(i=>b.model_ps_down[i])):null; // −1°F (below bins)
     const posFrac=edges.filter(e=>e>0).length/n, negFrac=edges.filter(e=>e<0).length/n;
     const posStrong=mps.filter((mp,i)=>mp>minP&&edges[i]>minE).length/n;
     const negStrong=mps.filter((mp,i)=>mp<(1-minP)&&edges[i]<-minE).length/n;
@@ -3041,7 +3198,7 @@ function renderSurfaced(){
       else dist='in';
     }
     c.bins.push({bin:binLabel(b),dist,side,lean:medEdge>0?'YES':'NO',kp:b.kalshi_p,
-      mpMed:med,mpLo,mpHi,mpUpHi,edge:medEdge,
+      mpMed:med,mpLo,mpHi,mpUpHi,mpDownHi,edge:medEdge,
       supSign:(medEdge>0?posFrac:negFrac),supStrong:(medEdge>0?posStrong:negStrong)});
   });
   const rows=Object.values(cities).map(c=>{
@@ -3089,10 +3246,13 @@ function renderSurfaced(){
       const sd=o.side?(o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>')
                      :`<span class="dim">${o.lean.toLowerCase()}?</span>`;      // grey lean
       let mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
-      // +2°F magnitude sweep: for a NO lean, red = shifted band breaches the c-band, so the
-      // auto-buy magnitude gate would BLOCK this bin even if it surfaces here
+      // ±1°F magnitude sweep: for a NO lean, red = shifted band breaches the c-band, so the
+      // auto-buy magnitude gate would BLOCK this bin even if it surfaces here.  The ↓ shift
+      // only gates BELOW bins (dist<0: bin under the predicted high).
       if(o.mpUpHi!=null)
-        mr+=` <span class="${o.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +2°F (auto-buy magnitude gate: must stay < c)">↑2° ${pct(o.mpUpHi)}</span>`;
+        mr+=` <span class="${o.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +1°F (auto-buy magnitude gate: must stay < c)">↑1° ${pct(o.mpUpHi)}</span>`;
+      if(o.mpDownHi!=null&&o.dist&&o.dist.startsWith('-'))
+        mr+=` <span class="${o.mpDownHi<cLo?'dim':'no'}" title="max model prob with the high −1°F (below-bin auto-buy gate: must stay < c)">↓1° ${pct(o.mpDownHi)}</span>`;
       const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
       const edgeCell=o.side?edge:`<span class="dim">${edge}</span>`;
       const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}${ttpCell}`:'';
@@ -3387,6 +3547,50 @@ async function refresh(userDriven, onlyIcao){
 initSurfControls(); initPosExitControls();
 refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 </script></body></html>"""
+
+# ── Auto-trade criteria panel (Current positions section) ───────────────────────────
+# Rendered from the live constants so the description can never drift from the code.
+CRITERIA_HTML = f"""
+<details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
+  <span class="dim">(entry &amp; exit rules, from the live constants)</span></summary>
+<div class="legend" style="margin-top:6px">
+<p><b>Entry (auto-buy — NO contracts only, ${AUTO_BUY_DOLLARS:.0f}/bin, checked every
+{AUTO_BUY_CHECK_SEC}s):</b> a bin qualifies only when <i>all</i> hold over its
+per-station peak sweep (ensemble peak ± sd):</p>
+<ul>
+  <li><b>Sign consistency</b> — edge (model − Kalshi) negative on ≥ {AUTO_BUY_P0:.0%} of sweep
+      points, and strong on ≥ {AUTO_BUY_P1:.0%} (NO-side model prob ≥ {AUTO_BUY_MINP:.0%}
+      with edge ≤ −{AUTO_BUY_MINE:.0%}).</li>
+  <li><b>c-band</b> — model band entirely below c = {AUTO_BUY_C:.0%} across the sweep.</li>
+  <li><b>±{AUTO_BUY_MAG_SWEEP_F}°F magnitude sweep</b> — the c-band must also hold with the high
+      shifted <b>+{AUTO_BUY_MAG_SWEEP_F}°F</b> (every bin: model under-prediction is the documented
+      loss mode) and, for bins <b>below</b> the predicted high (overshoot NOs), with the high
+      shifted <b>−{AUTO_BUY_MAG_SWEEP_F}°F</b> (over-prediction stalls the high in the bin).</li>
+  <li><b>Synth margin</b> — above-bin NOs only: band bottom ≥ {AUTO_BUY_SYNTH_MARGIN}°F above
+      synth_high = max(pred, obs-max + band); the official continuous high can beat our sampled
+      data by ~1°F.</li>
+  <li><b>Timing</b> — station local time within {AUTO_BUY_PEAK_LEAD_MIN} min of the ensemble peak;
+      <b>weather dry</b> (fresh present-weather reading classifies dry).</li>
+  <li><b>Execution</b> — NO fill (1 − yes bid) ≤ {AUTO_BUY_MAX_NO_PRICE*100:.0f}¢ and
+      worst-case net after fees ≥ {AUTO_BUY_MIN_NET*100:.0f}¢/contract.</li>
+</ul>
+<p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s, needs 2 consecutive trigger
+sweeps):</b> any one rule liquidates at market:</p>
+<ul>
+  <li><b>Band breach</b> — model-sweep band crosses c = {AUTO_EXIT_C:.0%} against the held side
+      (skipped, not triggered, when the station has no live ensemble).</li>
+  <li><b>Synth margin</b> — above-bin NOs: band bottom no longer ≥ {AUTO_EXIT_SYNTH_MARGIN}°F above
+      synth_high; relaxes to {AUTO_EXIT_SYNTH_MARGIN_POSTPEAK}°F once the ensemble peak has passed
+      <i>and</i> {AUTO_EXIT_DECLINE_N} consecutive non-rising obs (≤ {AUTO_EXIT_DECLINE_FRESH_S//60}
+      min fresh) confirm the decline.</li>
+  <li><b>Hard stop</b> — held-side price &lt; {AUTO_EXIT_PRICE_FLOOR:.0%} of entry (also the
+      fallback rule when data is stale/untrustworthy); price exits confirmed on an executable
+      quote before firing.</li>
+  <li><b>Take-profit</b> — held-side price ≥ {AUTO_EXIT_TAKE_PROFIT:.0%} exits unconditionally.</li>
+</ul>
+<p class="dim">Live order placement is {"<b>ARMED</b>" if AUTO_EXIT_ARMED else "in dry-run"} on this host.</p>
+</div></details>"""
+HTML = HTML.replace("__CRITERIA__", CRITERIA_HTML)
 
 
 @app.route("/")
