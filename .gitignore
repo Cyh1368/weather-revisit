@@ -26,8 +26,9 @@ __pycache__/
 venv/
 env/
 
-# editor / agent
-.claude/
+# editor / agent (skills ARE tracked — they are repo infrastructure)
+.claude/*
+!.claude/skills/
 .vscode/
 .idea/
 
