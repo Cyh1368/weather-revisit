@@ -1,3 +1,9 @@
+# DEPRECATED (2026-07) — do not follow these instructions
+
+> This file monitored the old settlement-lag bot (`weather_trader.py`), which is
+> **parked and not running**. The live system is `live_dashboard.py` +
+> `collector.py` on Lightsail — see `CLAUDE.md`. Kept for historical reference only.
+
 You are monitoring a live trading bot. Below is everything you need.
 
 ## What the bot is

@@ -1,5 +1,14 @@
 # weather-revisit — Kalshi weather settlement-lag trader
 
+> **Status (2026-07): the strategies described in this README are PARKED.**
+> The active system is the model-vs-market live dashboard — `live_dashboard.py`
+> (dashboard + MADIS/METAR collectors + auto-buy/auto-exit engines, port 8099)
+> with `collector.py` running on the Lightsail box and `forecast.py` as the
+> model. See [`CLAUDE.md`](CLAUDE.md) for the operational map (commands,
+> deployment, gotchas) and `FORECAST_MODEL.md` / `MONTE_CARLO_HIGH_DIST.md` for
+> the model. Everything below documents the earlier settlement-lag and arb
+> strategies, kept runnable for reference.
+
 An automated, **deterministic-edge** trader for Kalshi daily temperature markets
 (`KXHIGH<CITY>`, `KXLOWT<CITY>`), plus a live status dashboard.
 
@@ -19,7 +28,7 @@ for the full research, backtest, and findings.
 
 ## Components
 
-### Settlement-lag trader (Strategy 1)
+### Settlement-lag trader (Strategy 1 — parked)
 | File | Role |
 |---|---|
 | `weather_trader.py` | Live trader: poll real-time METAR → find guaranteed locks → buy 1 contract when net-of-fee > 0 |
@@ -31,7 +40,7 @@ for the full research, backtest, and findings.
 Generated at runtime (gitignored): `events.jsonl` (forensic log), `state.json` (snapshot),
 `trades.json` (trades + settlement P&L).
 
-### Cross-bucket arbitrage scanner (Strategy 2)
+### Cross-bucket arbitrage scanner (Strategy 2 — parked)
 | File | Role |
 |---|---|
 | `arb_scanner.py` | Scans all temp series every 10s for BUY_ALL / SELL_ALL arb; executes when net-after-fee > threshold |

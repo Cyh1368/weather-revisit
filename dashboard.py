@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Weather collector dashboard — port 8099
+Weather collector dashboard — LEGACY as a server; LIVE as a library.
+
+``live_dashboard.py`` is what actually serves port 8099 now (it imports this
+module for chart/SVG/table helpers). Running this file standalone still works
+but shows the old hourly-METAR view — don't develop against it.
 
 Re-engineered to be memory-cheap: the live view reads ONLY the collector's
 compact per-tick ``data/snapshot.json`` (a few hundred KB) plus the small,
