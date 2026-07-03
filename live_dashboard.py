@@ -126,7 +126,16 @@ AUTO_BUY_DANGER_F = 2.5           # buy-side danger zone: an ABOVE bin whose bot
                                   # under-prediction kills (CHI B93.5 bought at model_p=0.0 on a
                                   # day the bin hit).  Max loss avoided beats edge captured.
 AUTO_BUY_DANGER_MAG_F = 2         # the stricter magnitude shift required inside the danger zone
-AUTO_BUY_PEAK_LEAD_MIN = 180      # only fire once local time is within this many minutes of peak
+AUTO_BUY_PEAK_LEAD_MIN = 240      # only fire once local time is within this many minutes of peak.
+                                  # 180→240 (2026-07-03): a 4-day replay sweep (06-30..07-02) showed
+                                  # 180 fired only 2 trades (1W/1L); the whole gate had no empirical
+                                  # basis (drifted 150→180 undocumented).  300 opened 5 extra bin-edge
+                                  # NOs at 40% win — the model's most confident early calls (LA edge
+                                  # −0.66) losing on marine-layer-capped coastal days, the documented
+                                  # under-prediction mode.  240 is the middle ground: a modest earlier
+                                  # window (cheaper fills — Seattle 06-30 $0.69→$0.55) without reaching
+                                  # the 4h+ zone where the early losers clustered.  Revisit if the
+                                  # fixed synth-margin/mag-sweep cushions prove under-sized this far out.
 # Execution-quality gates.  The edge tests above run on kalshi_p, the YES MID — but a NO
 # buy fills at the NO ask (1 − yes_bid), which is worse than 1 − mid by half the spread,
 # and Kalshi charges a fee on top.  So a candidate must ALSO clear, at its executable
