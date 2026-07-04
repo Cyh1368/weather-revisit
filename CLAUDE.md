@@ -4,8 +4,8 @@ Model-vs-market trading on Kalshi daily-high temperature markets (`KXHIGH*`).
 The **live system** is `live_dashboard.py` (dashboard + data collectors + auto-buy/auto-exit
 engines) fed by `collector.py` on a Lightsail box. Two older strategies (settlement-lag
 `weather_trader.py`, arb `arb_scanner.py`) and everything `poly_*` are **parked — do not
-modify them unless explicitly asked**. The README's Strategy 1/2 sections describe the
-parked code, not the live system.
+modify them unless explicitly asked**. The README documents the live system's methodology
+(model, robustness screens, entry/exit engines); this file is the operational map.
 
 ## Commands
 
