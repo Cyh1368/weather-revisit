@@ -20,7 +20,7 @@ half is replaced.
 Persistence (the "data collection"):
   data/temp5min_<LSTdate>.csv   5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
 """
-import csv, os, json, time, datetime, threading, random, uuid
+import csv, os, json, time, datetime, threading, random, uuid, math
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -148,6 +148,23 @@ AUTO_BUY_MIN_NET = 0.02           # min worst-case $ profit per contract net of 
 AUTO_BUY_FEE_MAX = 0.0175         # fee upper bound (0.07·p·(1−p) maxes at p=0.5)
 # NO-only: the auto-buy engine never buys YES contracts (data-noise risk on the held side, and a
 # comparable NO contract is always available); only NO entries can qualify.
+# ── Guaranteed-win auto-buy (observation floor) ───────────────────────────────────────
+# Separate, model-free entry path.  Once the day's observed running high has passed ABOVE a
+# bin's entire range, the settled high (which can only be ≥ what we've already observed) can
+# never land in that bin, so a NO on it is a locked-in win — no forecast, edge, peak-lead,
+# dry-weather or synth gate needed (those all guard against the model being wrong; here there
+# is no model).  The impossible flag on the model-vs-market rows already encodes this, computed
+# from a hard floor = the strongest of {6h synoptic max, hourly-METAR running max, MADIS 5-min
+# running max}, each conservatively de-rated by its own measurement band (whole-°C MADIS reads
+# ~1 bin low; see _obs_high_floor + MADIS_HW_F/METAR_HW_F).  This automates the manual Dallas
+# bumps of 2026-07-03: an observation whose value already exceeds a bin ⇒ that bin's NO is free
+# money while the market still prices YES above zero.
+AUTO_BUY_GUARANTEED = True         # master switch for the guaranteed-win entry path
+AUTO_BUY_GUARANTEED_DOLLARS = 15.0 # $ notional bought per guaranteed bin (larger than the
+                                   # model-edge AUTO_BUY_DOLLARS: no model risk to size against)
+AUTO_BUY_GUARANTEED_MAX_COST = 0.90  # only buy while the NO still fills below this — above it the
+                                   # locked-in profit (1−cost) is too thin to bother, and it means
+                                   # the market already agrees the bin is dead (per user 2026-07-03)
 AUTO_EXIT_LOG = os.path.join(DATADIR, "auto_exit_log.jsonl")
 ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
                              # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
@@ -748,6 +765,33 @@ def _synth_high(pred, obs_max):
         cands.append(float(pred))
     if isinstance(obs_max, (int, float)):
         cands.append(float(obs_max) + MADIS_HW_F)
+    return max(cands) if cands else None
+
+
+def _obs_high_floor(madis_max, metar_max, six_f):
+    """Hard LOWER bound (whole °F) on the settled daily high that the raw observations
+    already GUARANTEE — the day has demonstrably reached these temperatures, so the high
+    cannot settle below them.  This is the mirror of _synth_high (its highest-plausible
+    upper bound): here we want the highest floor we can be certain of, to rule bins out.
+
+    Kalshi settles round-half-up on the NWS continuous high.  A confirmed reading of m from
+    a source with half-width band hw guarantees the true continuous temperature reached at
+    least m − hw, hence the settled high ≥ round-half-up(m − hw) = floor(m − hw + 0.5):
+      • MADIS 5-min is whole-°C (±MADIS_HW_F ≈ 0.5°C) and reads ~1 bin LOW — de-rate by the
+        band before flooring so a 30°C≈86°F reading (true 85.1-86.9°F) floors to 85, not 86.
+      • hourly METAR is genuinely whole-°F (±METAR_HW_F) — round to the reported whole °F,
+        which is itself the guaranteed floor (true ≥ m−0.5 ⇒ settled ≥ round-half-up(m)).
+      • the 6h synoptic max is the official confirmed max — used directly (existing behaviour).
+    Returns the strongest (max) floor across whichever sources reported, or None.  NB: a
+    single spurious high MADIS reading would set a too-high floor; the band de-rate is the
+    only cushion, so the guaranteed-buy path leans on the freshness gate in auto_buy_check."""
+    cands = []
+    if isinstance(madis_max, (int, float)):
+        cands.append(math.floor(madis_max - MADIS_HW_F + 0.5))
+    if isinstance(metar_max, (int, float)):
+        cands.append(round(metar_max))
+    if isinstance(six_f, (int, float)):
+        cands.append(six_f)
     return max(cands) if cands else None
 
 
@@ -1467,10 +1511,40 @@ def evaluate_buy_candidates(payload):
     return out
 
 
+def evaluate_guaranteed_buys(payload):
+    """Return [{ticker, side:'NO', ...}] for every bin the OBSERVATIONS have already ruled
+    out — the day's confirmed high has climbed above the bin's entire range, so the settled
+    high can't land in it and the NO is a locked-in win.  Reads the impossible flag on the
+    model-vs-market rows (driven by the intraday observation floor, see _obs_high_floor); no
+    edge/peak/dry/synth gate applies because there is no model uncertainty to guard against.
+    Only surfaces a bin while the NO still fills below AUTO_BUY_GUARANTEED_MAX_COST (above
+    that the locked-in profit is too thin) and a YES bid exists to sell into."""
+    out = []
+    for g in payload.get("model_markets", []):
+        for row in g.get("rows", []):
+            if not row.get("impossible"):
+                continue
+            ticker = row.get("ticker")
+            yb = row.get("yes_bid")                     # CENTS; NO fills at 1 − yes_bid/100
+            if not ticker or yb is None:
+                continue
+            no_cost = 1.0 - yb / 100.0
+            if no_cost >= AUTO_BUY_GUARANTEED_MAX_COST:
+                continue
+            out.append({"ticker": ticker, "side": "NO", "icao": g.get("icao"),
+                        "city": g.get("city", g.get("icao")),
+                        "bin": row.get("subtitle", ""), "guaranteed": True,
+                        "six_floor_f": g.get("six_floor_f"),
+                        "no_cost": round(no_cost, 4),
+                        "max_cost": AUTO_BUY_GUARANTEED_MAX_COST})
+    return out
+
+
 def auto_buy_check():
     """One entry-criteria sweep: buy AUTO_BUY_DOLLARS of every qualifying station-bin we do
     not already hold (and have not already auto-bought this process).  Shares the auto-exit
-    data-readiness gate and the AUTO_EXIT_ARMED marker (dry-run when not armed)."""
+    data-readiness gate and the AUTO_EXIT_ARMED marker (dry-run when not armed).  Runs the
+    model-free guaranteed-win path first (its own lighter freshness gate)."""
     if not AUTO_BUY_ENABLED:
         return
     try:
@@ -1480,17 +1554,44 @@ def auto_buy_check():
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_buy")] \
                               + [f"auto_buy: {e}"]
         return
-    # data-readiness gate: only act on the same complete picture the dashboard shows
-    n_ens = len(payload.get("ensemble", []))
     obs_age = payload.get("obs_age_sec")
-    if not (n_ens >= 15 and obs_age is not None and obs_age <= 900):
-        _auto_exit_log({"event": "buy_check_skip", "reason": "data not ready",
-                        "n_ensemble": n_ens, "obs_age_sec": obs_age})
-        return
     # No double-down: never place an order for a station-bin (ticker) we already hold — on
     # EITHER side — nor one we already auto-bought this process.  The ticker comes straight
     # from Kalshi on every position, so this set is the authoritative station-bin guard.
     held = {p.get("ticker") for p in payload.get("positions", []) if p.get("ticker")}
+
+    # Guaranteed-win path (model-free): fire FIRST and on a lighter gate.  It needs no
+    # ensemble — only that the observation that ruled the bin out is FRESH (a stale obs
+    # floor could rest on data that has since been corrected).  obs_age is the freshest MADIS
+    # ob across stations; reuse the same 15-min bound as the edge path's readiness gate.
+    if AUTO_BUY_GUARANTEED and obs_age is not None and obs_age <= 900:
+        gcands = evaluate_guaranteed_buys(payload)
+        _auto_exit_log({"event": "guaranteed_buy_check", "n_candidates": len(gcands),
+                        "candidates": [{"ticker": c["ticker"], "no_cost": c["no_cost"]}
+                                       for c in gcands]})
+        for c in gcands:
+            tk = c["ticker"]
+            if tk in held or tk in _auto_bought_tickers:
+                continue
+            _auto_exit_log({"event": "guaranteed_buy_signal", "ticker": tk, "city": c["city"],
+                            "bin": c["bin"], "side": c["side"], "no_cost": c["no_cost"],
+                            "six_floor_f": c.get("six_floor_f"),
+                            "dollars": AUTO_BUY_GUARANTEED_DOLLARS, "max_cost": c["max_cost"]})
+            try:
+                res = buy_contract(tk, c["side"], AUTO_BUY_GUARANTEED_DOLLARS,
+                                   max_cost=c["max_cost"])
+                _auto_exit_log({"event": "guaranteed_buy_result", "ticker": tk, "result": res})
+                _auto_bought_tickers.add(tk)
+            except Exception as ex:
+                _auto_exit_log({"event": "guaranteed_buy_exception", "ticker": tk,
+                                "error": str(ex)})
+
+    # data-readiness gate (edge path): only act on the same complete picture the dashboard shows
+    n_ens = len(payload.get("ensemble", []))
+    if not (n_ens >= 15 and obs_age is not None and obs_age <= 900):
+        _auto_exit_log({"event": "buy_check_skip", "reason": "data not ready",
+                        "n_ensemble": n_ens, "obs_age_sec": obs_age})
+        return
     candidates = evaluate_buy_candidates(payload)
     _auto_exit_log({"event": "buy_check", "n_candidates": len(candidates),
                     "candidates": [{"ticker": c["ticker"], "side": c["side"],
@@ -1719,8 +1820,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
     refresh_age = round(now_ts - last_madis) if last_madis else None
     prices_age = round(now_ts - last_prices) if last_prices else None
 
-    # 6-hour-max summary: newest group per station + today's high (the hard floor on
-    # the daily high, in whole °F).  six_floor_by_series feeds bin elimination.
+    # 6-hour-max summary: newest group per station + today's high (a hard floor on
+    # the daily high, in whole °F).  six_floor_by_series feeds bin elimination; below it
+    # is strengthened with the fresher intraday observation floor (5-min + hourly METAR).
     sixmax_table, six_floor_by_series = [], {}
     for ic in STATIONS:
         items = sorted(six_raw.get(ic, {}).items())
@@ -1740,6 +1842,26 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         })
     sixmax_table.sort(key=lambda x: x["icao"])
     six_age = round(now_ts - last_sixmax) if last_sixmax else None
+
+    # Strengthen each series' bin-elimination floor with the INTRADAY observation floor:
+    # the highest whole-°F daily high the raw obs already guarantee (max of the MADIS 5-min
+    # and hourly-METAR running maxima, each band-de-rated — see _obs_high_floor).  The 6h
+    # synoptic group updates only hourly on the METAR cadence, so on a fast-climbing day the
+    # 5-min max clears a bin's whole range well before the synoptic floor catches up; taking
+    # the max keeps the strongest floor.  This drives the impossible flag (UI strikeout +
+    # auto-exit rule 3 + the guaranteed-win auto-buy) off the freshest observation available.
+    for ic in STATIONS:
+        madis_max = max(raw[ic].values()) if raw.get(ic) else None
+        metar_vals = metar_raw.get(ic) or {}
+        metar_max = max(metar_vals.values()) if metar_vals else None
+        ser = dash.ICAO_TO_SERIES.get(ic)
+        if not ser:
+            continue
+        obs_floor = _obs_high_floor(madis_max, metar_max, None)  # 6h already merged above
+        if obs_floor is None:
+            continue
+        cur = six_floor_by_series.get(ser)
+        six_floor_by_series[ser] = obs_floor if cur is None else max(cur, obs_floor)
 
     # per-station 5-min series (sorted by time)
     merged = {}
@@ -3590,7 +3712,13 @@ CRITERIA_HTML = f"""
 <details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
   <span class="dim">(entry &amp; exit rules, from the live constants)</span></summary>
 <div class="legend" style="margin-top:6px">
-<p><b>Entry (auto-buy — NO contracts only, ${AUTO_BUY_DOLLARS:.0f}/bin, checked every
+<p><b>Guaranteed-win entry (${AUTO_BUY_GUARANTEED_DOLLARS:.0f}/bin, model-free):</b> if the
+day's confirmed observed high has already climbed above a bin's entire range (the bin is
+struck out as impossible — floor = strongest of the 6h-synoptic / hourly-METAR / MADIS 5-min
+running max, each band-de-rated), its NO is a locked-in win: buy it whenever the NO still
+fills below {AUTO_BUY_GUARANTEED_MAX_COST*100:.0f}¢, on fresh obs alone (no edge/peak/dry/synth
+gate).</p>
+<p><b>Model-edge entry (auto-buy — NO contracts only, ${AUTO_BUY_DOLLARS:.0f}/bin, checked every
 {AUTO_BUY_CHECK_SEC}s):</b> a bin qualifies only when <i>all</i> hold over its
 per-station peak sweep (ensemble peak ± sd):</p>
 <ul>
