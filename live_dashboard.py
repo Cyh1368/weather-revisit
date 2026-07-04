@@ -3733,13 +3733,20 @@ per-station peak sweep (ensemble peak ± sd):</p>
   <li><b>Synth margin</b> — above-bin NOs only: band bottom ≥ {AUTO_BUY_SYNTH_MARGIN}°F above
       synth_high = max(pred, obs-max + band); the official continuous high can beat our sampled
       data by ~1°F.</li>
+  <li><b>Danger-zone sweep</b> — an above-bin NO whose bottom sits within {AUTO_BUY_DANGER_F}°F of
+      synth_high must additionally survive the stricter <b>+{AUTO_BUY_DANGER_MAG_F}°F</b> sweep:
+      close-in NOs are the ones a 1°F under-prediction kills.</li>
   <li><b>Timing</b> — station local time within {AUTO_BUY_PEAK_LEAD_MIN} min of the ensemble peak;
       <b>weather dry</b> (fresh present-weather reading classifies dry).</li>
   <li><b>Execution</b> — NO fill (1 − yes bid) ≤ {AUTO_BUY_MAX_NO_PRICE*100:.0f}¢ and
       worst-case net after fees ≥ {AUTO_BUY_MIN_NET*100:.0f}¢/contract.</li>
 </ul>
-<p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s, needs 2 consecutive trigger
-sweeps):</b> any one rule liquidates at market:</p>
+<p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s):</b> any one rule liquidates at
+market. Most rules need <b>2 consecutive trigger sweeps</b>; the rules marked <i>immediate</i>
+fire on the first. A <b>physically-locked</b> position (post-peak, {AUTO_EXIT_DECLINE_N} obs
+confirm a decline, and the bin sits ≥ {AUTO_EXIT_PHYS_LOCK_F}°F above the observed day-max — the
+temperature would have to re-rise past its own peak) suppresses every model-based rule below;
+only the price rules (stop / take-profit) still apply.</p>
 <ul>
   <li><b>Band breach</b> — model-sweep band crosses c = {AUTO_EXIT_C:.0%} against the held side
       (skipped, not triggered, when the station has no live ensemble).</li>
@@ -3747,11 +3754,24 @@ sweeps):</b> any one rule liquidates at market:</p>
       synth_high; relaxes to {AUTO_EXIT_SYNTH_MARGIN_POSTPEAK}°F once the ensemble peak has passed
       <i>and</i> {AUTO_EXIT_DECLINE_N} consecutive non-rising obs (≤ {AUTO_EXIT_DECLINE_FRESH_S//60}
       min fresh) confirm the decline.</li>
-  <li><b>Hard stop</b> — held-side price &lt; {AUTO_EXIT_PRICE_FLOOR:.0%} of entry (also the
-      fallback rule when data is stale/untrustworthy); price exits confirmed on an executable
-      quote before firing.</li>
+  <li><b>Danger-zone +1°F sweep</b> <i>(immediate)</i> — above-bin NO whose bottom is within
+      {AUTO_EXIT_DANGER_F}°F of a still-rising synth_high while the +{AUTO_BUY_MAG_SWEEP_F}°F-shifted
+      band breaches c = {AUTO_EXIT_C:.0%}: the "we under-predicted by 1°F" loss mode.</li>
+  <li><b>Nervous take-profit</b> — the same +1°F sweep breach <i>outside</i> the danger zone while
+      the position is in profit (bid ≥ entry): sell into strength rather than ride a flagged risk
+      to settlement.</li>
+  <li><b>6h-max invalidates bin</b> <i>(immediate)</i> — the observation floor rules the held bin
+      impossible (a losing bin that can no longer settle in-the-money).</li>
+  <li><b>Risk-cap trim</b> <i>(immediate, partial)</i> — sweep risk is up, nothing fully exits, and
+      the cost basis (= max loss for a NO) exceeds ${AUTO_EXIT_MAX_RISK_DOLLARS:g}: shrink the
+      position back under the cap rather than liquidate it.</li>
+  <li><b>Hard stop</b> — held-side price &lt; {AUTO_EXIT_PRICE_FLOOR:.0%} of entry; price exits
+      confirmed on an executable quote before firing.</li>
   <li><b>Take-profit</b> — held-side price ≥ {AUTO_EXIT_TAKE_PROFIT:.0%} exits unconditionally.</li>
 </ul>
+<p class="dim">When the data is not trustworthy (ensemble missing or obs &gt; 15 min stale), the
+model-based rules are skipped and only the price-only fallback runs — take-profit and the hard
+stop — so a blind period can neither trap a loser nor miss a near-certain payout.</p>
 <p class="dim">Live order placement is {"<b>ARMED</b>" if AUTO_EXIT_ARMED else "in dry-run"} on this host.</p>
 </div></details>"""
 HTML = HTML.replace("__CRITERIA__", CRITERIA_HTML)
