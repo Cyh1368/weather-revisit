@@ -383,8 +383,11 @@ def _prune_stale(now=None):
             if not slots:
                 continue
             today = asos_temp.lst_date(ic, now)
-            stale = [ep for ep in slots
-                     if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) != today]
+            # sixmax reports are dated by their 6h coverage window (see _sixmax_lst_date);
+            # raw/metar are dated by the obs epoch itself.
+            dt = _sixmax_lst_date if key == "sixmax" else \
+                (lambda ic, ep: asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)))
+            stale = [ep for ep in slots if dt(ic, ep) != today]
             for ep in stale:
                 del slots[ep]
 
@@ -487,6 +490,21 @@ def persist_sixmax():
                ["ts_utc", "icao", "six_c", "six_f"], rows)
 
 
+# A 1xxxx group reports the max over the 6 hours PRECEDING its issuance epoch, so it must
+# be dated by the window it covers, not by when it was issued.  The early-morning synoptic
+# report (06Z ≈ 2am EDT) covers the prior EVENING — dating it by issuance leaked yesterday's
+# high into today's floor, flagging today's real settlement bin "impossible" and firing a
+# losing guaranteed-win NO buy (Boston 26JUL04: floor 94 at 8:38am, settled 91-92; PHIL
+# 26JUL05: floor 97 at 8:32am).  Count a report toward today's floor only if its whole 6h
+# window lies within today (window start = ep − 6h is still today's LST date).
+SIXMAX_WINDOW_SEC = 6 * 3600
+
+def _sixmax_lst_date(ic, ep):
+    """LST date of a 6h-max report's coverage-window START (ep − 6h), for the today-filter."""
+    return asos_temp.lst_date(
+        ic, datetime.datetime.fromtimestamp(ep - SIXMAX_WINDOW_SEC, UTC))
+
+
 def refresh_sixmax():
     """Fetch the METAR 6-hour-max (1xxxx) groups and keep the current-LST-day set
     per station.  These are settlement-grade continuous maxima (0.1°C) reported at
@@ -505,7 +523,7 @@ def refresh_sixmax():
         for ic in STATIONS:
             today = asos_temp.lst_date(ic, now)
             for ep, c in obs.get(ic, []):
-                if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) == today:
+                if _sixmax_lst_date(ic, ep) == today:
                     STATE["sixmax"][ic][ep] = c
         STATE["last_sixmax"] = time.time()
         STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("sixmax")]
@@ -530,8 +548,7 @@ def reload_sixmax_today():
                     c = float(r["six_c"])
                 except (ValueError, KeyError, TypeError):
                     continue
-                if asos_temp.lst_date(ic, datetime.datetime.fromtimestamp(ep, UTC)) \
-                        == asos_temp.lst_date(ic, now):
+                if _sixmax_lst_date(ic, ep) == asos_temp.lst_date(ic, now):
                     STATE["sixmax"][ic][ep] = c
 
 
