@@ -64,13 +64,57 @@ kept, and total P&L vs baseline for each value. A hypothesis that's "true" but
 whose gate doesn't improve P&L (or kills the tail winners) is not actionable —
 say so.
 
+## Step 4b — Sweep methodology (when tuning parameters)
+
+When the outcome is a set of tuned parameter values (not just a yes/no
+verdict), use this procedure regardless of what the parameters are:
+
+1. **Parameterize once.** Wrap the whole replay in one function
+   `bt(knob1=…, knob2=…) -> metrics` whose defaults are the CURRENT live
+   values. Pre-load and cache everything expensive (ticks, settlements,
+   auxiliary feeds) at module level so a sweep of 50 configs costs seconds.
+2. **Metrics, not a single number.** Return at least: entry count, winner
+   count, winners/day, distinct win-days, total P&L, and a **fragility
+   metric** — P&L with the top-K winners removed (K = however many trades
+   carry most of the profit; here K=2). A config that's only profitable
+   because of its luckiest trades must be visible as such.
+3. **One-at-a-time sweeps** around the baseline for every knob, wide enough to
+   see the metric turn DOWN on both sides. Three shapes to recognize:
+   - **plateau** — flat region: good; pick its middle (or the cheap edge),
+     never the endpoint of the tested range;
+   - **peak** — one best cell that degrades immediately on both sides:
+     overfit-prone, distrust it, prefer the nearest plateau even at lower P&L;
+   - **non-monotonic / step-wise** — jumps as individual trades enter/leave
+     the sample: the knob is under-determined by the data; flag it as the
+     likeliest to move on the next data batch.
+4. **Interaction grids.** After choosing a combined candidate, run 2-D grids
+   (each pair of the changed knobs) around it. Flat grid ⇒ knobs independent;
+   a ridge or corner ⇒ report the coupling and re-sweep along it.
+5. **Cliff check.** For any knob moved toward looser/earlier/wider, test one
+   more step in that direction. If the headline metric improves while the
+   fragility metric collapses, you are standing next to a cliff — keep the
+   chosen value and say so explicitly (with both numbers) in the why-comment.
+6. **An inactive constraint is a finding.** If a knob's sweep is perfectly
+   flat because it never binds, report it as inactive and leave it at a
+   conservative value as a seatbelt — don't delete it and don't tune it.
+7. **Result-stability, separately from knob-stability.** Report per-day (or
+   per-unit) P&L and a leave-one-day-out jackknife. Plateaus prove the config
+   isn't a knife-edge; they do NOT prove the headline P&L is the true
+   expectation — quote the fragility metric as the honest central estimate.
+8. **Distribution dump.** For the final config, print every position (entry
+   price, cost, P&L) plus a histogram, win rate, avg/median win and loss, and
+   ROI on total staked. The shape (capped losses, open right tail, two win
+   modes, …) is often more informative than the total.
+
 ## Step 5 — Verdict with honesty about sample size
 
 State: confirmed / refuted / inconclusive, the effect size, and the caveats
-that actually bite here: ~25 positions per 11-day backtest, 3 tail winners
-carry all the P&L (one filtered winner flips any conclusion), ensemble
-coverage starts 2026-06-30, and 88% of lotto entries losing is EXPECTED (judge
-on ≥1 month). Distinguish "the mechanism is real" from "the fix is proven".
+that actually bite here: ~25–40 positions per 11-day backtest, a handful of
+tail winners carry the P&L (one filtered winner flips any conclusion),
+ensemble coverage starts 2026-06-30, and most lotto entries losing is EXPECTED
+(judge on ≥1 month). Distinguish three claims and grade each separately:
+"the mechanism is real" (Step 3), "the fix improves the counterfactual"
+(Step 4), and "the tuned values are stable" (Step 4b).
 
 ## Step 6 — Propose solutions (when asked)
 
