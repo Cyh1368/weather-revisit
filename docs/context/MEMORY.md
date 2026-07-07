@@ -23,3 +23,6 @@
   temp at top of hour (≈ the :51 METAR, whole-°F), trades only the final ~60 min,
   currently near-zero liquidity. Research module lives in hourly-nyc/ (dry-run,
   dashboard :8110); daily system untouched.
+- 2026-07-07 — KNYC (Central Park) has NO public sub-hourly feed (absent from
+  MADIS HFMETAR, IEM 1-min, Synoptic HF); hourly-nyc uses KLGA/KJFK 5-min MADIS
+  proxies (trend only — level needs learned offset, logged in proxy_*.csv).
