@@ -14,7 +14,9 @@ import om_nyc
 import kalshi_hourly
 import model_hourly
 
-POLL_S = 120
+# 2026-07-07: 60s — official KNYC source is one METAR/hour (+SPECIs), so 60s
+# keeps us far fresher than settlement input while staying tiny vs AWC/Kalshi quotas.
+POLL_S = 60
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
 FIELDS = ["ts_utc", "event", "close_time", "ob_time", "ob_temp_f", "ob_kind",

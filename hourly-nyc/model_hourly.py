@@ -56,15 +56,7 @@ def p_above(t_hat, sigma, floor_strike):
     return 0.5 * math.erfc(z / math.sqrt(2.0))
 
 
-def evaluate(event=None):
-    """Full model-vs-market table for the next open event."""
-    ne = event or kalshi_hourly.next_event()
-    if ne is None:
-        return None
-    et, close, mkts = ne
-    nc = nowcast(close)
-    if nc is None:
-        return None
+def _rows_for(nc, mkts):
     rows = []
     for m in mkts:
         if m["floor_strike"] is None:
@@ -73,7 +65,81 @@ def evaluate(event=None):
         rows.append({**m, "model_p_yes": round(p, 3),
                      "edge_yes": None if m["yes_ask"] is None else round(p * 100 - m["yes_ask"], 1),
                      "edge_no": None if m["no_ask"] is None else round((1 - p) * 100 - m["no_ask"], 1)})
-    return {"event": et, "close": close, "nowcast": nc, "rows": rows}
+    return rows
+
+
+def evaluate(event=None):
+    """Model-vs-market table for the next open event (kept for CLI/collector)."""
+    ne = event or kalshi_hourly.next_event()
+    if ne is None:
+        return None
+    et, close, mkts = ne
+    nc = nowcast(close)
+    if nc is None:
+        return None
+    return {"event": et, "close": close, "nowcast": nc, "rows": _rows_for(nc, mkts)}
+
+
+# 2026-07-07: display-only opportunity bar — actionable quote (2..97c) and
+# model edge >= 5c after crossing the spread; mirrors "edge must clear wide
+# spreads" in README. Rendered live on the dashboard, never hard-coded there.
+OPP_MIN_EDGE_C = 5.0
+OPP_PRICE_LO, OPP_PRICE_HI = 2, 97
+
+
+def evaluate_all():
+    """Evaluate every open KXTEMPNYCH event (usually the current hour, plus the
+    next hour once it opens). One obs+curve fetch shared across events."""
+    events = kalshi_hourly.open_markets()
+    if not events:
+        return []
+    ob = obs_nyc.latest()
+    if ob is None:
+        return []
+    curve = om_nyc.fetch_curve()
+    out = []
+    for et, mkts in sorted(events.items(),
+                           key=lambda kv: min(m["close_time"] or "9999" for m in kv[1])):
+        close = min(m["close_time"] for m in mkts if m["close_time"])
+        nc = nowcast(close, ob=ob, curve=curve)
+        if nc is None:
+            continue
+        rows = _rows_for(nc, mkts)
+        opps = []
+        for r in rows:
+            for side, ask, edge in (("YES", r["yes_ask"], r["edge_yes"]),
+                                    ("NO", r["no_ask"], r["edge_no"])):
+                if (ask is not None and edge is not None
+                        and OPP_PRICE_LO <= ask <= OPP_PRICE_HI
+                        and edge >= OPP_MIN_EDGE_C):
+                    opps.append({"ticker": r["ticker"], "sub_title": r["sub_title"],
+                                 "side": side, "ask": ask, "edge": edge,
+                                 "model_p_yes": r["model_p_yes"]})
+        out.append({"event": et, "close": close, "nowcast": nc,
+                    "rows": rows, "opportunities": opps})
+    return out
+
+
+def prediction_curve(ob=None, curve=None, minutes=130, step=15):
+    """Model temperature trajectory from the last ob out ~2h:
+    [{t_iso, t_hat_f, sigma_f}] every `step` minutes."""
+    ob = ob or obs_nyc.latest()
+    if ob is None:
+        return []
+    curve = curve if curve is not None else om_nyc.fetch_curve()
+    t0 = _iso_to_epoch_min(ob["time_iso"])
+    f0 = om_nyc.value_at(curve, t0)
+    pts = []
+    for h in range(0, minutes + 1, step):
+        f = om_nyc.value_at(curve, t0 + h)
+        delta = (f - f0) if (f is not None and f0 is not None) else 0.0
+        pts.append({
+            "t_iso": dt.datetime.fromtimestamp((t0 + h) * 60, dt.timezone.utc)
+                       .isoformat(timespec="minutes").replace("+00:00", "Z"),
+            "t_hat_f": round(ob["temp_f"] + delta, 2),
+            "sigma_f": round(math.hypot(SIGMA_BASE, SIGMA_RATE * h), 2),
+        })
+    return pts
 
 
 if __name__ == "__main__":
