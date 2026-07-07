@@ -40,7 +40,7 @@ def build_payload():
         pass
     recent = []
     try:
-        recent = obs_nyc.fetch_recent(hours=4)[:8]
+        recent = obs_nyc.fetch_recent(hours=4)
     except Exception:
         pass
     now = dt.datetime.now(dt.timezone.utc)
@@ -88,25 +88,42 @@ th{color:#999} td:first-child,th:first-child{text-align:left}
 <div id=out>loading…</div>
 <script>
 function fmtAge(m){return m==null?'—':(m<1?'<1 min':m.toFixed(0)+' min')}
-function curveSvg(pts){
- if(!pts.length) return '';
- const W=940,H=180,P=40;
- const ts=pts.map((p,i)=>i), lo=Math.min(...pts.map(p=>p.t_hat_f-p.sigma_f))-0.5,
-       hi=Math.max(...pts.map(p=>p.t_hat_f+p.sigma_f))+0.5;
- const x=i=>P+(W-2*P)*i/(pts.length-1), y=v=>H-P-(H-2*P)*(v-lo)/(hi-lo);
- let band='M', up='', dn='';
- pts.forEach((p,i)=>{up+=(i?'L':'M')+x(i)+' '+y(p.t_hat_f+p.sigma_f)+' ';});
- for(let i=pts.length-1;i>=0;i--) dn+='L'+x(i)+' '+y(pts[i].t_hat_f-pts[i].sigma_f)+' ';
- let line=''; pts.forEach((p,i)=>{line+=(i?'L':'M')+x(i)+' '+y(p.t_hat_f)+' ';});
+function curveSvg(pts, obs){
+ if(!pts.length && !(obs||[]).length) return '';
+ const W=940,H=230,P=44;
+ const cp=(pts||[]).map(p=>({t:Date.parse(p.t_iso), v:p.t_hat_f, s:p.sigma_f}));
+ const op=(obs||[]).map(o=>({t:Date.parse(o.time_iso), v:o.temp_f, k:o.kind})).filter(o=>!isNaN(o.t));
+ const t0=Math.min(...cp.map(p=>p.t), ...op.map(p=>p.t)),
+       t1=Math.max(...cp.map(p=>p.t), ...op.map(p=>p.t));
+ const vs=[...cp.map(p=>p.v-p.s), ...cp.map(p=>p.v+p.s), ...op.map(p=>p.v)];
+ const lo=Math.min(...vs)-0.6, hi=Math.max(...vs)+0.6;
+ const x=t=>P+(W-2*P)*(t-t0)/(t1-t0||1), y=v=>H-P-(H-2*P)*(v-lo)/(hi-lo);
  let ticks='';
  for(let v=Math.ceil(lo);v<=hi;v++){
   ticks+=`<line x1="${P}" x2="${W-P}" y1="${y(v)}" y2="${y(v)}" stroke="#2a2a2a"/>
           <text x="${P-6}" y="${y(v)+4}" fill="#888" font-size="10" text-anchor="end">${v}°</text>`;}
- let labels='';
- pts.forEach((p,i)=>{ if(i%2==0) labels+=`<text x="${x(i)}" y="${H-P+14}" fill="#888" font-size="10" text-anchor="middle">${p.t_iso.slice(11,16)}</text>`;});
- return `<svg width="${W}" height="${H}">${ticks}
+ // hourly time gridlines
+ for(let t=Math.ceil(t0/3600000)*3600000; t<=t1; t+=3600000){
+  const d=new Date(t);
+  ticks+=`<line x1="${x(t)}" x2="${x(t)}" y1="${P-14}" y2="${H-P}" stroke="#252525"/>
+    <text x="${x(t)}" y="${H-P+14}" fill="#888" font-size="10" text-anchor="middle">${String(d.getUTCHours()).padStart(2,'0')}:00Z</text>`;}
+ // "now" marker
+ const now=Date.now();
+ let nowline = (now>=t0&&now<=t1)?`<line x1="${x(now)}" x2="${x(now)}" y1="${P-14}" y2="${H-P}" stroke="#ca4" stroke-dasharray="3 3"/><text x="${x(now)+3}" y="${P-4}" fill="#ca4" font-size="10">now</text>`:'';
+ let up='', dn='', line='';
+ cp.forEach((p,i)=>{up+=(i?'L':'M')+x(p.t)+' '+y(p.v+p.s)+' '; line+=(i?'L':'M')+x(p.t)+' '+y(p.v)+' ';});
+ for(let i=cp.length-1;i>=0;i--) dn+='L'+x(cp[i].t)+' '+y(cp[i].v-cp[i].s)+' ';
+ // observation scatter: METAR = filled circle, SPECI/NWS = hollow
+ let dots='';
+ op.forEach(o=>{
+  const filled = o.k==='METAR';
+  dots+=`<circle cx="${x(o.t)}" cy="${y(o.v)}" r="4" fill="${filled?'#7ab8ff':'none'}" stroke="#7ab8ff" stroke-width="1.5"><title>${new Date(o.t).toISOString().slice(11,16)}Z ${o.v.toFixed(1)}°F ${o.k}</title></circle>`;});
+ const legend=`<circle cx="${W-250}" cy="16" r="4" fill="#7ab8ff"/><text x="${W-242}" y="20" fill="#888" font-size="10">METAR ob</text>
+   <circle cx="${W-175}" cy="16" r="4" fill="none" stroke="#7ab8ff" stroke-width="1.5"/><text x="${W-167}" y="20" fill="#888" font-size="10">SPECI</text>
+   <line x1="${W-115}" x2="${W-95}" y1="16" y2="16" stroke="#6c6" stroke-width="2"/><text x="${W-90}" y="20" fill="#888" font-size="10">model T̂ ± σ</text>`;
+ return `<svg width="${W}" height="${H}">${ticks}${nowline}
    <path d="${up}${dn}Z" fill="#274427" opacity="0.55"/>
-   <path d="${line}" fill="none" stroke="#6c6" stroke-width="2"/>${labels}</svg>`;
+   <path d="${line}" fill="none" stroke="#6c6" stroke-width="2"/>${dots}${legend}</svg>`;
 }
 async function load(){
  const r = await fetch('/api/state'); const d = await r.json();
@@ -116,7 +133,8 @@ async function load(){
  h += `<p>Last KNYC ob: ${d.ob?`<b>${d.ob.temp_f.toFixed(1)}°F</b> at ${d.ob.time_iso} (${d.ob.kind})`:'<span class=bad>NONE</span>'}
    · age <span class="${stale?'bad':'pos'}">${fmtAge(d.ob_age_min)}</span>${stale?' <span class=bad>STALE (>'+d.ob_stale_min+' min)</span>':''}
    · dashboard refresh ${d.refresh_s}s (official source: 1 METAR/h + SPECIs — we poll ~120× more often)</p>`;
- h += '<h2>Prediction curve — next ~2 h (T̂ ± σ, UTC)</h2>' + curveSvg(d.pred_curve||[]);
+ h += '<h2>Observations + prediction — past 4 h obs, next ~2 h model (UTC)</h2>' + curveSvg(d.pred_curve||[], d.recent_obs||[]);
+ h += '<p class=muted>The model curve re-anchors to the newest observation (incl. SPECIs) on every refresh.</p>';
  const allOpps = (d.events||[]).flatMap(ev=>ev.opportunities.map(o=>({...o,event:ev.event,close:ev.close})));
  h += `<h2>Opportunities (edge ≥ ${d.opp_min_edge_c}¢ at the ask, price ${d.opp_price_lo}–${d.opp_price_hi}¢)</h2>`;
  if(!allOpps.length) h += '<p class=muted>None right now.</p>';
@@ -137,7 +155,7 @@ async function load(){
   h += '</table>';
  }
  h += '<h2>Recent KNYC obs</h2><table><tr><th>time</th><th>°F</th><th>kind</th></tr>';
- for(const o of d.recent_obs) h += `<tr><td>${o.time_iso}</td><td>${o.temp_f.toFixed(1)}</td><td class=muted>${o.kind}</td></tr>`;
+ for(const o of (d.recent_obs||[]).slice(0,10)) h += `<tr><td>${o.time_iso}</td><td>${o.temp_f.toFixed(1)}</td><td class=muted>${o.kind}</td></tr>`;
  h += `</table><p class=muted>generated ${d.generated_utc} · σ base ${d.sigma_base}°F, rate ${d.sigma_rate}°F/min</p>`;
  document.getElementById('out').innerHTML = h;
 }
