@@ -43,3 +43,13 @@ Read this before proposing architectural or strategy changes.
   mornings); 11–18 local = +$1155 vs +$1029, best leave-two-winners-out (−$62),
   9 winners over 3 win-days. 09–18 local (+$1471) rejected: rests on thinnest
   early-morning obs. Status: active.
+
+- 2026-07-07 — Lotto-tail retune for more winners (target 1–2/day): added the
+  ensemble-in-bin gate (ensemble-mean daily high must sit ≥1°F inside the bought bin;
+  root cause: every backtest loser was the model calling the peak early while the
+  ensemble said more rise was coming, and settlement landed on the ensemble each time).
+  With the gate protecting: PMIN 0.85→0.80 (flat plateau 0.75–0.85), MAX_PRICE
+  0.30→0.60 (winners/pnl plateau 0.55–0.80), window start 11:00→10:00 local (09:00
+  rejected — minus-top-2 collapses). Backtest: 37 pos/11d, 11 winners (1.0/day),
+  6 win-days, +$1529, minus-top-2-winners +$285 (vs live baseline +$634 / −$67).
+  MIN_EDGE 0.25 kept (inactive, flat 0.10–0.40). Missing ensemble = pass.

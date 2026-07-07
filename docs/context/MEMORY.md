@@ -32,3 +32,8 @@
 - 2026-07-07 — Lotto-tail leg P&L shape: ~88% of entries lose the full stake;
   3 tail winners carried the +$1029 backtest. A dry week of −$5×~2/day bleed is
   EXPECTED, not a bug — judge the leg on ≥1 month, not days.
+- 2026-07-07 — Lotto-tail win/loss anatomy (25 backtest entries): every loser saw the
+  actual high rise +5..+18°F past entry through the bin cap, exactly to the ensemble;
+  winners were days where the ensemble ALSO sat ≥~2°F inside the bought bin (or the bin
+  was already locked by day_max). Ensemble-vs-bin-boundary margin at entry is the
+  discriminator; a 0.5–1.5°F ensemble gate lifts the backtest +$1029→+$1166 (n=3 winners).

@@ -123,20 +123,39 @@ AUTO_BUY_DOLLARS = 0.50           # $ stake per qualifying market/day (2026-07-0
                                   # $25; $5 at launch → $1 → $0.50 the same day per user — trial
                                   # size while the new leg proves out live.  88% of these
                                   # trades lose the full stake by design, the rare tail pays)
-AUTO_BUY_TAIL_PMIN = 0.85         # worst-case model P(YES) over the peak sweep AND the ±1°F
-                                  # magnitude shifts must stay ≥ this.  Backtest knee: 0.85 with
-                                  # the robustness sweep was the best cell of the 2026-07-06 grid
-AUTO_BUY_TAIL_MAX_PRICE = 0.30    # max YES ask — only lottery-priced entries have the convex
-                                  # payoff that funds the leg (win ≥ +70¢ vs lose ≤ −30¢)
-AUTO_BUY_TAIL_MIN_EDGE = 0.25     # worst-case P(YES) − ask ≥ this: never pay near fair value
-AUTO_BUY_TAIL_LOCAL_MIN = (660, 1080)  # entry window, STATION-LOCAL minutes [11:00, 18:00).
+AUTO_BUY_TAIL_PMIN = 0.80         # worst-case model P(YES) over the peak sweep AND the ±1°F
+                                  # magnitude shifts must stay ≥ this.  2026-07-07 re-sweep with
+                                  # the ensemble-in-bin gate: flat plateau 0.75–0.85 (same
+                                  # winners, pnl within $40 of the peak) — 0.80 is the plateau
+                                  # middle; the launch 0.85 sat on the plateau edge
+AUTO_BUY_TAIL_MAX_PRICE = 0.60    # max YES ask.  2026-07-07 sweep WITH the ensemble gate:
+                                  # winners/pnl rise to 0.55–0.60 then go flat to 0.80
+                                  # (0.30→0.60: 7→11 winners, +$1416→+$1529, minus-top-2
+                                  # +$172→+$285) — the gate qualifies mid-priced bins the
+                                  # ensemble supports, not just lottery tails.  0.60 = plateau
+                                  # start.  Launch value 0.30 (pure-lottery leg, pre-gate)
+AUTO_BUY_TAIL_MIN_EDGE = 0.25     # worst-case P(YES) − ask ≥ this: never pay near fair value.
+                                  # Inactive at the 2026-07-07 optimum (flat 0.10–0.40) — kept
+                                  # as a guard so a mid-priced ask still needs real model edge
+AUTO_BUY_TAIL_LOCAL_MIN = (600, 1080)  # entry window, STATION-LOCAL minutes [10:00, 18:00).
                                   # 2026-07-07 window sweep (11d): replaces the launch 18-23 UTC
                                   # gate — a fixed UTC window cut west-coast mornings while the
-                                  # winners fill cheaper on the late-morning rise (Seattle tail
-                                  # +$846→+$1155 entered earlier).  Local 11-18: +$1155 vs
-                                  # +$1029, best leave-two-winners-out (−$62 vs −$178), 9
-                                  # winners/3 win-days vs 3/2.  09-18 added +$316 more but rests
-                                  # on the model's thinnest early-morning obs — not taken.
+                                  # winners fill cheaper on the late-morning rise.  Same-day
+                                  # re-sweep with the ensemble gate moved the start 11:00→10:00
+                                  # (+$1416 vs +$840, minus-top-2 +$172 vs +$138): the gate
+                                  # guards the thin-early-obs failure that had pinned the start
+                                  # at 11:00.  09:00 adds headline pnl but its minus-top-2
+                                  # collapses to +$131 — still not taken.
+AUTO_BUY_TAIL_ENS_MARGIN_F = 1.0  # ensemble-in-bin gate (2026-07-07): the ensemble-mean daily
+                                  # high (max of the mean curve over the station's local day)
+                                  # must sit INSIDE the bought bin by ≥ this many °F (≤ cap−m /
+                                  # ≥ floor+m).  Root finding: every backtest loser was the
+                                  # model calling the peak while the ensemble said more rise
+                                  # was coming — settlement landed on the ensemble every time;
+                                  # winners had the ensemble ≥~2°F inside the bin.  Sweep: flat
+                                  # 0.5–1.5, degrades at 2.0 (starts killing winners).  Missing
+                                  # ensemble = PASS (blocking starved entries in quota gaps:
+                                  # 37→5 positions and it dropped the +$846 Seattle tail)
 AUTO_BUY_MAG_SWEEP_F = 1          # ±°F magnitude shift evaluated alongside the peak-time sweep
                                   # (model_ps_up/model_ps_down in the payload).  The tail gate
                                   # takes the MIN P(YES) across unshifted/up/down — the model's
@@ -752,6 +771,27 @@ def _exit_sweep_window(ens_entry):
     lo = max(SURF_GRID_LO_MIN, min(SURF_GRID_HI_MIN, p - hw))
     hi = max(SURF_GRID_LO_MIN, min(SURF_GRID_HI_MIN, p + hw))
     return (min(lo, hi), max(lo, hi))
+
+
+def _ens_day_high(ens_entry, icao, now_ts=None):
+    """Ensemble-mean daily high for the station's CURRENT local calendar day: max of the
+    ensemble mean curve over local hours 06–23.  This is the exact statistic the
+    2026-07-07 ensemble-in-bin gate was backtested on (max-of-mean-curve, NOT
+    peak_temp_mean which is the mean of member maxima and runs ~1°F hotter).
+    Returns None when the entry/curve is missing — callers treat that as gate-pass."""
+    curve = (ens_entry or {}).get("curve")
+    if not curve:
+        return None
+    if now_ts is None:
+        now_ts = time.time()
+    off_s = asos_temp.ICAO_TO_LST_OFFSET.get(icao, 0) * 3600
+    today = datetime.datetime.fromtimestamp(now_ts + off_s, UTC).strftime("%Y-%m-%d")
+    vals = []
+    for t, v in curve:
+        lt = datetime.datetime.fromtimestamp(t + off_s, UTC)
+        if lt.strftime("%Y-%m-%d") == today and 6 <= lt.hour <= 23:
+            vals.append(v)
+    return max(vals) if vals else None
 
 
 def _bin_bounds(floor, cap):
@@ -1432,7 +1472,12 @@ def evaluate_buy_candidates(payload):
                       the leg's P&L is carried by rare large payoffs, so only lottery-
                       priced entries qualify)
       - min edge      worst-case P(YES) − ask ≥ AUTO_BUY_TAIL_MIN_EDGE
-      - time window   station-local minutes in [AUTO_BUY_TAIL_LOCAL_MIN) — 11:00-17:59
+      - ensemble bin  the ensemble-mean daily high (_ens_day_high) sits inside the bin
+                      by ≥ AUTO_BUY_TAIL_ENS_MARGIN_F °F — never bet against ensemble
+                      consensus (2026-07-07: every backtest loser was the model calling
+                      the peak while the ensemble said more rise was coming).  Entry
+                      with no curve passes; ensemble-less stations were already skipped.
+      - time window   station-local minutes in [AUTO_BUY_TAIL_LOCAL_MIN) — 10:00-17:59
                       local: the late-morning rise fills eventual winners cheaper, and a
                       per-station gate treats coasts consistently (2026-07-07 sweep)
     No dry-weather / synth / peak-lead gate: those guarded the NO leg's loss mode (model
@@ -1475,6 +1520,19 @@ def evaluate_buy_candidates(payload):
             continue
         if p_worst - yes_cost < AUTO_BUY_TAIL_MIN_EDGE:
             continue
+        # Ensemble-in-bin gate (2026-07-07): never bet against ensemble consensus.  The
+        # ensemble-mean daily high must sit inside the bin by AUTO_BUY_TAIL_ENS_MARGIN_F.
+        # Every backtest loser was the model calling the peak early while the ensemble
+        # said more rise was coming (settlement landed on the ensemble each time); the
+        # winners are bins the ensemble itself supported.  No curve -> gate passes (the
+        # ens_entry-is-None case above already blocked truly ensemble-less stations).
+        eh = _ens_day_high(ens_entry, b.get("icao"))
+        if eh is not None:
+            cap, flo = b.get("cap"), b.get("floor")
+            if cap is not None and eh > float(cap) - AUTO_BUY_TAIL_ENS_MARGIN_F:
+                continue
+            if flo is not None and eh < float(flo) + AUTO_BUY_TAIL_ENS_MARGIN_F:
+                continue
         out.append({"ticker": ticker, "side": "YES", "icao": b.get("icao"),
                     "city": b.get("city", b.get("icao")), "bin": b.get("subtitle", ""),
                     "kalshi_p": b.get("kalshi_p"), "p_worst": round(p_worst, 4),
@@ -3710,10 +3768,16 @@ at every threshold). A contract qualifies only when <i>all</i> hold:</p>
       the ±{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts — the confidence must survive the peak
       landing anywhere in the window and the high running {AUTO_BUY_MAG_SWEEP_F}°F off the
       model either way.</li>
-  <li><b>Lottery price</b> — YES ask ≤ {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢ (convexity gate:
-      win pays ≥ {(1-AUTO_BUY_TAIL_MAX_PRICE)*100:.0f}¢, loss costs ≤
-      {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢).</li>
+  <li><b>Price cap</b> — YES ask ≤ {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢ (win pays ≥
+      {(1-AUTO_BUY_TAIL_MAX_PRICE)*100:.0f}¢, loss costs ≤
+      {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢; widened from the launch 30¢ lottery cap on the
+      2026-07-07 ensemble-gate re-sweep — flat plateau 55–80¢).</li>
   <li><b>Min edge</b> — worst-case P(YES) − ask ≥ {AUTO_BUY_TAIL_MIN_EDGE:.0%}.</li>
+  <li><b>Ensemble agrees</b> — the ensemble-mean daily high sits <i>inside</i> the bin by
+      ≥ {AUTO_BUY_TAIL_ENS_MARGIN_F:g}°F (≤ cap−{AUTO_BUY_TAIL_ENS_MARGIN_F:g} /
+      ≥ floor+{AUTO_BUY_TAIL_ENS_MARGIN_F:g}): never bet against ensemble consensus — every
+      backtest loser was the model calling the peak early while the ensemble said more rise
+      was coming, and settlement landed on the ensemble each time (2026-07-07).</li>
   <li><b>Time window</b> — {AUTO_BUY_TAIL_LOCAL_MIN[0]//60}:00–{AUTO_BUY_TAIL_LOCAL_MIN[1]//60 - 1}:59
       <b>station-local</b> (entering on the late-morning rise fills eventual winners cheaper;
       a per-station gate treats coasts consistently — 2026-07-07 window sweep).</li>
