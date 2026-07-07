@@ -1,0 +1,29 @@
+# Decision log
+
+Append-only. Format: date — decision — why — status.
+Read this before proposing architectural or strategy changes.
+
+- 2026-06 — **NO-only auto-buy engine** — a NO's loss mode is bounded and
+  observable intraday; YES adds data-noise risk for no extra edge. Status: active.
+- 2026-06 — **Treat observations as bands, not points** (`MADIS_HW_F`,
+  `METAR_HW_F`, synth-margin bars) — MADIS is whole-°C, METAR whole-°F, and NWS
+  settles on the continuous max (`QUANTIZATION_FINDINGS.md`). Status: active.
+- 2026-06 — **Per-host arm marker `data/AUTO_EXIT_ARMED`** instead of env-only —
+  persistent arming across restarts; only Lightsail is armed. Status: active.
+- 2026-06-26 — **Rolling-5-min ASOS pipeline** (`asos_temp.py`) to match Kalshi
+  settlement — hourly sampling proven 1°F low (Seattle). Status: built; not yet in
+  live `collector.py`.
+- 2026-06-29 — **Post-loss hardening**: synth margin 1.5→2.5°F, +2°F magnitude
+  sweep gate, peak-aware exit bars, signal-armed stops — model fired
+  `peak_reached` early and under-predicted highs (`TRADE_REVIEW_2026-06-29.md`).
+  Status: active.
+- 2026-07 — **6h-max floor by coverage window** (`sixmax`) — issuance-based floor
+  leaked early-AM values. Status: active.
+- 2026-07-06 — **Low-frequency lotto-tail direction**: prefer rare big wins on
+  cheap "or below" tails over scalps (`backtest_lowfreq.py`,
+  `STRATEGY_REVIEW_2026-07-06.md`). Status: research, not live.
+- 2026-07-06 — **Rationalized E/X ruleset approved but deferred** — signal-armed
+  stop to replace exit rules 2/6/7/4; implement only when asked. Status: deferred.
+- 2026-07-07 — **Context reorg**: lean CLAUDE.md + `docs/context/` + skills;
+  historical docs (`WEATHER.md`, `POLYMARKET_STRATEGY.md`,
+  `monitor_instructions.md`) moved to `docs/archive/`. Status: active.
