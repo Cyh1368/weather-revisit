@@ -119,8 +119,8 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
 AUTO_BUY_ENABLED = True
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
-AUTO_BUY_DOLLARS = 1.0            # $ stake per qualifying market/day (2026-07-07: backtest ran
-                                  # $25; $5 at launch, cut to $1 the same day per user — trial
+AUTO_BUY_DOLLARS = 0.50           # $ stake per qualifying market/day (2026-07-07: backtest ran
+                                  # $25; $5 at launch → $1 → $0.50 the same day per user — trial
                                   # size while the new leg proves out live.  88% of these
                                   # trades lose the full stake by design, the rare tail pays)
 AUTO_BUY_TAIL_PMIN = 0.85         # worst-case model P(YES) over the peak sweep AND the ±1°F
@@ -3699,7 +3699,7 @@ struck out as impossible — floor = strongest of the 6h-synoptic / hourly-METAR
 running max, each band-de-rated), its NO is a locked-in win: buy it whenever the NO still
 fills below {AUTO_BUY_GUARANTEED_MAX_COST*100:.0f}¢, on fresh obs alone (no edge/peak/dry/synth
 gate).</p>
-<p><b>Lotto-tail entry (auto-buy — YES contracts only, ${AUTO_BUY_DOLLARS:.0f}/market, checked
+<p><b>Lotto-tail entry (auto-buy — YES contracts only, ${AUTO_BUY_DOLLARS:g}/market, checked
 every {AUTO_BUY_CHECK_SEC}s):</b> buy cheap convex YES whose model confidence survives every
 robustness stress, and <b>hold to settlement</b> (no stop — the leg's P&amp;L is carried by rare
 large payoffs; 2026-07-07 redesign replacing the model-edge NO leg, which backtested at −6% ROI
