@@ -26,3 +26,9 @@
 - 2026-07-07 — KNYC (Central Park) has NO public sub-hourly feed (absent from
   MADIS HFMETAR, IEM 1-min, Synoptic HF); hourly-nyc uses KLGA/KJFK 5-min MADIS
   proxies (trend only — level needs learned offset, logged in proxy_*.csv).
+- 2026-07-07 — `signals_*.csv` `p_model` is the collector's calibrated
+  P(will lock), NOT forecast.py's P(bin wins) — never backtest model-vs-market
+  edges from it; rebuild model probs from `forecasts_*.csv` (bin_prob) instead.
+- 2026-07-07 — Lotto-tail leg P&L shape: ~88% of entries lose the full stake;
+  3 tail winners carried the +$1029 backtest. A dry week of −$5×~2/day bleed is
+  EXPECTED, not a bug — judge the leg on ≥1 month, not days.

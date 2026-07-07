@@ -104,62 +104,37 @@ AUTO_EXIT_PRICE_FLOOR = 0.20      # "price < 20% of entry" catastrophic stop —
 AUTO_EXIT_TAKE_PROFIT = 0.96      # take-profit: exit unconditionally when held-side price ≥ this
 AUTO_EXIT_MAX_FAK = 40            # safety cap on consecutive FAK orders per liquidation
 AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
-# ── Automatic entry (auto-buy) ────────────────────────────────────────────────────────
-# Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any station-bin that satisfies the
-# entry gates below AND whose station local time is past AUTO_BUY_PEAK_LEAD_MIN before the
-# ensemble predicted peak.  Live order placement shares the AUTO_EXIT_ARMED marker (dry-run
-# otherwise).
+# ── Automatic entry (auto-buy): lotto-tail YES leg ─────────────────────────────────────
+# 2026-07-07 STRUCTURAL REDESIGN: the model-edge NO leg was DELETED.  An 11-day corrected
+# backtest (Jun-26..Jul-06, entries rebuilt from forecasts_+prices_ history) showed it lost
+# at EVERY min-edge threshold (−6% ROI at the live 0.30; worse both looser and tighter),
+# that trailing stops made it worse (−$168 vs −$78 hold: 259/264 stopped on book noise),
+# and that no gate combination (bias shift, distance-from-forecast, market-confidence cap)
+# pushed it past breakeven — the mid-priced bins are efficiently priced against us, and the
+# losers concentrate in the settlement bin the model systematically under-reads (~1 bin;
+# see MADIS/METAR quantization + peak_reached notes).  Replaced with the lotto-tail YES
+# ruleset backtested at +$1029/11d (backtest_lowfreq.py, 25 trades, 3 tail winners carry
+# it; STRATEGY_REVIEW_2026-07-06.md): cheap convex YES whose WORST-CASE model prob stays
+# high.  Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any qualifying contract.
+# Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
 AUTO_BUY_ENABLED = True
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
-AUTO_BUY_DOLLARS = 5.0            # $ notional bought per qualifying bin (2026-07-07: raised
-                                  # from the $3 trial size after the first armed week)
-AUTO_BUY_MINE = 0.30              # min |median edge| over the peak sweep (kalshi_p − model_p
-                                  # for a NO).  2026-07-07: replaces the old P0/P1/MINP trio —
-                                  # with the c-band at AUTO_BUY_C and the fee gate, sign
-                                  # consistency was automatically 1.0 and the strong-frac gate
-                                  # reduced to a soft price ceiling; one number, same intent.
-AUTO_BUY_C = 0.10                 # band must sit ENTIRELY past this (NO: mpHi<c)
-AUTO_BUY_SYNTH_MARGIN = 2.5       # above-bin entry: band bottom must sit ≥ this °F above synth_high.
-                                  # 2.5 not 1.5: the official continuous high can exceed our sampled
-                                  # data by ~1°F AND a 1°F-margin NO is inside our own measurement
-                                  # noise (2026-06-29 review: every loser/knife-edge was ≤1°F clear)
-AUTO_BUY_MAG_SWEEP_F = 1          # magnitude sweep: the c-band gate must ALSO hold with the whole
-                                  # high distribution shifted +this °F (model under-predicting the
-                                  # remaining afternoon rise is the documented loss mode — peak
-                                  # *time* robustness alone doesn't catch a peak *magnitude* miss).
-                                  # 2→1 (2026-07-02): 2°F on top of the 2.5°F synth margin proved
-                                  # too strict in practice.  The same shift is also applied DOWN
-                                  # (model_ps_down) for BELOW bins, where the loss mode is the
-                                  # mirror image: the model OVER-predicting the high so it stalls
-                                  # in the bin (band-calibration study: settled high lands below
-                                  # the band bottom ~9-12% of rows at 3-6h lead, correlated across
-                                  # stations on weather-capped days like 2026-07-01).
-# (2026-07-07: the old AUTO_BUY_DANGER_F/AUTO_BUY_DANGER_MAG_F danger-zone entry sweep was
-# deleted as dead code — DANGER_F equalled AUTO_BUY_SYNTH_MARGIN, so any bin in the danger
-# zone already failed the synth gate and the stricter-sweep branch was unreachable.  The
-# synth margin IS the close-in-NO exclusion: CHI B93.5's loss family stays excluded.)
-AUTO_BUY_PEAK_LEAD_MIN = 240      # only fire once local time is within this many minutes of peak.
-                                  # 180→240 (2026-07-03): a 4-day replay sweep (06-30..07-02) showed
-                                  # 180 fired only 2 trades (1W/1L); the whole gate had no empirical
-                                  # basis (drifted 150→180 undocumented).  300 opened 5 extra bin-edge
-                                  # NOs at 40% win — the model's most confident early calls (LA edge
-                                  # −0.66) losing on marine-layer-capped coastal days, the documented
-                                  # under-prediction mode.  240 is the middle ground: a modest earlier
-                                  # window (cheaper fills — Seattle 06-30 $0.69→$0.55) without reaching
-                                  # the 4h+ zone where the early losers clustered.  Revisit if the
-                                  # fixed synth-margin/mag-sweep cushions prove under-sized this far out.
-# Execution-quality gates.  The edge tests above run on kalshi_p, the YES MID — but a NO
-# buy fills at the NO ask (1 − yes_bid), which is worse than 1 − mid by half the spread,
-# and Kalshi charges a fee on top.  So a candidate must ALSO clear, at its executable
-# price: (a) a hard price ceiling — NO above ~70¢ is expensive insurance (2026-06-29
-# review rule #3); (b) a positive worst-case net: (1 − max sweep model_p) − no_cost −
-# fee ≥ AUTO_BUY_MIN_NET.  buy_contract then refuses book levels above the same ceiling
-# instead of walking arbitrarily deep into a thin book.
-AUTO_BUY_MAX_NO_PRICE = 0.70      # max $ paid per NO contract at the touch
-AUTO_BUY_MIN_NET = 0.02           # min worst-case $ profit per contract net of fee
-AUTO_BUY_FEE_MAX = 0.0175         # fee upper bound (0.07·p·(1−p) maxes at p=0.5)
-# NO-only: the auto-buy engine never buys YES contracts (data-noise risk on the held side, and a
-# comparable NO contract is always available); only NO entries can qualify.
+AUTO_BUY_DOLLARS = 5.0            # $ stake per qualifying market/day (2026-07-07: backtest ran
+                                  # $25; sized to $5 for the ~$65 bankroll — 88% of these
+                                  # trades lose the full stake by design, the rare tail pays)
+AUTO_BUY_TAIL_PMIN = 0.85         # worst-case model P(YES) over the peak sweep AND the ±1°F
+                                  # magnitude shifts must stay ≥ this.  Backtest knee: 0.85 with
+                                  # the robustness sweep was the best cell of the 2026-07-06 grid
+AUTO_BUY_TAIL_MAX_PRICE = 0.30    # max YES ask — only lottery-priced entries have the convex
+                                  # payoff that funds the leg (win ≥ +70¢ vs lose ≤ −30¢)
+AUTO_BUY_TAIL_MIN_EDGE = 0.25     # worst-case P(YES) − ask ≥ this: never pay near fair value
+AUTO_BUY_TAIL_UTC_H = range(18, 24)  # entry window (UTC): pre-18h entries doubled the losing
+                                  # bleed in the 11-day backtest (model least reliable early)
+AUTO_BUY_MAG_SWEEP_F = 1          # ±°F magnitude shift evaluated alongside the peak-time sweep
+                                  # (model_ps_up/model_ps_down in the payload).  The tail gate
+                                  # takes the MIN P(YES) across unshifted/up/down — the model's
+                                  # documented failure is magnitude, not just peak time.  Also
+                                  # feeds the exit weak-arm (+1°F band).  2→1 set 2026-07-02.
 # ── Guaranteed-win auto-buy (observation floor) ───────────────────────────────────────
 # Separate, model-free entry path.  Once the day's observed running high has passed ABOVE a
 # bin's entire range, the settled high (which can only be ≥ what we've already observed) can
@@ -852,6 +827,9 @@ def evaluate_position_exits(payload):
         Manually-added dollars are never trimmed.
     A physically-locked position (post-peak, declining, bin unreachably above the day
     max) suppresses ARMING; direct price/obs rules still apply.
+    YES positions (the 2026-07-07 lotto-tail leg) are hold-to-settlement: all arms are
+    NO-scoped, so only the direct rules (take-profit; 6h-max, which for a YES can only
+    fire after the bin is already objectively dead) ever touch them.
     Prices are compared on the held side; entry = cost basis / qty (weighted-avg buy)."""
     sweep = payload.get("surfaced_sweep", [])
     grid = payload.get("surf_grid", [])
@@ -907,7 +885,9 @@ def evaluate_position_exits(payload):
         # position's favor (−7.6¢ drift) while the ones that price-confirm keep going
         # (+9.6¢ avg) — the information is in the post-signal price action, not the signal.
         if not phys_locked and cur is not None:
-            # WEAK arm (NO only — the engine only ever holds NO): the +1°F-shifted band
+            # WEAK arm (NO only — auto-bought YES lotto-tail positions, 2026-07-07 leg,
+            # are hold-to-settlement: no arm, no stop, only take-profit applies): the
+            # +1°F-shifted band
             # ≥ AUTO_EXIT_ARM_WEAK_C (the shift-up models under-prediction, the NO loss
             # mode), or the observed day-max climbing to within AUTO_EXIT_ARM_OBS_GAP_F of
             # the bin bottom (observation form).  This is the ONLY model arm: the old
@@ -1005,7 +985,12 @@ def evaluate_data_issue_exits(payload):
         cur = p.get("side_price")
         if cur is not None and cur >= AUTO_EXIT_TAKE_PROFIT:
             reasons.append(f"take-profit price≥{int(AUTO_EXIT_TAKE_PROFIT*100)}%")
-        if entry and cur is not None and cur < AUTO_EXIT_PRICE_FLOOR * entry:
+        # Catastrophic stop: NO positions only.  A lotto-tail YES (2026-07-07 leg) is
+        # hold-to-settlement BY DESIGN — its stake is the accepted max loss and cheap
+        # tails routinely trade near zero before paying $1; force-selling one during a
+        # data blackout salvages pennies and forfeits the payoff that funds the leg.
+        if p.get("side") == "NO" and entry and cur is not None \
+                and cur < AUTO_EXIT_PRICE_FLOOR * entry:
             reasons.append(f"data unavailable & price<{int(AUTO_EXIT_PRICE_FLOOR*100)}% entry")
         if reasons:
             out.append({"position": p, "reasons": reasons})
@@ -1424,120 +1409,70 @@ def _station_is_dry(icao):
 
 
 def evaluate_buy_candidates(payload):
-    """Return [{ticker, side, icao, city, bin, edge, ...}] for every station-bin that meets
-    the auto-buy entry rule.  This mirrors the client-side surfaced-opportunity test but with
-    a stronger one-sided band (AUTO_BUY_C) and an extra timing gate: the station's current
-    local time must be within AUTO_BUY_PEAK_LEAD_MIN of its ensemble predicted peak.
+    """Return [{ticker, side:'YES', ...}] for every station-bin that meets the lotto-tail
+    entry rule (2026-07-07 redesign — replaces the deleted model-edge NO leg, see the
+    constants block for the backtest history).
 
-    NO-only: the engine never buys YES.  A bin qualifies for a NO buy when, over its per-station
-    peak-sweep window (ensemble peak ± sd, the same window evaluate_position_exits uses), ALL hold:
-      - median edge       median(kalshi_p − model_p) ≥ AUTO_BUY_MINE  (2026-07-07: replaces the
-                          old P0/P1/MINP sweep-fraction trio — same intent, one number)
-      - band one-sided    max(model_p) < AUTO_BUY_C            (the "c-band")
-      - magnitude sweep   the c-band also holds with the high shifted +AUTO_BUY_MAG_SWEEP_F °F;
-                          BELOW bins additionally require it with the high shifted −the same
-                          (over-prediction is their loss mode — the high stalls in the bin)
-      - synth safety      ABOVE bins only: floor−0.5 ≥ synth_high + AUTO_BUY_SYNTH_MARGIN, where
-                          synth_high = max(pred, MADIS-max+band); BELOW bins (cap+0.5 < pred) skip it
-      - weather is DRY    the station's fresh present-weather reading classifies 'dry'
-      - executable price  NO fills at 1−yes_bid: require a quoted bid, cost ≤
-                          AUTO_BUY_MAX_NO_PRICE, and worst-case net after the Kalshi fee
-                          (1 − max model_p − cost − fee) ≥ AUTO_BUY_MIN_NET
-    and the timing gate  local_min ≥ peak_wall_min − AUTO_BUY_PEAK_LEAD_MIN."""
+    YES-only: buy cheap convex YES whose model probability survives every robustness
+    stress.  Over the per-station peak-sweep window (ensemble peak ± sd, the same window
+    evaluate_position_exits uses), ALL must hold:
+      - robust prob   worst-case P(YES) ≥ AUTO_BUY_TAIL_PMIN, where worst-case = MIN over
+                      the peak-time sweep of min(model_ps, model_ps_up, model_ps_down) —
+                      the confidence must survive both the peak landing anywhere in the
+                      window AND the high running ±AUTO_BUY_MAG_SWEEP_F °F off the model.
+                      Missing shifted probs fail closed.
+      - price         YES ask quoted and ≤ AUTO_BUY_TAIL_MAX_PRICE (the convexity gate:
+                      the leg's P&L is carried by rare large payoffs, so only lottery-
+                      priced entries qualify)
+      - min edge      worst-case P(YES) − ask ≥ AUTO_BUY_TAIL_MIN_EDGE
+      - time window   current UTC hour in AUTO_BUY_TAIL_UTC_H (backtest: earlier entries
+                      doubled the bleed — the model is least reliable pre-afternoon)
+    No dry-weather / synth / peak-lead gate: those guarded the NO leg's loss mode (model
+    under-reading the high).  Here under-reading HELPS a cheap above-bin YES, and the
+    wx-aware forecast already caps the predicted rise on wet days, which flows into the
+    worst-case P(YES) directly."""
     grid = payload.get("surf_grid", [])
     ens_by = {e["icao"]: e for e in payload.get("ensemble", [])}
-    dry_cache = {}                                      # icao -> is-dry (evaluate each station once)
+    if datetime.datetime.now(UTC).hour not in AUTO_BUY_TAIL_UTC_H:
+        return []
     out = []
     for b in payload.get("surfaced_sweep", []):
         ticker = b.get("ticker")
-        kp = b.get("kalshi_p")
-        if not ticker or kp is None:
+        if not ticker:
             continue
-        ic = b.get("icao")
-        ens_entry = ens_by.get(ic)
-        if ens_entry is None:                              # need the ensemble for the window+peak
-            continue
-        # DRY-only entry: skip the whole station unless its present weather is confirmed dry
-        if ic not in dry_cache:
-            dry_cache[ic] = _station_is_dry(ic)
-        if not dry_cache[ic]:
-            continue
-        peak = ens_entry.get("peak_wall_min")
-        lmin = b.get("local_min")
-        if peak is None or lmin is None:                   # can't apply the timing gate
-            continue
-        # timing gate: only fire once we're within AUTO_BUY_PEAK_LEAD_MIN before the peak
-        if lmin < peak - AUTO_BUY_PEAK_LEAD_MIN:
+        ens_entry = ens_by.get(b.get("icao"))
+        if ens_entry is None:                              # need the ensemble for the sweep window
             continue
         lo, hi = _exit_sweep_window(ens_entry)             # per-station peak-sweep window (wall min)
-        mps = [b["model_ps"][i] for i, pm in enumerate(grid) if lo <= pm <= hi]
-        if not mps:
+        idx = [i for i, pm in enumerate(grid) if lo <= pm <= hi]
+        if not idx:
             continue
-        n = len(mps)
-        mp_hi = max(mps)
-        med = sorted(mps)[(n - 1) >> 1]
-        # Magnitude sweep: the c-band must ALSO hold with the high shifted +AUTO_BUY_MAG_SWEEP_F °F
-        # (model_ps_up).  A NO that only works if the model's peak magnitude is right is the
-        # documented loss mode; missing shifted probs -> fail closed.
-        mps_up = b.get("model_ps_up")
-        if mps_up:
-            mp_up_hi = max(mps_up[i] for i, pm in enumerate(grid) if lo <= pm <= hi)
-        else:
-            mp_up_hi = 1.0
-        mps_down = b.get("model_ps_down")
-        if mps_down:
-            mp_down_hi = max(mps_down[i] for i, pm in enumerate(grid) if lo <= pm <= hi)
-        else:
-            mp_down_hi = 1.0
-        # NO-only value gate (the "c-band"): one-sided-low band + strong median edge,
-        # robust to a ±AUTO_BUY_MAG_SWEEP_F °F magnitude miss.  The up-shift guards every
-        # bin (under-prediction); the down-shift is applied to BELOW bins further down.
-        value = (kp - med >= AUTO_BUY_MINE
-                 and mp_hi < AUTO_BUY_C and mp_up_hi < AUTO_BUY_C)
-        # Synth safety, ABOVE bins only.  synth_high = max(pred, MADIS-max + band) is the highest
-        # plausible true high (the official source can beat our sampled data by ~1°F).  For a NO on
-        # a bin ABOVE the high (band bottom above the prediction) require the band bottom (floor−0.5)
-        # to sit ≥ AUTO_BUY_SYNTH_MARGIN above synth_high.  A BELOW bin (band top < pred; the high
-        # overshoots it) carries NO synth requirement — the c-band alone decides it.
-        ph = b.get("pred_hi")
-        lo_edge, hi_edge = _bin_bounds(b.get("floor"), b.get("cap"))
-        sh = _synth_high(ph, b.get("obs_max"))
-        below = ph is not None and hi_edge < ph
-        synth_ok = below or (sh is not None and lo_edge != float("-inf")
-                             and lo_edge - sh >= AUTO_BUY_SYNTH_MARGIN)
-        # BELOW bins: the c-band must also survive the high running AUTO_BUY_MAG_SWEEP_F °F
-        # BELOW the model (fail closed if the shifted probs are missing).
-        down_ok = (not below) or mp_down_hi < AUTO_BUY_C
-        # (2026-07-07: the separate danger-zone up2 sweep was deleted — with
-        # AUTO_BUY_DANGER_F == AUTO_BUY_SYNTH_MARGIN it was unreachable; the synth gate
-        # above IS the close-in-NO exclusion.)
-        side = "NO" if (value and synth_ok and down_ok) else None
-        if not side:
+        # Worst-case P(YES): min across the peak-time sweep AND the ±1°F magnitude shifts.
+        # Fail closed when a shifted series is missing — robustness is the whole entry case.
+        mps_up, mps_down = b.get("model_ps_up"), b.get("model_ps_down")
+        if not mps_up or not mps_down:
             continue
-        # Execution gate: price the actual fill, not the mid.  A NO buy sells YES into
-        # the YES bid, so the executable cost is 1 − yes_bid.  Require a quoted bid, the
-        # hard price ceiling, and a positive worst-case net (worst model_p across the
-        # sweep window) after the Kalshi fee.  No bid ⇒ nothing to fill against ⇒ skip.
-        yb = b.get("yes_bid")
-        if yb is None:
+        p_worst = min(min(b["model_ps"][i], mps_up[i], mps_down[i]) for i in idx)
+        if p_worst < AUTO_BUY_TAIL_PMIN:
             continue
-        no_cost = 1.0 - yb / 100.0
-        if no_cost > AUTO_BUY_MAX_NO_PRICE:
+        # Execution gate: a YES buy fills at the YES ask.  Require a quoted ask, the
+        # lottery price ceiling, and the worst-case edge over the executable price.
+        ya = b.get("yes_ask")                              # CENTS
+        if ya is None or ya <= 0:
             continue
-        net_worst = (1.0 - mp_hi) - no_cost - _kalshi_fee(no_cost)
-        if net_worst < AUTO_BUY_MIN_NET:
+        yes_cost = ya / 100.0
+        if yes_cost > AUTO_BUY_TAIL_MAX_PRICE:
             continue
-        # Ceiling passed down to buy_contract: never fill a book level costing more than
-        # the entry price we validated, and never one whose worst-case net goes negative
-        # (fee bounded above by AUTO_BUY_FEE_MAX so the ceiling stays a simple constant).
-        max_cost = min(AUTO_BUY_MAX_NO_PRICE, no_cost,
-                       (1.0 - mp_hi) - AUTO_BUY_MIN_NET - AUTO_BUY_FEE_MAX)
-        out.append({"ticker": ticker, "side": side, "icao": ic, "city": b.get("city", ic),
-                    "bin": b.get("subtitle", ""), "kalshi_p": kp, "model_p_med": round(med, 4),
-                    "edge": round(med - kp, 4), "local_min": lmin, "peak_wall_min": peak,
-                    "model_p_up_hi": round(mp_up_hi, 4), "model_p_down_hi": round(mp_down_hi, 4),
-                    "no_cost": round(no_cost, 4), "net_worst": round(net_worst, 4),
-                    "max_cost": round(max_cost, 4)})
+        if p_worst - yes_cost < AUTO_BUY_TAIL_MIN_EDGE:
+            continue
+        out.append({"ticker": ticker, "side": "YES", "icao": b.get("icao"),
+                    "city": b.get("city", b.get("icao")), "bin": b.get("subtitle", ""),
+                    "kalshi_p": b.get("kalshi_p"), "p_worst": round(p_worst, 4),
+                    "edge": round(p_worst - yes_cost, 4), "yes_cost": round(yes_cost, 4),
+                    "local_min": b.get("local_min"),
+                    # ceiling passed to buy_contract: never fill a level above the
+                    # validated lottery price
+                    "max_cost": AUTO_BUY_TAIL_MAX_PRICE})
     return out
 
 
@@ -1637,10 +1572,9 @@ def auto_buy_check():
             _auto_exit_log({"event": "buy_skip", "ticker": tk, "reason": "already auto-bought"})
             continue
         _auto_exit_log({"event": "buy_signal", "ticker": tk, "city": c["city"], "bin": c["bin"],
-                        "side": c["side"], "edge": c["edge"], "model_p": c["model_p_med"],
+                        "side": c["side"], "edge": c["edge"], "p_worst": c.get("p_worst"),
                         "kalshi_p": c["kalshi_p"], "dollars": AUTO_BUY_DOLLARS,
-                        "no_cost": c.get("no_cost"), "net_worst": c.get("net_worst"),
-                        "max_cost": c.get("max_cost")})
+                        "yes_cost": c.get("yes_cost"), "max_cost": c.get("max_cost")})
         try:
             res = buy_contract(tk, c["side"], AUTO_BUY_DOLLARS, max_cost=c.get("max_cost"))
             _auto_exit_log({"event": "buy_result", "ticker": tk, "result": res})
@@ -3098,7 +3032,7 @@ function binLabel(r){
 // peak-sweep interval (wall minutes); p0/p1/mp/me = the percentage + strength gates. ──
 // c = model-sweep band threshold: the model_p range over the sweep must sit ENTIRELY below
 // c% (→ NO) or entirely above (100−c)% (→ YES); an ambiguous range like [0%–88%] fails.
-const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:10,ttp:2.5};   // report window is global (12–7pm); ttp=max hours-to-peak filter — defaults match the auto-buy rule (AUTO_BUY_C=0.10, 2.5h peak lead)
+const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:10,ttp:2.5};   // report window is global (12–7pm); ttp=max hours-to-peak filter (c=10 kept from the retired model-edge NO rule — this panel is display-only research, the 2026-07-07 lotto-tail auto-buy uses its own gates)
 let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
 function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify(surfC)); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
@@ -3755,27 +3689,28 @@ struck out as impossible — floor = strongest of the 6h-synoptic / hourly-METAR
 running max, each band-de-rated), its NO is a locked-in win: buy it whenever the NO still
 fills below {AUTO_BUY_GUARANTEED_MAX_COST*100:.0f}¢, on fresh obs alone (no edge/peak/dry/synth
 gate).</p>
-<p><b>Model-edge entry (auto-buy — NO contracts only, ${AUTO_BUY_DOLLARS:.0f}/bin, checked every
-{AUTO_BUY_CHECK_SEC}s):</b> a bin qualifies only when <i>all</i> hold over its
-per-station peak sweep (ensemble peak ± sd):</p>
+<p><b>Lotto-tail entry (auto-buy — YES contracts only, ${AUTO_BUY_DOLLARS:.0f}/market, checked
+every {AUTO_BUY_CHECK_SEC}s):</b> buy cheap convex YES whose model confidence survives every
+robustness stress, and <b>hold to settlement</b> (no stop — the leg's P&amp;L is carried by rare
+large payoffs; 2026-07-07 redesign replacing the model-edge NO leg, which backtested at −6% ROI
+at every threshold). A contract qualifies only when <i>all</i> hold:</p>
 <ul>
-  <li><b>Median edge</b> — median (Kalshi − model) over the sweep ≥ {AUTO_BUY_MINE:.0%}.</li>
-  <li><b>c-band</b> — model band entirely below c = {AUTO_BUY_C:.0%} across the sweep.</li>
-  <li><b>±{AUTO_BUY_MAG_SWEEP_F}°F magnitude sweep</b> — the c-band must also hold with the high
-      shifted <b>+{AUTO_BUY_MAG_SWEEP_F}°F</b> (every bin: model under-prediction is the documented
-      loss mode) and, for bins <b>below</b> the predicted high (overshoot NOs), with the high
-      shifted <b>−{AUTO_BUY_MAG_SWEEP_F}°F</b> (over-prediction stalls the high in the bin).</li>
-  <li><b>Synth margin</b> — above-bin NOs only: band bottom ≥ {AUTO_BUY_SYNTH_MARGIN}°F above
-      synth_high = max(pred, obs-max + band); the official continuous high can beat our sampled
-      data by ~1°F. This is also the close-in-NO exclusion — a bin nearer than the margin never
-      qualifies, whatever its edge.</li>
-  <li><b>Timing</b> — station local time within {AUTO_BUY_PEAK_LEAD_MIN} min of the ensemble peak;
-      <b>weather dry</b> (fresh present-weather reading classifies dry).</li>
-  <li><b>Execution</b> — NO fill (1 − yes bid) ≤ {AUTO_BUY_MAX_NO_PRICE*100:.0f}¢ and
-      worst-case net after fees ≥ {AUTO_BUY_MIN_NET*100:.0f}¢/contract.</li>
+  <li><b>Robust probability</b> — worst-case model P(YES) ≥ {AUTO_BUY_TAIL_PMIN:.0%}, where
+      worst-case = the minimum over the per-station peak sweep (ensemble peak ± sd) <i>and</i>
+      the ±{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts — the confidence must survive the peak
+      landing anywhere in the window and the high running {AUTO_BUY_MAG_SWEEP_F}°F off the
+      model either way.</li>
+  <li><b>Lottery price</b> — YES ask ≤ {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢ (convexity gate:
+      win pays ≥ {(1-AUTO_BUY_TAIL_MAX_PRICE)*100:.0f}¢, loss costs ≤
+      {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢).</li>
+  <li><b>Min edge</b> — worst-case P(YES) − ask ≥ {AUTO_BUY_TAIL_MIN_EDGE:.0%}.</li>
+  <li><b>Time window</b> — {min(AUTO_BUY_TAIL_UTC_H)}:00–{max(AUTO_BUY_TAIL_UTC_H)}:59 UTC
+      (earlier entries doubled the backtest bleed).</li>
 </ul>
 <p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s):</b> <i>the model may only arm;
-observations and price fire.</i> Model/obs signals record the held-side exit value as a
+observations and price fire.</i> Lotto-tail <b>YES</b> positions are hold-to-settlement — no
+arm or stop ever touches them; only take-profit (and the 6h-max rule once the bin is already
+objectively dead) applies. All rules below are NO-side (guaranteed-win leg / manual buys). Model/obs signals record the held-side exit value as a
 <b>mark</b> and arm a stop; the position is liquidated only when the price drops through the
 stop (immediate — the move is the confirmation), or a direct rule fires. A
 <b>physically-locked</b> position (post-peak, {AUTO_EXIT_DECLINE_N} obs confirm a decline, and

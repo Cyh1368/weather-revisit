@@ -27,3 +27,14 @@ Read this before proposing architectural or strategy changes.
 - 2026-07-07 — **Context reorg**: lean CLAUDE.md + `docs/context/` + skills;
   historical docs (`WEATHER.md`, `POLYMARKET_STRATEGY.md`,
   `monitor_instructions.md`) moved to `docs/archive/`. Status: active.
+- 2026-07-07 — **Model-edge NO leg DELETED; lotto-tail YES leg is the live
+  auto-buy** — corrected 11-day backtest (entries rebuilt from
+  `forecasts_`/`prices_` history; the earlier `signals_` p_model sweep was
+  invalid — that column is the collector's P(will-lock), not the forecast)
+  showed the NO leg lost at every min-edge threshold (−6% ROI at 0.30; worse
+  looser AND tighter), trailing stops made it worse (259/264 stopped on noise),
+  and no gate combination passed breakeven. Replaced with the
+  `backtest_lowfreq.py` ruleset (+$1029/11d): YES-only, worst-case sweep
+  P(YES) ≥ 0.85, ask ≤ 30¢, edge ≥ 0.25, 18–23 UTC, $5/market,
+  hold-to-settlement (no arm/stop; data-issue catastrophic stop scoped to NO).
+  Guaranteed-win NO leg unchanged. Status: active.
