@@ -13,6 +13,7 @@ import obs_nyc
 import om_nyc
 import kalshi_hourly
 import model_hourly
+import proxy_nyc
 
 # 2026-07-07: 60s — official KNYC source is one METAR/hour (+SPECIs), so 60s
 # keeps us far fresher than settlement input while staying tiny vs AWC/Kalshi quotas.
@@ -63,6 +64,36 @@ def tick():
     return len(rows)
 
 
+PROXY_FIELDS = ["ts_utc", "icao", "epoch_s", "temp_f"]
+_last_proxy_epoch = {}
+
+
+def tick_proxies():
+    """Append new KLGA/KJFK 5-min ticks to proxy_YYYY-MM-DD.csv (for the
+    KNYC-offset calibration). proxy_nyc caches, so calling every POLL_S is
+    fine — network is hit at most every 5 min."""
+    now = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    rows = []
+    for ic, tk in proxy_nyc.ticks().items():
+        last = _last_proxy_epoch.get(ic, 0)
+        for e, t in tk:
+            if e > last:
+                rows.append({"ts_utc": now, "icao": ic, "epoch_s": int(e),
+                             "temp_f": round(t, 2)})
+                _last_proxy_epoch[ic] = e
+    if not rows:
+        return 0
+    os.makedirs(DATA_DIR, exist_ok=True)
+    path = os.path.join(DATA_DIR, "proxy_%s.csv" % dt.datetime.now(dt.timezone.utc).date())
+    new = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=PROXY_FIELDS)
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+    return len(rows)
+
+
 def main():
     print("hourly-nyc collector: poll every %ds -> %s" % (POLL_S, DATA_DIR))
     while True:
@@ -71,6 +102,12 @@ def main():
             print(dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "logged", n, "rows")
         except Exception as e:
             print("tick error:", e)
+        try:
+            np = tick_proxies()
+            if np:
+                print("  proxies: logged", np, "new ticks")
+        except Exception as e:
+            print("proxy tick error:", e)
         time.sleep(POLL_S)
 
 

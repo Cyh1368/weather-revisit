@@ -15,6 +15,7 @@ from flask import Flask, jsonify
 import obs_nyc
 import om_nyc
 import model_hourly
+import proxy_nyc
 
 app = Flask(__name__)
 _cache = {"ts": 0, "payload": None}
@@ -24,6 +25,13 @@ _lock = threading.Lock()
 # without hammering AWC/Kalshi.
 REFRESH_S = 30
 OB_STALE_MIN = 75  # one hourly METAR missed -> flag red
+
+
+def _safe(fn, default):
+    try:
+        return fn()
+    except Exception:
+        return default
 
 
 def build_payload():
@@ -58,6 +66,8 @@ def build_payload():
         "refresh_s": REFRESH_S,
         "ob": ob, "ob_age_min": ob_age_min, "ob_stale_min": OB_STALE_MIN,
         "pred_curve": model_hourly.prediction_curve(ob=ob, curve=curve) if ob else [],
+        "proxies": _safe(proxy_nyc.summary, []),
+        "proxy_ticks": _safe(proxy_nyc.chart_ticks, {}),
         "events": events,
         "recent_obs": recent,
     }
@@ -89,14 +99,18 @@ th{color:#999} td:first-child,th:first-child{text-align:left}
 <script>
 function fmtAge(m){return m==null?'—':(m<1?'<1 min':m.toFixed(0)+' min')}
 function kalshiUrl(eventTicker){return 'https://kalshi.com/markets/kxtempnych/hourly-directional-nyc-temperature/'+eventTicker.toLowerCase()}
-function curveSvg(pts, obs){
+const PROXY_COLORS={KLGA:'#e6a23c',KJFK:'#c07ae0'};
+function curveSvg(pts, obs, proxyTicks){
  if(!pts.length && !(obs||[]).length) return '';
- const W=940,H=230,P=44;
+ const W=940,H=260,P=44;
  const cp=(pts||[]).map(p=>({t:Date.parse(p.t_iso), v:p.t_hat_f, s:p.sigma_f}));
  const op=(obs||[]).map(o=>({t:Date.parse(o.time_iso), v:o.temp_f, k:o.kind})).filter(o=>!isNaN(o.t));
- const t0=Math.min(...cp.map(p=>p.t), ...op.map(p=>p.t)),
-       t1=Math.max(...cp.map(p=>p.t), ...op.map(p=>p.t));
- const vs=[...cp.map(p=>p.v-p.s), ...cp.map(p=>p.v+p.s), ...op.map(p=>p.v)];
+ const px=[];
+ for(const [ic,tk] of Object.entries(proxyTicks||{}))
+  for(const o of tk){const t=Date.parse(o.t_iso); if(!isNaN(t)) px.push({t, v:o.temp_f, ic});}
+ const t0=Math.min(...cp.map(p=>p.t), ...op.map(p=>p.t), ...px.map(p=>p.t)),
+       t1=Math.max(...cp.map(p=>p.t), ...op.map(p=>p.t), ...px.map(p=>p.t));
+ const vs=[...cp.map(p=>p.v-p.s), ...cp.map(p=>p.v+p.s), ...op.map(p=>p.v), ...px.map(p=>p.v)];
  const lo=Math.min(...vs)-0.6, hi=Math.max(...vs)+0.6;
  const x=t=>P+(W-2*P)*(t-t0)/(t1-t0||1), y=v=>H-P-(H-2*P)*(v-lo)/(hi-lo);
  let ticks='';
@@ -119,12 +133,17 @@ function curveSvg(pts, obs){
  op.forEach(o=>{
   const filled = o.k==='METAR';
   dots+=`<circle cx="${x(o.t)}" cy="${y(o.v)}" r="4" fill="${filled?'#7ab8ff':'none'}" stroke="#7ab8ff" stroke-width="1.5"><title>${new Date(o.t).toISOString().slice(11,16)}Z ${o.v.toFixed(1)}°F ${o.k}</title></circle>`;});
- const legend=`<circle cx="${W-250}" cy="16" r="4" fill="#7ab8ff"/><text x="${W-242}" y="20" fill="#888" font-size="10">METAR ob</text>
-   <circle cx="${W-175}" cy="16" r="4" fill="none" stroke="#7ab8ff" stroke-width="1.5"/><text x="${W-167}" y="20" fill="#888" font-size="10">SPECI</text>
-   <line x1="${W-115}" x2="${W-95}" y1="16" y2="16" stroke="#6c6" stroke-width="2"/><text x="${W-90}" y="20" fill="#888" font-size="10">model T̂ ± σ</text>`;
+ let pdots='';
+ px.forEach(o=>{pdots+=`<circle cx="${x(o.t)}" cy="${y(o.v)}" r="2" fill="${PROXY_COLORS[o.ic]||'#999'}" opacity="0.8"><title>${o.ic} ${new Date(o.t).toISOString().slice(11,16)}Z ${o.v.toFixed(1)}°F</title></circle>`;});
+ let legend=`<circle cx="${W-440}" cy="16" r="4" fill="#7ab8ff"/><text x="${W-432}" y="20" fill="#888" font-size="10">KNYC METAR</text>
+   <circle cx="${W-355}" cy="16" r="4" fill="none" stroke="#7ab8ff" stroke-width="1.5"/><text x="${W-347}" y="20" fill="#888" font-size="10">SPECI</text>
+   <line x1="${W-295}" x2="${W-275}" y1="16" y2="16" stroke="#6c6" stroke-width="2"/><text x="${W-270}" y="20" fill="#888" font-size="10">model T̂ ± σ</text>`;
+ let lx=W-185;
+ for(const ic of Object.keys(proxyTicks||{})){
+  legend+=`<circle cx="${lx}" cy="16" r="2.5" fill="${PROXY_COLORS[ic]||'#999'}"/><text x="${lx+7}" y="20" fill="#888" font-size="10">${ic} 5-min</text>`; lx+=85;}
  return `<svg width="${W}" height="${H}">${ticks}${nowline}
    <path d="${up}${dn}Z" fill="#274427" opacity="0.55"/>
-   <path d="${line}" fill="none" stroke="#6c6" stroke-width="2"/>${dots}${legend}</svg>`;
+   <path d="${line}" fill="none" stroke="#6c6" stroke-width="2"/>${pdots}${dots}${legend}</svg>`;
 }
 async function load(){
  const r = await fetch('/api/state'); const d = await r.json();
@@ -134,8 +153,16 @@ async function load(){
  h += `<p>Last KNYC ob: ${d.ob?`<b>${d.ob.temp_f.toFixed(1)}°F</b> at ${d.ob.time_iso} (${d.ob.kind})`:'<span class=bad>NONE</span>'}
    · age <span class="${stale?'bad':'pos'}">${fmtAge(d.ob_age_min)}</span>${stale?' <span class=bad>STALE (>'+d.ob_stale_min+' min)</span>':''}
    · dashboard refresh ${d.refresh_s}s (official source: 1 METAR/h + SPECIs — we poll ~120× more often)</p>`;
- h += '<h2>Observations + prediction — past 4 h obs, next ~2 h model (UTC)</h2>' + curveSvg(d.pred_curve||[], d.recent_obs||[]);
- h += '<p class=muted>The model curve re-anchors to the newest observation (incl. SPECIs) on every refresh.</p>';
+ h += '<h2>Observations + prediction — past 4 h obs, next ~2 h model (UTC)</h2>' + curveSvg(d.pred_curve||[], d.recent_obs||[], d.proxy_ticks||{});
+ h += '<p class=muted>The model curve re-anchors to the newest KNYC observation (incl. SPECIs) on every refresh. Airport dots are 5-min MADIS proxies — their level runs offset from Central Park; watch their <i>trend</i> between KNYC obs.</p>';
+ if((d.proxies||[]).length){
+  h += '<p>Proxy stations: ';
+  h += d.proxies.map(p=>{
+   const tr = p.trend_30m_f==null?'—':(p.trend_30m_f>=0?'+':'')+p.trend_30m_f.toFixed(1)+'°F/30m';
+   const cls = p.trend_30m_f>0.4?'pos':(p.trend_30m_f<-0.4?'neg':'muted');
+   return `<b style="color:${{KLGA:'#e6a23c',KJFK:'#c07ae0'}[p.icao]||'#ddd'}">${p.icao}</b> ${p.temp_f.toFixed(1)}°F (${fmtAge(p.age_min)} old, trend <span class="${cls}">${tr}</span>)`;
+  }).join(' · ') + '</p>';
+ }
  const allOpps = (d.events||[]).flatMap(ev=>ev.opportunities.map(o=>({...o,event:ev.event,close:ev.close})));
  h += `<h2>Opportunities (edge ≥ ${d.opp_min_edge_c}¢ at the ask, price ${d.opp_price_lo}–${d.opp_price_hi}¢)</h2>`;
  if(!allOpps.length) h += '<p class=muted>None right now.</p>';
