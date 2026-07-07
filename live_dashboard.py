@@ -129,8 +129,14 @@ AUTO_BUY_TAIL_PMIN = 0.85         # worst-case model P(YES) over the peak sweep 
 AUTO_BUY_TAIL_MAX_PRICE = 0.30    # max YES ask — only lottery-priced entries have the convex
                                   # payoff that funds the leg (win ≥ +70¢ vs lose ≤ −30¢)
 AUTO_BUY_TAIL_MIN_EDGE = 0.25     # worst-case P(YES) − ask ≥ this: never pay near fair value
-AUTO_BUY_TAIL_UTC_H = range(18, 24)  # entry window (UTC): pre-18h entries doubled the losing
-                                  # bleed in the 11-day backtest (model least reliable early)
+AUTO_BUY_TAIL_LOCAL_MIN = (660, 1080)  # entry window, STATION-LOCAL minutes [11:00, 18:00).
+                                  # 2026-07-07 window sweep (11d): replaces the launch 18-23 UTC
+                                  # gate — a fixed UTC window cut west-coast mornings while the
+                                  # winners fill cheaper on the late-morning rise (Seattle tail
+                                  # +$846→+$1155 entered earlier).  Local 11-18: +$1155 vs
+                                  # +$1029, best leave-two-winners-out (−$62 vs −$178), 9
+                                  # winners/3 win-days vs 3/2.  09-18 added +$316 more but rests
+                                  # on the model's thinnest early-morning obs — not taken.
 AUTO_BUY_MAG_SWEEP_F = 1          # ±°F magnitude shift evaluated alongside the peak-time sweep
                                   # (model_ps_up/model_ps_down in the payload).  The tail gate
                                   # takes the MIN P(YES) across unshifted/up/down — the model's
@@ -1426,20 +1432,23 @@ def evaluate_buy_candidates(payload):
                       the leg's P&L is carried by rare large payoffs, so only lottery-
                       priced entries qualify)
       - min edge      worst-case P(YES) − ask ≥ AUTO_BUY_TAIL_MIN_EDGE
-      - time window   current UTC hour in AUTO_BUY_TAIL_UTC_H (backtest: earlier entries
-                      doubled the bleed — the model is least reliable pre-afternoon)
+      - time window   station-local minutes in [AUTO_BUY_TAIL_LOCAL_MIN) — 11:00-17:59
+                      local: the late-morning rise fills eventual winners cheaper, and a
+                      per-station gate treats coasts consistently (2026-07-07 sweep)
     No dry-weather / synth / peak-lead gate: those guarded the NO leg's loss mode (model
     under-reading the high).  Here under-reading HELPS a cheap above-bin YES, and the
     wx-aware forecast already caps the predicted rise on wet days, which flows into the
     worst-case P(YES) directly."""
     grid = payload.get("surf_grid", [])
     ens_by = {e["icao"]: e for e in payload.get("ensemble", [])}
-    if datetime.datetime.now(UTC).hour not in AUTO_BUY_TAIL_UTC_H:
-        return []
     out = []
     for b in payload.get("surfaced_sweep", []):
         ticker = b.get("ticker")
         if not ticker:
+            continue
+        # Station-local entry window (minutes since local midnight); no local clock -> skip
+        lmin = b.get("local_min")
+        if lmin is None or not (AUTO_BUY_TAIL_LOCAL_MIN[0] <= lmin < AUTO_BUY_TAIL_LOCAL_MIN[1]):
             continue
         ens_entry = ens_by.get(b.get("icao"))
         if ens_entry is None:                              # need the ensemble for the sweep window
@@ -3705,8 +3714,9 @@ at every threshold). A contract qualifies only when <i>all</i> hold:</p>
       win pays ≥ {(1-AUTO_BUY_TAIL_MAX_PRICE)*100:.0f}¢, loss costs ≤
       {AUTO_BUY_TAIL_MAX_PRICE*100:.0f}¢).</li>
   <li><b>Min edge</b> — worst-case P(YES) − ask ≥ {AUTO_BUY_TAIL_MIN_EDGE:.0%}.</li>
-  <li><b>Time window</b> — {min(AUTO_BUY_TAIL_UTC_H)}:00–{max(AUTO_BUY_TAIL_UTC_H)}:59 UTC
-      (earlier entries doubled the backtest bleed).</li>
+  <li><b>Time window</b> — {AUTO_BUY_TAIL_LOCAL_MIN[0]//60}:00–{AUTO_BUY_TAIL_LOCAL_MIN[1]//60 - 1}:59
+      <b>station-local</b> (entering on the late-morning rise fills eventual winners cheaper;
+      a per-station gate treats coasts consistently — 2026-07-07 window sweep).</li>
 </ul>
 <p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s):</b> <i>the model may only arm;
 observations and price fire.</i> Lotto-tail <b>YES</b> positions are hold-to-settlement — no

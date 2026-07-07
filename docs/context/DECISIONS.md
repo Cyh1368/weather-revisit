@@ -38,3 +38,8 @@ Read this before proposing architectural or strategy changes.
   P(YES) ≥ 0.85, ask ≤ 30¢, edge ≥ 0.25, 18–23 UTC, $5/market,
   hold-to-settlement (no arm/stop; data-issue catastrophic stop scoped to NO).
   Guaranteed-win NO leg unchanged. Status: active.
+- 2026-07-07 — **Lotto-tail entry window: 18–23 UTC → 11:00–17:59 station-local**
+  — 11-day window sweep: local windows dominate UTC (fixed UTC cut west-coast
+  mornings); 11–18 local = +$1155 vs +$1029, best leave-two-winners-out (−$62),
+  9 winners over 3 win-days. 09–18 local (+$1471) rejected: rests on thinnest
+  early-morning obs. Status: active.
