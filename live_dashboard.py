@@ -67,21 +67,20 @@ AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1"
 # our favor.  So: the model ARMS a stop (records the held-side exit value as a mark);
 # only a subsequent price drop through the stop level — or an observation/price truth —
 # actually fires.  Only obs truths (6h-max impossible) and price truths (take-profit,
-# data-issue fallback) liquidate directly.
-AUTO_EXIT_C = 0.20                # STRONG arm: model-sweep band breaches this on the held side
-                                  # (the old direct-exit rule 1, demoted to arming 2026-07-07)
-AUTO_EXIT_ARM_WEAK_C = 0.10       # WEAK arm: the +1°F-shifted band breaches this — half the
-                                  # strong bar; fires hours before the market moved in the
-                                  # LAX-26JUL06 post-mortem (signal 15:50 @37¢, forced exit 20:00 @23¢)
+# data-issue fallback) liquidate directly.  Single arm: the strong (unshifted band ≥ 0.20)
+# arm was removed 2026-07-07 — a 38-position replay showed it never led the weak arm
+# (the +1°F band ≥ the unshifted band against a lower bar → the weak arm always arms first)
+# and P&L was identical with it gone.  We never hold YES, so the removed both-sides arm
+# left no coverage gap.
+AUTO_EXIT_ARM_WEAK_C = 0.10       # WEAK arm: the +1°F-shifted model band breaches this.  Fires
+                                  # hours before the market moved in the LAX-26JUL06 post-mortem
+                                  # (signal 15:50 @37¢, forced exit 20:00 @23¢)
 AUTO_EXIT_ARM_OBS_GAP_F = 1.5     # WEAK arm (observation form): day-max has climbed to within
                                   # this °F of the bin bottom — the same predicate as the
                                   # blow-through event study (24% of these continue ≥10¢ adverse)
 AUTO_EXIT_STOP_WEAK = 0.05        # stop distance below the weak-arm mark: −5¢ was the best
                                   # salvage/forfeit trade-off in the 192-event study (3–8¢ all
                                   # worked directionally; revisit with more data)
-AUTO_EXIT_STOP_STRONG = 0.03      # tighter stop below the strong-arm mark — a band breach at the
-                                  # full AUTO_EXIT_C is a stronger signal, so less price
-                                  # confirmation is demanded before cutting
 AUTO_EXIT_DECLINE_N = 3           # consecutive non-rising obs required to confirm the decline
 AUTO_EXIT_DECLINE_FRESH_S = 45 * 60  # decline only counts if the latest ob is this fresh
 AUTO_EXIT_PHYS_LOCK_F = 1.5       # physical lock: once the peak has passed with a confirmed
@@ -832,14 +831,14 @@ def evaluate_position_exits(payload):
       X1. 6h-max invalidates the bin (observation truth — the settled high can't
           land in it),
       X2. take-profit: current price ≥ AUTO_EXIT_TAKE_PROFIT (unconditional).
-    ARMS (record the current held-side exit value as that arm's mark, then fire
-    only when the exit value drops through mark − stop):
+    ARM (record the current held-side exit value as the mark, then fire only when
+    the exit value drops through mark − stop):
       WEAK arm  — +1°F-shifted band ≥ AUTO_EXIT_ARM_WEAK_C, or the observed day-max
                   within AUTO_EXIT_ARM_OBS_GAP_F of the bin bottom.
-                  Stop: mark − AUTO_EXIT_STOP_WEAK.
-      STRONG arm — model-sweep band breaches AUTO_EXIT_C on the held side.
-                  Stop: mark − AUTO_EXIT_STOP_STRONG.
-      Marks are per-ticker-per-arm, set at first arming (_EXIT_ARMS), reset when the
+                  Stop: mark − AUTO_EXIT_STOP_WEAK.  This is the only model arm (the
+                  old strong band-c arm was removed 2026-07-07 as redundant — it never
+                  led the weak arm on a 38-position replay).
+      Marks are per-ticker (_EXIT_ARMS), reset when the
       position is gone.  A stop fire is IMMEDIATE (no debounce — the price move IS
       the confirmation).
     X5. risk-cap trim (IMMEDIATE): any arm active and the auto-bought cost basis
@@ -886,14 +885,14 @@ def evaluate_position_exits(payload):
                        and isinstance(obs_max, (int, float))
                        and lo_edge != float("-inf")
                        and lo_edge - (float(obs_max) + MADIS_HW_F) >= AUTO_EXIT_PHYS_LOCK_F)
-        mp_lo = mp_hi = mp_up_hi = None                 # held-side bands over the sweep window
+        mp_hi = mp_up_hi = None                         # held-side bands over the sweep window
+                                                        # (mp_hi kept for the ctx diagnostic log)
         if b is not None and grid and ens_entry is not None:
             lo, hi = _exit_sweep_window(ens_entry)
             idx = [i for i, pm in enumerate(grid) if lo <= pm <= hi]
             if idx:
-                mps = [b["model_ps"][i] for i in idx]
-                mp_lo, mp_hi = min(mps), max(mps)
-                if b.get("model_ps_up"):                # +1°F magnitude-shifted band
+                mp_hi = max(b["model_ps"][i] for i in idx)
+                if b.get("model_ps_up"):                # +1°F magnitude-shifted band (weak arm)
                     mp_up_hi = max(b["model_ps_up"][i] for i in idx)
         ph = p.get("pred_hi")
         tk = p.get("ticker")
@@ -903,33 +902,27 @@ def evaluate_position_exits(payload):
         # position's favor (−7.6¢ drift) while the ones that price-confirm keep going
         # (+9.6¢ avg) — the information is in the post-signal price action, not the signal.
         if not phys_locked and cur is not None:
-            # WEAK arm: +1°F-shifted band at half the strong bar (NO only — the shift-up
-            # models under-prediction, the NO loss mode), or the observed day-max climbing
-            # to within AUTO_EXIT_ARM_OBS_GAP_F of the bin bottom (observation form).
+            # WEAK arm (NO only — the engine only ever holds NO): the +1°F-shifted band
+            # ≥ AUTO_EXIT_ARM_WEAK_C (the shift-up models under-prediction, the NO loss
+            # mode), or the observed day-max climbing to within AUTO_EXIT_ARM_OBS_GAP_F of
+            # the bin bottom (observation form).  This is the ONLY model arm: the old
+            # strong arm (unshifted band ≥ 0.20) was removed 2026-07-07 — a 38-position
+            # replay showed it never once fired before the weak arm (structural: the +1°F
+            # band ≥ the unshifted band against a lower bar, so the weak arm always leads),
+            # and identical P&L with it gone.
             weak = (side == "NO" and mp_up_hi is not None
                     and mp_up_hi >= AUTO_EXIT_ARM_WEAK_C) or \
                    (side == "NO" and isinstance(obs_max, (int, float))
                     and lo_edge != float("-inf")
                     and float(obs_max) >= lo_edge - AUTO_EXIT_ARM_OBS_GAP_F)
-            # STRONG arm: the sweep band breaches AUTO_EXIT_C on the held side (both sides,
-            # like the old direct rule 1 it replaces).
-            strong = mp_hi is not None and (
-                (side == "NO" and mp_hi >= AUTO_EXIT_C)
-                or (side == "YES" and mp_lo <= 1 - AUTO_EXIT_C))
             if weak and "weak" not in arms:
                 arms["weak"] = cur
-            if strong and "strong" not in arms:
-                arms["strong"] = cur
         # Stop fires: exit value dropped through mark − stop.  IMMEDIATE (the price move
         # is the confirmation; debouncing it is how a 37¢ exit becomes a 23¢ one — LAX
         # 2026-07-06).
-        if cur is not None:
-            if "weak" in arms and cur <= arms["weak"] - AUTO_EXIT_STOP_WEAK:
-                reasons.append(f"stop: {int(AUTO_EXIT_STOP_WEAK*100)}¢ below weak-arm mark "
-                               f"{arms['weak']:.2f}")
-            if "strong" in arms and cur <= arms["strong"] - AUTO_EXIT_STOP_STRONG:
-                reasons.append(f"stop: {int(AUTO_EXIT_STOP_STRONG*100)}¢ below strong-arm mark "
-                               f"{arms['strong']:.2f}")
+        if cur is not None and "weak" in arms and cur <= arms["weak"] - AUTO_EXIT_STOP_WEAK:
+            reasons.append(f"stop: {int(AUTO_EXIT_STOP_WEAK*100)}¢ below weak-arm mark "
+                           f"{arms['weak']:.2f}")
         # X1) 6-hour-max invalidates the bin (observation truth — direct)
         if impossible_by_ticker.get(tk):
             reasons.append("6h-max invalidates bin")
@@ -1185,7 +1178,7 @@ def recent_exit_log(limit=50):
 
 
 _last_exit_tickers = set()        # tickers that triggered on the PREVIOUS sweep (debounce)
-_EXIT_ARMS = {}                   # ticker -> {"weak": mark, "strong": mark}: held-side exit
+_EXIT_ARMS = {}                   # ticker -> {"weak": mark}: held-side exit
                                   # value recorded when each signal first armed (2026-07-07
                                   # signal-armed stops).  In-memory: a restart re-arms at the
                                   # then-current price — conservative (never a stale mark).
@@ -1365,10 +1358,9 @@ def auto_exit_check():
             ok = ex is not None and (
                 any(r.startswith("take-profit") for r in price_reasons)
                 and ex >= AUTO_EXIT_TAKE_PROFIT
-                # a stop fire must still be executable through its own stop level
+                # a stop fire must still be executable through its stop level
                 or any(r.startswith("stop:") for r in price_reasons)
-                and (("weak" in arms and ex <= arms["weak"] - AUTO_EXIT_STOP_WEAK)
-                     or ("strong" in arms and ex <= arms["strong"] - AUTO_EXIT_STOP_STRONG))
+                and ("weak" in arms and ex <= arms["weak"] - AUTO_EXIT_STOP_WEAK)
                 # data-issue catastrophic floor (only price<..entry reason left)
                 or any("price<" in r and "entry" in r for r in price_reasons)
                 and entry and ex < AUTO_EXIT_PRICE_FLOOR * entry)
@@ -3300,8 +3292,8 @@ function renderPositions(){
       exitCell=exitOk?'<span class="yes">ok</span>':`<span class="no">exit</span> <span class="dim">(${miss.join('+')})</span>`;
     } else { warnRow=true; exitCell='<span class="dim">no data</span>'; }
     if(warnRow) warn++;
-    // signal-armed stop state: once a model/obs signal arms, the engine exits only when
-    // the held-side price drops through mark − stop (weak −5¢ / strong −3¢).
+    // signal-armed stop state: once the weak arm fires, the engine exits only when
+    // the held-side price drops through mark − 5¢.
     if(p.arms&&Object.keys(p.arms).length){
       const a=Object.entries(p.arms).map(([k,v])=>`${k}@${Math.round(v*100)}¢`).join(' ');
       exitCell+=` <span class="no" title="signal-armed stop marks (exit fires below mark − stop)">armed ${a}</span>`;
@@ -3778,12 +3770,10 @@ stop (immediate — the move is the confirmation), or a direct rule fires. A
 the bin sits ≥ {AUTO_EXIT_PHYS_LOCK_F}°F above the observed day-max — the temperature would
 have to re-rise past its own peak) never arms; direct rules still apply.</p>
 <ul>
-  <li><b>Weak arm</b> — the +{AUTO_BUY_MAG_SWEEP_F}°F-shifted band ≥ {AUTO_EXIT_ARM_WEAK_C:.0%},
-      or the observed day-max within {AUTO_EXIT_ARM_OBS_GAP_F}°F of the bin bottom →
-      stop {AUTO_EXIT_STOP_WEAK*100:.0f}¢ below the mark.</li>
-  <li><b>Strong arm</b> — model-sweep band crosses c = {AUTO_EXIT_C:.0%} against the held side →
-      stop {AUTO_EXIT_STOP_STRONG*100:.0f}¢ below the mark (skipped when the station has no live
-      ensemble).</li>
+  <li><b>Weak arm</b> <i>(the only model arm)</i> — the +{AUTO_BUY_MAG_SWEEP_F}°F-shifted band ≥
+      {AUTO_EXIT_ARM_WEAK_C:.0%}, or the observed day-max within {AUTO_EXIT_ARM_OBS_GAP_F}°F of the
+      bin bottom → stop {AUTO_EXIT_STOP_WEAK*100:.0f}¢ below the mark (skipped when the station has
+      no live ensemble).</li>
   <li><b>6h-max invalidates bin</b> <i>(direct, immediate)</i> — the observation floor rules the
       held bin impossible (a losing bin that can no longer settle in-the-money).</li>
   <li><b>Take-profit</b> <i>(direct)</i> — held-side price ≥ {AUTO_EXIT_TAKE_PROFIT:.0%} exits
