@@ -19,3 +19,7 @@
   from pruned in-memory state, so after midnight rollover each day's file keeps only
   the 4 west-coast stations (last LST day to end). 07-01..05 replay data for eastern
   stations is gone; fetch/archive before ~04:00 UTC or fix persist to append/merge.
+- 2026-07-07 — Kalshi hourly NYC temp = KXTEMPNYCH: settles on TWC-reported KNYC
+  temp at top of hour (≈ the :51 METAR, whole-°F), trades only the final ~60 min,
+  currently near-zero liquidity. Research module lives in hourly-nyc/ (dry-run,
+  dashboard :8110); daily system untouched.
