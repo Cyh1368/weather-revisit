@@ -119,8 +119,9 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
 AUTO_BUY_ENABLED = True
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
-AUTO_BUY_DOLLARS = 5.0            # $ stake per qualifying market/day (2026-07-07: backtest ran
-                                  # $25; sized to $5 for the ~$65 bankroll — 88% of these
+AUTO_BUY_DOLLARS = 1.0            # $ stake per qualifying market/day (2026-07-07: backtest ran
+                                  # $25; $5 at launch, cut to $1 the same day per user — trial
+                                  # size while the new leg proves out live.  88% of these
                                   # trades lose the full stake by design, the rare tail pays)
 AUTO_BUY_TAIL_PMIN = 0.85         # worst-case model P(YES) over the peak sweep AND the ±1°F
                                   # magnitude shifts must stay ≥ this.  Backtest knee: 0.85 with
