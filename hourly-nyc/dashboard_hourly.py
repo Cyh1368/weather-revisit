@@ -88,6 +88,7 @@ th{color:#999} td:first-child,th:first-child{text-align:left}
 <div id=out>loading…</div>
 <script>
 function fmtAge(m){return m==null?'—':(m<1?'<1 min':m.toFixed(0)+' min')}
+function kalshiUrl(eventTicker){return 'https://kalshi.com/markets/kxtempnych/hourly-directional-nyc-temperature/'+eventTicker.toLowerCase()}
 function curveSvg(pts, obs){
  if(!pts.length && !(obs||[]).length) return '';
  const W=940,H=230,P=44;
@@ -138,9 +139,13 @@ async function load(){
  const allOpps = (d.events||[]).flatMap(ev=>ev.opportunities.map(o=>({...o,event:ev.event,close:ev.close})));
  h += `<h2>Opportunities (edge ≥ ${d.opp_min_edge_c}¢ at the ask, price ${d.opp_price_lo}–${d.opp_price_hi}¢)</h2>`;
  if(!allOpps.length) h += '<p class=muted>None right now.</p>';
- else{ h += '<table><tr><th>event</th><th>strike</th><th>side</th><th>ask¢</th><th>edge¢</th><th>model P(yes)</th></tr>';
-  for(const o of allOpps) h+=`<tr class=opp><td>${o.event}</td><td>${o.sub_title}</td><td>${o.side}</td><td>${o.ask}</td><td class=pos>+${o.edge}</td><td>${(o.model_p_yes*100).toFixed(1)}%</td></tr>`;
-  h += '</table>';}
+ else{ h += '<table><tr><th>event</th><th>contract</th><th>buy</th><th>cost¢</th><th>model P(win)¢</th><th>edge¢</th></tr>';
+  for(const o of allOpps){
+   const pwin = o.side==='YES' ? o.model_p_yes : 1-o.model_p_yes;
+   h+=`<tr class=opp><td><a href="${kalshiUrl(o.event)}" target="_blank" style="color:#7ab8ff">${o.event}</a></td>
+     <td>${o.sub_title}</td><td>${o.side}</td><td>${o.ask}</td>
+     <td>${(pwin*100).toFixed(1)}</td><td class=pos>+${o.edge}</td></tr>`;}
+  h += '</table><p class=muted>“buy NO on 67° or above” = betting the temp settles at 66°F or below; “model P(win)” is the model probability that side pays out, so edge = P(win) − cost.</p>';}
  for(const ev of (d.events||[])){
   const nc=ev.nowcast;
   h += `<h2>${ev.event} · closes ${ev.close}</h2>
