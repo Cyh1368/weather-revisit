@@ -11,3 +11,11 @@
   are plain python (`python3 test_asos_temp.py`), no pytest installed.
 - 2026-07-07 — The ASOS rolling-5-min pipeline exists and is tested but the live
   `collector.py` on Lightsail does not use it yet.
+- 2026-07-07 — Weak-arm backtest (backtest_exit_params.py, 24 positions Jun30–Jul6):
+  c=0.10 is fragile (arms early on winners, stop fires on noise; c=0.15 is worst);
+  c=0.20 + gap 1.5 + stop 0.05 was best and robust (+$30 vs hold; obs-gap arm alone
+  at 1.0°F nearly as good). Sample is small — 5 trades drive the differences.
+- 2026-07-07 — DATA-LOSS BUG: live_dashboard.persist() rewrites temp5min_<date>.csv
+  from pruned in-memory state, so after midnight rollover each day's file keeps only
+  the 4 west-coast stations (last LST day to end). 07-01..05 replay data for eastern
+  stations is gone; fetch/archive before ~04:00 UTC or fix persist to append/merge.
