@@ -72,9 +72,11 @@ AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1"
 # (the +1°F band ≥ the unshifted band against a lower bar → the weak arm always arms first)
 # and P&L was identical with it gone.  We never hold YES, so the removed both-sides arm
 # left no coverage gap.
-AUTO_EXIT_ARM_WEAK_C = 0.10       # WEAK arm: the +1°F-shifted model band breaches this.  Fires
-                                  # hours before the market moved in the LAX-26JUL06 post-mortem
-                                  # (signal 15:50 @37¢, forced exit 20:00 @23¢)
+AUTO_EXIT_ARM_WEAK_C = 0.20       # WEAK arm: the +1°F-shifted model band breaches this.
+                                  # 2026-07-07 grid backtest (backtest_exit_params.py, 24
+                                  # positions Jun30–Jul6): 0.10 armed early on winners and the
+                                  # stop fired on noise (+$8.7 vs hold; 0.15 was −$22.9);
+                                  # 0.20 was best and leave-one-out robust (+$30.1).
 AUTO_EXIT_ARM_OBS_GAP_F = 1.5     # WEAK arm (observation form): day-max has climbed to within
                                   # this °F of the bin bottom — the same predicate as the
                                   # blow-through event study (24% of these continue ≥10¢ adverse)
@@ -109,7 +111,8 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # otherwise).
 AUTO_BUY_ENABLED = True
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
-AUTO_BUY_DOLLARS = 3.0            # $ notional bought per qualifying bin
+AUTO_BUY_DOLLARS = 5.0            # $ notional bought per qualifying bin (2026-07-07: raised
+                                  # from the $3 trial size after the first armed week)
 AUTO_BUY_MINE = 0.30              # min |median edge| over the peak sweep (kalshi_p − model_p
                                   # for a NO).  2026-07-07: replaces the old P0/P1/MINP trio —
                                   # with the c-band at AUTO_BUY_C and the fee gate, sign
@@ -169,8 +172,10 @@ AUTO_BUY_FEE_MAX = 0.0175         # fee upper bound (0.07·p·(1−p) maxes at p
 # bumps of 2026-07-03: an observation whose value already exceeds a bin ⇒ that bin's NO is free
 # money while the market still prices YES above zero.
 AUTO_BUY_GUARANTEED = True         # master switch for the guaranteed-win entry path
-AUTO_BUY_GUARANTEED_DOLLARS = 15.0 # $ notional bought per guaranteed bin (larger than the
-                                   # model-edge AUTO_BUY_DOLLARS: no model risk to size against)
+AUTO_BUY_GUARANTEED_DOLLARS = 25.0 # $ notional bought per guaranteed bin (larger than the
+                                   # model-edge AUTO_BUY_DOLLARS: no model risk to size against).
+                                   # 2026-07-07: $15→$25; sizes down to the remaining cash
+                                   # balance instead of refusing when the account holds less.
 AUTO_BUY_GUARANTEED_MAX_COST = 0.90  # only buy while the NO still fills below this — above it the
                                    # locked-in profit (1−cost) is too thin to bother, and it means
                                    # the market already agrees the bin is dead (per user 2026-07-03)
@@ -1200,7 +1205,7 @@ def _book_for(ticker):
             "no_bid": f("no_bid_dollars"), "no_ask": f("no_ask_dollars")}
 
 
-def buy_contract(ticker, side, dollars, max_cost=None):
+def buy_contract(ticker, side, dollars, max_cost=None, clamp_to_balance=False):
     """Buy ~``dollars`` worth of ``side`` ('NO'|'YES') at market by WALKING the order book with
     fill-or-kill orders sized to each price level's resting volume (a single FAK for the whole
     size is killed when one level lacks the full volume — ``fill_or_kill_insufficient_resting
@@ -1225,9 +1230,15 @@ def buy_contract(ticker, side, dollars, max_cost=None):
     except Exception:
         available = None
     if available is not None and dollars > available * 0.95:   # ~5% headroom for fees
-        return {"ok": False, "error": "insufficient_balance",
-                "available_dollars": round(available, 2), "requested_dollars": dollars,
-                "max_spendable_dollars": round(available * 0.95, 2)}
+        # clamp_to_balance (guaranteed-win path): a locked-in win is worth taking at
+        # whatever cash is left, so size down instead of refusing.  $1 floor: below
+        # that fees eat the edge.
+        if clamp_to_balance and available * 0.95 >= 1.0:
+            dollars = round(available * 0.95, 2)
+        else:
+            return {"ok": False, "error": "insufficient_balance",
+                    "available_dollars": round(available, 2), "requested_dollars": dollars,
+                    "max_spendable_dollars": round(available * 0.95, 2)}
     if side == "NO":                                   # take YES bids; sell YES at that price
         levels = sorted(ob.get("yes_dollars", []), key=lambda x: -float(x[0]))
         order_side = "ask"
@@ -1598,7 +1609,7 @@ def auto_buy_check():
                             "dollars": AUTO_BUY_GUARANTEED_DOLLARS, "max_cost": c["max_cost"]})
             try:
                 res = buy_contract(tk, c["side"], AUTO_BUY_GUARANTEED_DOLLARS,
-                                   max_cost=c["max_cost"])
+                                   max_cost=c["max_cost"], clamp_to_balance=True)
                 _auto_exit_log({"event": "guaranteed_buy_result", "ticker": tk, "result": res})
                 _auto_bought_tickers.add(tk)
                 if isinstance(res, dict) and res.get("spent_dollars"):
@@ -3737,7 +3748,8 @@ CRITERIA_HTML = f"""
 <details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
   <span class="dim">(entry &amp; exit rules, from the live constants)</span></summary>
 <div class="legend" style="margin-top:6px">
-<p><b>Guaranteed-win entry (${AUTO_BUY_GUARANTEED_DOLLARS:.0f}/bin, model-free):</b> if the
+<p><b>Guaranteed-win entry (${AUTO_BUY_GUARANTEED_DOLLARS:.0f}/bin — or the remaining cash
+balance if less, model-free):</b> if the
 day's confirmed observed high has already climbed above a bin's entire range (the bin is
 struck out as impossible — floor = strongest of the 6h-synoptic / hourly-METAR / MADIS 5-min
 running max, each band-de-rated), its NO is a locked-in win: buy it whenever the NO still
