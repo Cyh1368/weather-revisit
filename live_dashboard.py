@@ -51,6 +51,10 @@ POSITIONS_REFRESH_SEC = 60  # live Kalshi portfolio-positions poll cadence (1 mi
 # LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
 # log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
 AUTO_EXIT_CHECK_SEC = 60          # exit-criteria sweep cadence (1 minute)
+AUTO_EXIT_ENABLED = False         # 2026-07-10: user paused ALL auto-trading (exits too — an
+                                  # auto-exit would liquidate manual positions) to trade
+                                  # manually; dashboard + collectors keep running. Flip back
+                                  # to True (with AUTO_BUY_ENABLED) to resume the auto legs.
 # Armed = env AUTO_EXIT_ARMED set, OR the per-host marker file data/AUTO_EXIT_ARMED exists.
 # The marker is per-host (data/ is local, not in git), so "armed by default" persists across
 # restarts on the host that has it WITHOUT arming the other host — running both armed would
@@ -117,7 +121,10 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # it; STRATEGY_REVIEW_2026-07-06.md): cheap convex YES whose WORST-CASE model prob stays
 # high.  Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any qualifying contract.
 # Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
-AUTO_BUY_ENABLED = True
+AUTO_BUY_ENABLED = False          # 2026-07-10: user paused all auto-trading for manual
+                                  # trading (see AUTO_EXIT_ENABLED); covers the lotto-tail
+                                  # YES leg AND the guaranteed-win NO path (both gate on
+                                  # this switch in auto_buy_check).
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
 AUTO_BUY_DOLLARS = 1.00           # $ stake per qualifying market/day (2026-07-07: backtest ran
                                   # $25; $5 at launch → $1 → $0.50 the same day as trial size,
@@ -1339,6 +1346,10 @@ def auto_exit_check():
     through the stop is itself the confirmation) and the size-only risk-cap trim, which
     act immediately."""
     global _last_exit_tickers
+    if not AUTO_EXIT_ENABLED:                 # 2026-07-10 manual-trading pause: evaluate
+        with LOCK:                            # nothing, liquidate nothing, keep UI health
+            STATE["last_position_check"] = time.time()
+        return
     try:
         payload = build_payload()
     except Exception as e:
@@ -3763,6 +3774,12 @@ CRITERIA_HTML = f"""
 <details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
   <span class="dim">(entry &amp; exit rules, from the live constants)</span></summary>
 <div class="legend" style="margin-top:6px">
+{'' if AUTO_BUY_ENABLED and AUTO_EXIT_ENABLED else
+ '<p style="color:#c33"><b>AUTO-TRADING PAUSED (2026-07-10, manual trading): '
+ + ('' if AUTO_BUY_ENABLED else 'auto-buy OFF')
+ + ('' if AUTO_BUY_ENABLED or AUTO_EXIT_ENABLED else ', ')
+ + ('' if AUTO_EXIT_ENABLED else 'auto-exit OFF')
+ + '.</b> The rules below are dormant until re-enabled.</p>'}
 <p><b>Guaranteed-win entry (${AUTO_BUY_GUARANTEED_DOLLARS:.0f}/bin — or the remaining cash
 balance if less, model-free):</b> if the
 day's confirmed observed high has already climbed above a bin's entire range (the bin is
