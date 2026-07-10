@@ -24,7 +24,8 @@ import csv, os, json, time, datetime, threading, random, uuid, math
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
-from flask import Flask, jsonify, render_template_string, request
+import gzip
+from flask import Flask, jsonify, render_template_string, request, Response
 
 import dashboard as dash
 import forecast
@@ -2376,7 +2377,17 @@ def api_data():
     # ?only=KDCA,KSAT  recompute just these stations (single-slider what-if); the
     # client patches the result into its cached payload by icao.
     only = [s for s in request.args.get("only", "").split(",") if s] or None
-    return jsonify(build_payload(windows=windows, peaks=peaks, only=only))
+    resp = jsonify(build_payload(windows=windows, peaks=peaks, only=only))
+    # 2026-07-10: gzip large payloads for faster first load on the dashboard's
+    # async /api/data fetch; only worth the CPU above ~50KB, and only if the
+    # client advertises gzip support.
+    body = resp.get_data()
+    if len(body) > 50_000 and "gzip" in request.headers.get("Accept-Encoding", ""):
+        gz = gzip.compress(body, compresslevel=6)
+        resp = Response(gz, mimetype="application/json")
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Content-Length"] = str(len(gz))
+    return resp
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -2678,27 +2689,33 @@ def api_forecast():
 
 HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (5-min)</title>
 <style>
-  body{font-family:monospace;background:#0d1117;color:#c9d1d9;margin:0;padding:16px}
-  h1{color:#3fb950;margin:0;font-size:1.3em} h2{color:#58a6ff;margin:22px 0 6px;font-size:1.05em}
-  .header{display:flex;justify-content:space-between;align-items:center}
+  *{box-sizing:border-box}
+  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;
+    background:#0d1117;color:#c9d1d9;margin:0;padding:8px 10px;font-size:12px;line-height:1.35}
+  .sec{color:#6e7681;margin:14px 0 3px;font-size:10px;font-weight:600;letter-spacing:0.6px;
+    text-transform:uppercase}
+  .header{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
   .dim{color:#8b949e}.yes{color:#3fb950}.no{color:#f85149}.warn{color:#d29922}
-  .legend{color:#8b949e;font-size:0.8em;margin:8px 0}.legend b{font-weight:bold}
+  .legend{color:#6e7681;font-size:11px;margin:3px 0}.legend b{font-weight:600}
   .chart-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(440px,1fr));gap:12px}
   .chart-grid svg{width:100%;height:auto}
-  table{border-collapse:collapse;width:100%;font-size:0.82em;margin-top:6px}
-  th{background:#161b22;color:#58a6ff;padding:5px 9px;text-align:right;border-bottom:1px solid #30363d;white-space:nowrap}
-  th.txt,td.txt{text-align:left} td{padding:4px 9px;border-bottom:1px solid #21262d;text-align:right;white-space:nowrap}
-  tr:hover td{background:#161b22}
+  table{border-collapse:collapse;width:100%;font-size:11px;margin-top:3px}
+  th{background:transparent;color:#6e7681;padding:2px 6px;text-align:right;border-bottom:1px solid #21262d;
+    white-space:nowrap;font-weight:500}
+  th.txt,td.txt{text-align:left} td{padding:2px 6px;border-bottom:1px solid #161b22;text-align:right;white-space:nowrap}
+  tr:hover td{background:#12161c}
+  details summary{cursor:pointer}
+  details summary::-webkit-details-marker{color:#6e7681}
   .fresh{color:#3fb950;font-weight:bold}.stale{color:#f85149;font-weight:bold}
   .ens-tog{display:block;font-size:0.72em;color:#f778ba;margin-top:2px;cursor:pointer;user-select:none}
   .ens-tog input{vertical-align:middle;margin-right:3px;accent-color:#f778ba}
   .ens-tog.dim{color:#6e7681;cursor:default}
   #ftable td a{color:#fff;text-decoration:none}
-  .mm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
-  .mm-card{border:1px solid #21262d;border-radius:6px;padding:6px 9px;background:#0b0f14}
+  .mm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:8px}
+  .mm-card{padding:4px 0;background:transparent}
   .mm-h{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:2px}
   .mm-h a{color:#fff;text-decoration:none}.mm-h a:hover{text-decoration:underline}
-  table.mm-t{margin-top:2px;font-size:0.82em}
+  table.mm-t{margin-top:2px;font-size:11px}
   table.mm-t th{padding:2px 6px}table.mm-t td{padding:2px 6px}
   table.mm-t tr.mm-buy td{background:#10301c;color:#3fb950;font-weight:bold}
   table.mm-t tr.mm-sell td{background:#3a1418;color:#f85149;font-weight:bold}
@@ -2714,7 +2731,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   .surf-sort a.on{background:#1f6feb;color:#fff}
   .loc-flash{outline:2px solid #58a6ff;outline-offset:3px;border-radius:4px}
   /* current-positions tracker (above the surfaced table) */
-  .pos-add{display:flex;gap:6px;align-items:center;margin:0 0 6px;font-size:0.82em;flex-wrap:wrap}
+  .pos-add{display:flex;gap:6px;align-items:center;margin:0 0 6px;font-size:11px;flex-wrap:wrap}
   .pos-add select,.pos-add input{background:#0d1117;color:#c9d1d9;border:1px solid #30363d;
     border-radius:4px;padding:2px 5px;font-size:1em}
   .pos-add button{background:#1f6feb;color:#fff;border:0;border-radius:4px;padding:3px 10px;
@@ -2736,16 +2753,16 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   #exitlog tr.ex-warn td{color:#f85149}            /* errors / capped / no-liquidity */
   #exitlog tr.ex-dry td{color:#6e7681}             /* dry-run */
   #exitlog tr.ex-buy td{color:#58a6ff}             /* auto-buy placed / order */
-  #pos-refresh{background:#1f6feb;color:#fff;border:0;border-radius:4px;padding:4px 12px;
-    cursor:pointer;font-size:0.82em;align-self:center}
-  #pos-refresh:hover{background:#388bfd}
-  #pos-refresh:disabled{background:#30363d;color:#8b949e;cursor:default}
+  #pos-refresh{background:#21262d;color:#c9d1d9;border:0;border-radius:3px;padding:3px 8px;
+    cursor:pointer;font-size:11px;align-self:center}
+  #pos-refresh:hover{background:#30363d}
+  #pos-refresh:disabled{background:#161b22;color:#6e7681;cursor:default}
   /* locations grouped by time zone; two per row, each = chart + bins table */
-  .tz-head{color:#8b949e;font-size:0.85em;font-weight:bold;margin:18px 0 4px;
-           border-bottom:1px solid #21262d;padding-bottom:2px}
-  .loc-grid{display:flex;flex-wrap:wrap;gap:16px}
-  .loc-cell{display:flex;gap:10px;flex:1 1 620px;align-items:flex-start;
-            border-bottom:1px solid #161b22;padding-bottom:10px;margin-bottom:8px}
+  .tz-head{color:#6e7681;font-size:10px;font-weight:600;letter-spacing:0.5px;text-transform:uppercase;
+           margin:12px 0 3px;padding-bottom:2px}
+  .loc-grid{display:flex;flex-wrap:wrap;gap:12px}
+  .loc-cell{display:flex;gap:8px;flex:1 1 620px;align-items:flex-start;
+            padding-bottom:6px;margin-bottom:4px}
   /* while the model is recomputing after a slider drag: dim the whole grid and
      block all pointer input so sliders can't be dragged mid-calculation */
   #loc-rows.recalc{opacity:.4;pointer-events:none;filter:grayscale(1);transition:opacity .1s}
@@ -2781,10 +2798,10 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   .peakbar input[type=range]{flex:0 0 150px;height:14px;accent-color:#bc8cff}
   .peakbar .pk-lab{color:#bc8cff;font-weight:bold}
   /* Surfaced-opportunities criteria controls (report-time window + sweep interval) */
-  .surf-controls{display:flex;flex-wrap:wrap;gap:18px 26px;align-items:flex-end;
-    margin:6px 0 4px;padding:8px 12px;border:1px solid #21262d;border-radius:6px;background:#0b0f14}
+  .surf-controls{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:flex-end;
+    margin:4px 0 4px;padding:4px 0}
   .surf-controls .ctl{display:flex;flex-direction:column;gap:2px}
-  .surf-controls .ctl > span{color:#8b949e;font-size:0.78em}
+  .surf-controls .ctl > span{color:#6e7681;font-size:10px}
   .surf-controls .ctl b{color:#c9d1d9}
   /* two-ended (dual-thumb) range slider — same overlay trick as the fit-window bar:
      the <input> track is pointer-transparent so only the 10px thumbs grab. */
@@ -2809,11 +2826,11 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
     border:1px solid #0d1117;border-radius:2px;background:#f778ba;cursor:ew-resize}
   .swmini .sw-lab{position:absolute;top:12px;left:0;width:100%;text-align:center;font-size:8px;
     color:#8b949e;font-family:monospace}
-  .surf-controls .knobs{display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap}
-  .surf-controls .knobs label{color:#8b949e;font-size:0.78em;display:flex;flex-direction:column;gap:1px}
-  .surf-controls .knobs input{width:62px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;
-    border-radius:4px;padding:2px 4px;font-family:monospace}
-  .surf-controls a.rst{color:#58a6ff;font-size:0.78em;text-decoration:underline;cursor:pointer}
+  .surf-controls .knobs{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
+  .surf-controls .knobs label{color:#6e7681;font-size:10px;display:flex;flex-direction:column;gap:1px}
+  .surf-controls .knobs input{width:56px;background:#0d1117;color:#c9d1d9;border:1px solid #30363d;
+    border-radius:3px;padding:1px 3px;font-family:inherit}
+  .surf-controls a.rst{color:#58a6ff;font-size:10px;text-decoration:underline;cursor:pointer}
   table.mm-t td.txt{white-space:normal}
   table.mm-t td.txt a{color:#fff;text-decoration:none}
   /* bins ruled out by the 6-hour-max floor: struck through + greyed, never flagged */
@@ -2822,65 +2839,56 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   /* City selector — a crude US map: timezone sets the column (Pacific left → Eastern
      right), latitude the height (north higher).  Click a box to show/hide that
      station's chart below.  Selected = blue, deselected = grey. */
-  .citymap-cols{display:flex;width:80vw;margin:6px auto 2px;color:#8b949e;font-size:0.85em}
-  .citymap-cols span{flex:1;text-align:center;letter-spacing:0.5px;cursor:pointer;padding:2px 0;border-radius:4px}
+  .citymap-cols{display:flex;width:80vw;margin:4px auto 2px;color:#6e7681;font-size:10px;
+    text-transform:uppercase;letter-spacing:0.4px}
+  .citymap-cols span{flex:1;text-align:center;cursor:pointer;padding:2px 0;border-radius:3px}
   .citymap-cols span:hover{background:#161b22;color:#c9d1d9}   /* click a region to toggle its column */
-  .citymap{position:relative;width:80vw;margin:0 auto 8px}     /* 80% of viewport, centered */
+  .citymap{position:relative;width:80vw;margin:0 auto 6px}     /* 80% of viewport, centered */
   /* boxes are content-height and floated to the top of each column (latitude only sets
      order within a column, not absolute height), so the map packs tightly. */
-  .citybox{position:absolute;box-sizing:border-box;width:18%;padding:8px 12px;border-radius:11px;
-    border:0.5px solid rgba(56,139,253,0.7);background:rgba(56,139,253,0.16);cursor:pointer;font-size:0.8em;
-    display:flex;flex-direction:column;justify-content:center;gap:5px;overflow:hidden;
-    transition:background .12s,border-color .12s}
-  .citybox:hover{background:rgba(56,139,253,0.30)}
-  .citybox.off{border-color:#30363d;background:#0d1117;color:#6e7681}
+  .citybox{position:absolute;box-sizing:border-box;width:18%;padding:4px 8px;border-radius:4px;
+    border:0;background:#12161c;cursor:pointer;font-size:11px;
+    display:flex;flex-direction:column;justify-content:center;gap:2px;overflow:hidden;
+    transition:background .12s}
+  .citybox:hover{background:#1a222c}
+  .citybox.off{background:transparent;color:#6e7681}
   .citybox.off:hover{background:#161b22}
-  /* station name: thin Calibri, 2x the previous size; wraps on long names */
-  .citybox .cb-city{font-family:Calibri,'Segoe UI',Candara,Arial,sans-serif;font-weight:300;font-size:2.66em;
-    line-height:1.04;white-space:normal;overflow-wrap:break-word}
+  /* station name: compact sans, wraps on long names */
+  .citybox .cb-city{font-weight:500;font-size:1.35em;
+    line-height:1.1;white-space:normal;overflow-wrap:break-word;color:#c9d1d9}
+  .citybox.off .cb-city{color:#8b949e}
   /* MADIS-max · pred · 6hr-max detail line inside each box */
-  .citybox .cb-info{font-size:1em;line-height:1.3;color:#8b949e}
+  .citybox .cb-info{font-size:0.85em;line-height:1.3;color:#8b949e}
   .citybox .cb-info .mx{color:#f0883e}.citybox .cb-info .pr{color:#bc8cff}.citybox .cb-info .sx{color:#f0883e}
   .citybox.off .cb-info,.citybox.off .cb-info span{color:#6e7681}
+  .statusbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:11px;color:#8b949e;
+    padding:4px 0;border-bottom:1px solid #21262d;margin-bottom:2px}
+  .statusbar .app{color:#c9d1d9;font-weight:600;font-size:12px}
+  .badge{padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;text-transform:uppercase;
+    letter-spacing:0.3px}
+  .badge.armed{background:#3a1418;color:#f85149}
+  .badge.dry{background:#161b22;color:#8b949e}
 </style></head><body>
-<div class="header">
-  <h1>Weather Live <span class="dim" style="font-size:0.6em">MADIS HF-ASOS 5-min</span></h1>
+<div class="statusbar">
+  <span class="app">weather-live</span>
   <span class="dim" id="status">loading…</span>
 </div>
-<p class="legend">Drag the <b>fit window</b> bar under each chart (local time) to set which
-  observations that station's forecast fit, daily-high simulation &amp; predicted high
-  use — independently per station.  The plotted line, running max &amp; signals are
-  unaffected.  Trim the flat overnight data that can make the fit read
-  &ldquo;already peaked.&rdquo;</p>
 
-<h2>Cities <span class="dim" id="citymap-meta"></span></h2>
-<p class="legend">Each box is a station, laid out like the US map — <b>time zone</b> sets the column
-  (Pacific left → Eastern right) and <b>latitude</b> the height (north higher).
-  <b style="color:#58a6ff">Blue = shown</b> in the charts below; click any box to toggle
-  <span class="dim">(grey = hidden)</span>. The orange <b style="color:#f0883e">6h</b> value is today's
-  settlement-grade 6-hour max — a <b>hard floor</b> on the daily high (bins capped below it are
-  <span style="text-decoration:line-through;color:#484f58">struck out</span> in the tables below).
-  &nbsp; <a href="#" id="map-all">select all</a> / <a href="#" id="map-none">deselect all</a></p>
+<div class="sec">Cities <span class="dim" id="citymap-meta"></span>
+  <a href="#" id="map-all" style="text-transform:none;font-weight:400">all</a> /
+  <a href="#" id="map-none" style="text-transform:none;font-weight:400">none</a></div>
 <div class="citymap-cols" id="citymap-cols" title="click a region to show/hide all its cities">
   <span data-col="0">Pacific</span><span data-col="1">Mountain</span><span data-col="2">Central W</span><span data-col="3">Central E</span><span data-col="4">Eastern</span></div>
 <div class="citymap" id="citymap"></div>
 
-<h2>Current positions <span class="dim" id="pos-meta"></span></h2>
-<p class="legend">Your <b>live Kalshi positions</b> (synced from your account — nothing to add by hand).
-  A row is <b style="color:#e3b341">flagged yellow</b> when it no longer satisfies the <b>exit criteria</b>
-  — the model-sweep band sitting entirely on the held side at <b>c=15%</b> <i>and</i> the predicted high more
-  than <b>1.5°</b> from the bin (|bin&nbsp;dist|&gt;1.5); unflagged means both still hold.  Click a location
-  to open its Kalshi market.  Dollar columns: <b>cost</b> = paid for the open position, <b>mkt val</b> =
-  current mark, <b>payout</b> = collected if the held side wins.</p>
+<div class="sec">Positions <span class="dim" id="pos-meta"></span></div>
 __CRITERIA__
 <div class="surf-controls">
-  <div class="ctl"><span>Exit band <b id="pe-c-lab"></b>
-    <span class="dim">model band must stay one-sided below c% (NO) / above 100−c% (YES)</span></span>
-    <input type="range" id="pe-c" min="0" max="50" step="1"></div>
-  <div class="ctl"><span>Min |bin dist| <b id="pe-d-lab"></b>
-    <span class="dim">predicted high must stay this far (°F) from the bin</span></span>
-    <input type="range" id="pe-d" min="0" max="6" step="0.5"></div>
-  <button id="pos-refresh" title="re-fetch your Kalshi positions & live prices now">⟳ refresh positions</button>
+  <div class="ctl"><span>Exit band <b id="pe-c-lab"></b></span>
+    <input type="range" id="pe-c" min="0" max="50" step="1" title="model band must stay one-sided below c% (NO) / above 100−c% (YES)"></div>
+  <div class="ctl"><span>Min |bin dist| <b id="pe-d-lab"></b></span>
+    <input type="range" id="pe-d" min="0" max="6" step="0.5" title="predicted high must stay this far (°F) from the bin"></div>
+  <button id="pos-refresh" title="re-fetch your Kalshi positions & live prices now">⟳ refresh</button>
   <a class="rst" id="pe-reset">reset</a>
 </div>
 <table id="positions"><thead><tr>
@@ -2892,92 +2900,64 @@ __CRITERIA__
   <th title="gross payout if the held side settles in-the-money (qty × $1)">Payout</th>
   <th title="model probability band over the peak sweep">Model (sweep)</th>
   <th title="distance from predicted high to the bin">Bin dist</th>
-  <th title="peak-aware synth exit: pre-peak / past peak / post-peak with confirmed obs decline (relaxed exit bar); hover for the active bar">Peak</th>
-  <th title="exit criteria: c=15% band one-sided AND |bin dist|>1.5">Exit ok?</th>
+  <th title="peak-aware synth exit: pre-peak / past peak / post-peak with confirmed obs decline (relaxed exit bar)">Peak</th>
+  <th title="exit criteria: c% band one-sided AND |bin dist|>threshold">Exit?</th>
 </tr></thead><tbody></tbody></table>
-<details id="exitlog-wrap" open><summary class="exitlog-sum">Action log <span class="dim">(buys &amp; exits, today)</span> <span class="dim" id="exitlog-meta"></span></summary>
+<details id="exitlog-wrap"><summary class="exitlog-sum">Action log <span class="dim" id="exitlog-meta"></span></summary>
   <table id="exitlog"><thead><tr><th>Time</th><th>Event</th><th class="txt">Contract</th><th class="txt">Detail</th></tr></thead><tbody></tbody></table>
 </details>
 
-<h2>Surfaced opportunities <span class="dim" id="surf-meta"></span></h2>
-<p class="legend">A bin is surfaced only when its edge (model − Kalshi) is <b>robust to the assumed peak time</b>:
-  we re-pin the diurnal peak across the <b>sweep interval</b> and require, over those swept peaks —
-  <b class="yes">YES:</b> ≥ <b id="lg-p0">75</b>% give a positive edge <i>and</i> ≥ <b id="lg-p1">25</b>%
-  have (model &gt; <b id="lg-mp">75</b>% and edge &gt; +<b id="lg-me">20</b> pts), or
-  <b class="no">NO:</b> ≥ <span id="lg-p0b">75</span>% give a negative edge <i>and</i> ≥ <span id="lg-p1b">25</span>%
-  have (model &lt; <span id="lg-mpb">25</span>% and edge &lt; −<span id="lg-meb">20</span> pts).
-  <i>Plus</i> the model-probability <b>range</b> over the sweep must sit <b>entirely</b> on one side —
-  above <b id="lg-cHi">60</b>% (YES) or below <b id="lg-c">40</b>% (NO); an ambiguous range (e.g. 0–88%) fails.
-  <b>Every active city</b> is listed with its own per-location <b>sweep</b> slider
-  (defaults to 1–5pm, then the <b style="color:#f778ba">ensemble</b> peak ±1 sd of that station's own ensemble peak-time spread once loaded); a city is coloured
-  only when it has a surfaced opportunity (robust edge, inside its 12–7pm report window) —
-  <span class="yes">green = buy YES</span>, <span class="no">red = buy NO</span>.</p>
+<div class="sec" title="A bin surfaces when its model-vs-Kalshi edge is robust across a peak-time sweep: the model-probability range over the sweep must sit entirely on one side, with enough of the swept peaks edge-signed / strong. Green=buy YES, red=buy NO.">Surfaced opportunities <span class="dim" id="surf-meta"></span></div>
+<span id="lg-p0" style="display:none">75</span><span id="lg-p1" style="display:none">25</span>
+<span id="lg-mp" style="display:none">75</span><span id="lg-me" style="display:none">20</span>
+<span id="lg-p0b" style="display:none">75</span><span id="lg-p1b" style="display:none">25</span>
+<span id="lg-mpb" style="display:none">25</span><span id="lg-meb" style="display:none">20</span>
+<span id="lg-cHi" style="display:none">60</span><span id="lg-c" style="display:none">40</span>
 <div class="surf-controls">
-  <div class="ctl"><span>Report window <b id="rw-lab"></b> <span class="dim">(station local time)</span></span>
-    <div class="dual" id="rw-dual"><div class="dl-track"></div><div class="dl-fill" id="rw-fill"></div>
+  <div class="ctl"><span>Report window <b id="rw-lab"></b></span>
+    <div class="dual" id="rw-dual" title="station-local report window"><div class="dl-track"></div><div class="dl-fill" id="rw-fill"></div>
       <input type="range" id="rw-lo" min="600" max="1260" step="30">
       <input type="range" id="rw-hi" min="600" max="1260" step="30"></div></div>
-  <div class="ctl"><span>Peak sweep interval <span class="dim">(per-location)</span></span>
-    <span class="dim" style="font-size:0.78em;max-width:230px">Now set <b>per location</b> in the
-      table below — a window around each station's <b style="color:#f778ba">ensemble peak</b>
-      ±1 sd of its own ensemble peak-time spread (30m–2h). Drag the tiny slider in any row to override.</span></div>
-  <div class="ctl"><span>Max TTP <b id="ttp-lab"></b> <span class="dim">(time to ensemble peak)</span></span>
-    <input type="range" id="ttp-max" min="0" max="12" step="0.5"></div>
+  <div class="ctl"><span>Max TTP <b id="ttp-lab"></b></span>
+    <input type="range" id="ttp-max" min="0" max="12" step="0.5" title="max time to ensemble peak (h)"></div>
   <div class="knobs">
-    <label>≥% peaks edge-signed (p₀)<input type="number" id="k-p0" min="0" max="100" step="5"></label>
-    <label>≥% peaks strong (p₁)<input type="number" id="k-p1" min="0" max="100" step="5"></label>
-    <label>min model %<input type="number" id="k-mp" min="50" max="100" step="5"></label>
-    <label>min edge pts<input type="number" id="k-me" min="0" max="100" step="5"></label>
-    <label title="model_p range must sit entirely below c% (NO) or above (100−c)% (YES)">model band c%<input type="number" id="k-c" min="0" max="50" step="5"></label>
+    <label title="min % of swept peaks edge-signed">p₀<input type="number" id="k-p0" min="0" max="100" step="5"></label>
+    <label title="min % of swept peaks strong">p₁<input type="number" id="k-p1" min="0" max="100" step="5"></label>
+    <label title="min model %">mp<input type="number" id="k-mp" min="50" max="100" step="5"></label>
+    <label title="min edge pts">edge<input type="number" id="k-me" min="0" max="100" step="5"></label>
+    <label title="model_p range must sit entirely below c% (NO) or above (100−c)% (YES)">c%<input type="number" id="k-c" min="0" max="50" step="5"></label>
   </div>
   <a class="rst" id="surf-reset">reset</a>
 </div>
 <div class="surf-sort">Sort: <a id="sort-edge" onclick="setSurfSort('edge')">edge</a>
-  <a id="sort-tz" onclick="setSurfSort('tz')">time zone</a></div>
+  <a id="sort-tz" onclick="setSurfSort('tz')">tz</a></div>
 <table id="surfaced"><thead><tr>
   <th class="txt">Location</th><th title="time zone">TZ</th>
-  <th class="txt" title="per-location peak sweep window — 1–5pm until the ensemble peak ±1 sd of its own peak-time spread loads">Sweep</th>
-  <th title="time to ensemble predicted peak (hours), floored at 0">TTP</th>
+  <th class="txt" title="per-location peak sweep window — defaults to ensemble peak ±1sd">Sweep</th>
+  <th title="time to ensemble predicted peak (h), floored at 0">TTP</th>
   <th class="txt">Bin</th><th>Side</th><th>Kalshi</th>
-  <th>Model (sweep)</th><th>Edge</th><th title="share of swept peaks: edge-signed / strong">Support</th>
+  <th title="model probability over the peak sweep">Model</th><th>Edge</th><th title="share of swept peaks: edge-signed / strong">Support</th>
 </tr></thead><tbody></tbody></table>
 
-<h2>By location — chart &amp; model vs market <span class="dim" id="mm-meta"></span></h2>
-<p class="legend">Each row is one location: the 5-minute temperature chart (left) and its Kalshi
-  daily-high bins (right) — <b>market-implied</b> vs our <b>model</b> probability, <b>edge</b> =
-  model − market (pts), highlighted when |edge| ≥ 8 pts
-  (<span class="yes">green = buy YES</span>, <span class="no">red = buy NO</span>).
-  <br><b style="color:#58a6ff">━ 5-min temp</b> &nbsp; <b style="color:#58a6ff">○ hourly METAR</b> &nbsp;
-  <b style="color:#d29922">┄ HIGH edge</b> &nbsp; <b style="color:#a371f7">┄ LOW edge</b> &nbsp;
-  <b style="color:#3fb950">┄ reached</b> &nbsp; <b style="color:#f0883e">━ MADIS-max</b> &nbsp;
-  <b style="color:#58a6ff">┄ forecast</b>+<b style="color:#58a6ff">band</b> &nbsp;
-  <b style="color:#bc8cff">○ pred high</b> &nbsp;
-  <b style="color:#f778ba">┄ ensemble</b> (toggle per chart)</p>
+<div class="sec" title="5-min temp chart + Kalshi daily-high bins per location. Edge = model − market, highlighted when |edge| ≥ 8pts. Green=buy YES, red=buy NO.">By location <span class="dim" id="mm-meta"></span></div>
 <div id="loc-rows"></div>
 
-<h2>Ensemble peak forecast (multi-model) <span class="dim" id="ens-meta"></span></h2>
-<p class="legend">Independent cross-check from Open-Meteo's multi-model ensemble
-  (GFS · ICON · ECMWF · GEM, ~140 members). We don't trust the <b>absolute level</b>
-  (model grid temp ≠ the ASOS sensor Kalshi settles), but the <b>peak timing &amp; shape</b>
-  is a useful check on our fit. Peak temp / time are the per-member mean ± 1σ over today's
-  local day. Tick <b style="color:#f778ba">ensemble</b> beside any chart to overlay the curve.</p>
+<div class="sec" title="Open-Meteo multi-model ensemble (GFS/ICON/ECMWF/GEM). Peak timing/shape check, not absolute level.">Ensemble peak <span class="dim" id="ens-meta"></span></div>
 <table id="etable"><thead><tr>
-  <th class="txt">City</th><th>Peak °F (mean±σ)</th><th>Range °F</th>
-  <th>Peak time (local)</th><th>±σ</th><th>Members</th>
+  <th class="txt">City</th><th>Peak °F (μ±σ)</th><th>Range °F</th>
+  <th>Peak (local)</th><th>±σ</th><th>N</th>
 </tr></thead><tbody></tbody></table>
 
-<h2>Latest obs (5-min) <span class="dim" id="metar-meta"></span></h2>
+<div class="sec">Latest obs <span class="dim" id="metar-meta"></span></div>
 <table id="mtable"><thead><tr>
-  <th class="txt">City</th><th>Station</th><th>Temp °F</th><th>MADIS max</th><th>Day min</th>
+  <th class="txt">City</th><th>Stn</th><th>Temp °F</th><th>MADIS max</th><th>Day min</th>
   <th>Obs (Z)</th><th>Age</th><th>n</th>
 </tr></thead><tbody></tbody></table>
 
-<h2>Predicted daily high <span class="dim" id="fcast-meta"></span></h2>
-<p class="legend">MADIS HF-ASOS 5-minute series; forecast re-fit to it.
-  <b>± is the 95% interval</b>; <span class="yes">✓ peaked</span> = predicted peak time passed.</p>
+<div class="sec" title="± is the 95% interval; ✓ peaked = predicted peak time passed.">Predicted high <span class="dim" id="fcast-meta"></span></div>
 <table id="ftable"><thead><tr>
-  <th class="txt">City</th><th>Series</th><th>5min max °F <span class="dim">(settles)</span></th><th>Pred high °F</th>
-  <th>± 95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
+  <th class="txt">City</th><th>Series</th><th title="settles">5min max °F</th><th>Pred °F</th>
+  <th>±95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
 
 <script>
@@ -3004,14 +2984,19 @@ function fmtAge(s){ if(s==null) return '?'; return s<90?s+'s':Math.round(s/60)+'
 function renderStatus(){
   const o=DATA.obs_age_sec;            // time since newest MADIS observation
   const oCls=o==null?'dim':(o>900?'stale':(o<600?'fresh':'warn'));
-  const poll=DATA.refresh_age_sec;
+  const ea=DATA.ensemble_age_sec;
+  const eaCls=ea==null?'dim':(ea>2400?'stale':'dim');
   let e=DATA.errors&&DATA.errors.length?` <span class="no">[${DATA.errors.join('; ')}]</span>`:'';
   const pa=DATA.prices_age_sec;
   const paCls=pa==null?'no':(pa>120?'warn':'dim');
-  $('status').innerHTML=`newest obs <span class="${oCls}">${o==null?'?':fmtAge(o)} ago</span> `
-    +`<span class="dim">(MADIS 5-min · poll ${poll==null?'?':poll}s/${DATA.refresh_sec}s)</span> &nbsp;|&nbsp; `
-    +`Kalshi quotes <span class="${paCls}">${pa==null?'—':fmtAge(pa)+' ago'}</span> &nbsp;|&nbsp; `
-    +`${DATA.n_stations} stns &nbsp;|&nbsp; ${DATA.now}${e}`;
+  const armed=DATA.auto_exit_armed
+    ?'<span class="badge armed" title="live order placement armed on this host">ARMED</span>'
+    :'<span class="badge dry" title="dry-run — no live orders on this host">dry-run</span>';
+  $('status').innerHTML=`obs <span class="${oCls}" title="time since newest MADIS observation">${o==null?'?':fmtAge(o)}</span>`
+    +` <span class="dim">·</span> ens <span class="${eaCls}" title="ensemble data age">${ea==null?'—':fmtAge(ea)}</span>`
+    +` <span class="dim">·</span> quotes <span class="${paCls}" title="Kalshi price age">${pa==null?'—':fmtAge(pa)}</span>`
+    +` <span class="dim">·</span> ${DATA.n_stations} stns <span class="dim">·</span> ${DATA.now}`
+    +` ${armed}${e}`;
 }
 // Chart selection: persist the DESELECTED set, so stations default to selected
 // (including any that appear later).
