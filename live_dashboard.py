@@ -1528,7 +1528,9 @@ def evaluate_buy_candidates(payload):
         # said more rise was coming (settlement landed on the ensemble each time); the
         # winners are bins the ensemble itself supported.  No curve -> gate passes (the
         # ens_entry-is-None case above already blocked truly ensemble-less stations).
-        eh = _ens_day_high(ens_entry, b.get("icao"))
+        # ens_day_high is computed in build_payload from the raw curve (the curve
+        # itself is not shipped in the payload — reading it here silently no-ops).
+        eh = ens_entry.get("ens_day_high")
         if eh is not None:
             cap, flo = b.get("cap"), b.get("floor")
             if cap is not None and eh > float(cap) - AUTO_BUY_TAIL_ENS_MARGIN_F:
@@ -1540,6 +1542,8 @@ def evaluate_buy_candidates(payload):
                     "kalshi_p": b.get("kalshi_p"), "p_worst": round(p_worst, 4),
                     "edge": round(p_worst - yes_cost, 4), "yes_cost": round(yes_cost, 4),
                     "local_min": b.get("local_min"),
+                    # audit trail: gate inputs at entry (None = gate passed on missing)
+                    "ens_day_high": eh, "bin_floor": b.get("floor"), "bin_cap": b.get("cap"),
                     # ceiling passed to buy_contract: never fill a level above the
                     # validated lottery price
                     "max_cost": AUTO_BUY_TAIL_MAX_PRICE})
@@ -1644,7 +1648,9 @@ def auto_buy_check():
         _auto_exit_log({"event": "buy_signal", "ticker": tk, "city": c["city"], "bin": c["bin"],
                         "side": c["side"], "edge": c["edge"], "p_worst": c.get("p_worst"),
                         "kalshi_p": c["kalshi_p"], "dollars": AUTO_BUY_DOLLARS,
-                        "yes_cost": c.get("yes_cost"), "max_cost": c.get("max_cost")})
+                        "yes_cost": c.get("yes_cost"), "max_cost": c.get("max_cost"),
+                        "ens_day_high": c.get("ens_day_high"),
+                        "bin_floor": c.get("bin_floor"), "bin_cap": c.get("bin_cap")})
         try:
             res = buy_contract(tk, c["side"], AUTO_BUY_DOLLARS, max_cost=c.get("max_cost"))
             _auto_exit_log({"event": "buy_result", "ticker": tk, "result": res})
@@ -2103,6 +2109,11 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             "peak_z": peak_z,                       # local clock HH:MM
             "peak_sd_min": d.get("peak_hr_sd_min"),
             "peak_wall_min": (int(round(mh * 60)) if mh is not None else None),
+            # 2026-07-10: the raw curve never reaches the payload, so the auto-buy
+            # ensemble-in-bin gate must get its statistic computed HERE (the gate was
+            # a silent no-op from 07-07 to 07-10 because _ens_day_high saw no "curve"
+            # key and every entry took the missing-curve pass path).
+            "ens_day_high": _ens_day_high(d, ic, now_ts=now_ts),
         })
     ens_age = round(now_ts - last_ensemble) if last_ensemble else None
 

@@ -37,3 +37,13 @@
   winners were days where the ensemble ALSO sat ≥~2°F inside the bought bin (or the bin
   was already locked by day_max). Ensemble-vs-bin-boundary margin at entry is the
   discriminator; a 0.5–1.5°F ensemble gate lifts the backtest +$1029→+$1166 (n=3 winners).
+- 2026-07-10 — ENSEMBLE GATE WAS A NO-OP 07-07→07-10: payload ensemble entries carry
+  only summary fields (no "curve"), so _ens_day_high always returned None and every
+  entry took the missing-curve pass path. All 7 live entries (1W/6L, −$8.57) would have
+  been BLOCKED by a working gate. Fixed by computing ens_day_high in build_payload;
+  gate inputs now logged on buy_signal. Lesson: a gate that "passes on missing" fails
+  silent — always log the gate's input value on every trade.
+- 2026-07-10 — backtest_lotto_live.py is the reproducible backtest of the LIVE lotto
+  ruleset (backtest_lowfreq.py is the stale 07-06 config). 15d Jun26–Jul10: gated
+  +$1680 / minus-top-2 +$149; gate-off (what prod actually ran) minus-top-2 −$423;
+  margin sweep flat 0.5–1.5, cliff at 2.0; fail-closed missing-ensemble halves P&L.

@@ -53,3 +53,13 @@ Read this before proposing architectural or strategy changes.
   rejected — minus-top-2 collapses). Backtest: 37 pos/11d, 11 winners (1.0/day),
   6 win-days, +$1529, minus-top-2-winners +$285 (vs live baseline +$634 / −$67).
   MIN_EDGE 0.25 kept (inactive, flat 0.10–0.40). Missing ensemble = pass.
+
+- 2026-07-10 — **Ensemble-gate no-op bug fixed; gate value confirmed on 15d backtest**
+  — the 07-07 gate never ran live (payload lacked the curve; _ens_day_high always
+  None → pass). Fix: build_payload computes ens_day_high per station; the gate reads
+  the scalar; buy_signal logs ens_day_high/bin_floor/bin_cap for auditability. New
+  `backtest_lotto_live.py` (committed, reproducible — fixes the 07-07 scratchpad-only
+  sweep gap) over Jun-26..Jul-10: gated ruleset +$1680 / minus-top-2 +$149 vs gate-off
+  (what prod actually ran) +$1109 / minus-top-2 −$423. Margin kept at 1.0 (flat
+  0.5–1.5, degrades at 2.0); missing-ensemble=pass kept (fail-closed → 11 pos,
+  minus-top-2 −$7). Status: active, pending deploy.
