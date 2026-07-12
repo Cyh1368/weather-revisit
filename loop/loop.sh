@@ -44,7 +44,11 @@ CONTRACT: $(cat contract.md)" \
   SERVED=$(jq -r '.modelUsage | keys[0] // "claude-fable-5"' /tmp/c.json)
   [[ "$SERVED" != *fable* ]] && { echo "- rerouted: served $SERVED" >> memory/STATE.md; exit 2; }
 
-  jq -r '.result' /tmp/c.json > work-order.json
+  # models fence their JSON even when told not to; strip fences, then insist it parses
+  jq -r '.result' /tmp/c.json | sed -e '/^[[:space:]]*```/d' > work-order.json
+  jq empty work-order.json 2>/dev/null || {
+    echo "- FAILED: conductor emitted non-JSON (see work-order.json)" >> memory/STATE.md
+    echo "conductor emitted non-JSON" >&2; exit 4; }
   SKILL=$(jq -r .skill work-order.json); ACTION=$(jq -r .action work-order.json)
   [[ "$ACTION" == stop  ]] && { echo "- stop: nothing actionable" >> memory/STATE.md; exit 0; }
   [[ "$ACTION" == queue ]] && { echo "- queued: $SKILL — $(jq -r .item work-order.json)" >> memory/STATE.md; continue; }
@@ -54,6 +58,14 @@ CONTRACT: $(cat contract.md)" \
   git worktree remove --force "$WT" 2>/dev/null || true
   git branch -D "$BR" 2>/dev/null || true
   git worktree add "$WT" -b "$BR" >/dev/null
+  # check.sh imports collector.py -> Kalshi() (reads .env) and replayer.py (reads data/replay).
+  # Both are gitignored, so a worktree has neither. Link, never copy.
+  # Only data/replay is linked, never data/ itself: $WT/data must stay a real dir so a worker
+  # cannot create data/AUTO_EXIT_ARMED in the live tree (two armed hosts double-submit orders).
+  REPO="$(cd "$LOOP/.." && pwd)"
+  [[ -f "$REPO/.env" ]] && ln -sf "$REPO/.env" "$WT/.env"
+  mkdir -p "$WT/data"
+  [[ -d "$REPO/data/replay" ]] && ln -sfn "$REPO/data/replay" "$WT/data/replay"
   ( cd "$WT" && claude -p "$(cat "$LOOP/workers/implement.md")
 WORK ORDER: $(cat "$LOOP/work-order.json")" \
       --model "$WORKER" --effort medium \
@@ -76,7 +88,8 @@ DIFF: $DIFF" \
   ./scripts/log-cost.sh verifier 0.40
 
   # 5 GATE: deterministic; then ledger; ship only at auto tier
-  if [[ "$V" == PASS* ]] && ( cd "$WT" && "$LOOP/guardrails/verify.sh" ); then
+  # the worktree's OWN guardrail, or it cd's back to the main repo and greenlights an untested diff
+  if [[ "$V" == PASS* ]] && ( cd "$WT" && bash "$WT/loop/guardrails/verify.sh" ); then
     ./scripts/trust-log.sh "$SKILL" pass
     if [[ "$(./scripts/trust-log.sh --tier "$SKILL")" == auto ]]; then
       ( cd "$WT" && git commit -qm "loop: $SKILL" && gh pr create --fill || true )
