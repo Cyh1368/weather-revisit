@@ -1,9 +1,14 @@
 ## acts alone
 
 - fix lint/syntax/import errors in scripts/check.sh output
-- update loop/memory/STATE.md with new findings
 - label or triage issues in docs/context/
 - backtest refinements to forecast.py model parameters
+
+## never dispatch as work
+
+- anything under loop/memory/ — it is gitignored, so a worker can produce no
+  tracked diff and the gate must fail it. loop.sh maintains STATE.md itself;
+  triage regenerates FINDINGS.md. Never make it a work order.
 
 ## queues for me
 
