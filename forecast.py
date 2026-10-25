@@ -5,7 +5,8 @@ Diurnal daily-HIGH forecast (shared by collector.py and dashboard.py).
 Air temperature over a day is dominated by a single 24-hour cycle, so we fit a
 truncated Fourier series (harmonic regression) by ordinary least squares and read
 the day's predicted high — its value, a 95% uncertainty, and the time the peak is
-reached — off the fitted curve.  See FORECAST_MODEL.md for the full write-up.
+reached — off the fitted curve.  See docs/research/forecast/FORECAST_MODEL.md
+for the full write-up.
 
 Pure Python (no numpy) to stay memory-light on the 2 GB collector box.
 """
@@ -88,10 +89,26 @@ def _chol(M):
     return L
 
 
+def distribution_quantile(dist, probability):
+    """Smallest outcome whose cumulative probability reaches the requested level."""
+    if not dist or not 0 <= probability <= 1:
+        raise ValueError("a nonempty distribution and probability in [0, 1] are required")
+    total = sum(dist.values())
+    if total <= 0 or any(v < 0 for v in dist.values()):
+        raise ValueError("probability mass must be nonnegative with a positive total")
+    target = probability * total
+    cumulative = 0.0
+    for outcome, mass in sorted(dist.items()):
+        cumulative += mass
+        if cumulative >= target:
+            return outcome
+    return max(dist)
+
+
 def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                     day_end_epoch=None, n_sims=N_SIMS, halfwidths=None,
                     peak_end_epoch=None, max_remaining_rise=MAX_REMAINING_RISE_F,
-                    wx_state=None, peak_sec=PEAK_SEC):
+                    wx_state=None, peak_sec=PEAK_SEC, rng=None):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
     ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
@@ -122,8 +139,13 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     ``fetch_metar.classify_wx``.  Active precip/fog caps how far the afternoon can
     still climb and widens the band; ``None`` (or the identity factors a dry day
     yields) leaves the model unchanged.  See
-    recent-weather-forecast/08-precipitation-and-weather-effects.md.
+    docs/research/intraday-weather/08-precipitation-and-weather-effects.md.
     """
+    # A caller-owned generator makes concurrent dashboard requests reproducible
+    # without reseeding or consuming another request's random stream.
+    rng = rng if rng is not None else random
+    if day_end_epoch is not None and (not isinstance(n_sims, int) or n_sims <= 0):
+        raise ValueError("n_sims must be a positive integer")
     if not temps:
         return None
     # Weather modulation (Levers 1 & 2).  Default = identity: a dry day, a missing
@@ -408,7 +430,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
             sd_inn = sigma_pred * math.sqrt(max(0.0, 1.0 - rho * rho))
             counts = {}
             for _ in range(n_sims):
-                z = [random.gauss(0.0, 1.0) for _ in range(p)]
+                z = [rng.gauss(0.0, 1.0) for _ in range(p)]
                 bstar = [beta[a] + sigma_pred * sum(L[a][k] * z[k] for k in range(a + 1))
                          for a in range(p)]
                 # The observed running max's true value is uniform over its own
@@ -416,17 +438,19 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                 # but only ±0.5°F if a whole-°F METAR/SPECI reading is the max
                 # — collapsing the high distribution onto that value.
                 e = e_last
-                pk = obs_max + random.uniform(-obs_max_hw, obs_max_hw)
+                pk = obs_max + rng.uniform(-obs_max_hw, obs_max_hw)
                 for bv, cap in zip(bvecs, caps):
                     m = sum(bstar[a] * bv[a] for a in range(p))
-                    e = rho * e + random.gauss(0.0, sd_inn)
+                    e = rho * e + rng.gauss(0.0, sd_inn)
                     v = min(m + e, cap)               # clip at the step's decaying cap
                     if v > pk:
                         pk = v
-                k = int(round(pk))
+                k = math.floor(pk + 0.5)
                 counts[k] = counts.get(k, 0) + 1
             inv = 1.0 / n_sims
-            high_dist = {k: round(c * inv, 4) for k, c in sorted(counts.items())}
+            # Keep the probability measure normalized internally. Round only at
+            # display boundaries, not before moments, quantiles, or bin sums.
+            high_dist = {k: c * inv for k, c in sorted(counts.items())}
 
     return {
         "predicted_high": round(predicted_high, 1),

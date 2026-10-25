@@ -29,8 +29,8 @@ Follow `fetch_metar.py` shape: import-safe, per-item error handling, cadence
 respectful of quotas (see GOTCHAS on Open-Meteo). Wire into `collector.py`.
 
 ## Research / backtest
-Standalone script + top-level dated `*.md` writeup (see `backtest_lowfreq.py` +
-`STRATEGY_REVIEW_2026-07-06.md`). Reads from `data/history/`. Don't touch live
+Standalone script + dated writeup under `docs/research/strategy/` (see
+`backtest_lowfreq.py` + `../research/strategy/STRATEGY_REVIEW_2026-07-06.md`). Reads from `data/history/`. Don't touch live
 modules.
 
 ## Verify anything

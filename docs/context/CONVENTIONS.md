@@ -15,9 +15,9 @@
   reads of daily CSVs. Example: `replayer.TickFile`.
 - **Import hygiene**: modules must be import-safe (no threads, no network at
   import). Guard runtime startup under `if __name__ == "__main__"`.
-- **Research writeups**: top-level `*.md`, dated in the name where relevant
-  (`TRADE_REVIEW_2026-06-29.md`); forecasting deep-dives in
-  `recent-weather-forecast/`.
+- **Research writeups**: live under `docs/research/`, grouped by forecast,
+  strategy, and intraday-weather topic. Dated reports keep their date in the
+  filename (for example `strategy/TRADE_REVIEW_2026-06-29.md`).
 - **Error handling in fetchers/engines**: fail per-item, not globally — one
   timed-out series must not blank the sweep (see the per-series fetch in
   `live_dashboard.py`, commit `355aead`).

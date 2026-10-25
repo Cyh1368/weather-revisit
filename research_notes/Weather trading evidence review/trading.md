@@ -1,0 +1,68 @@
+# Trading decisions and statistical evidence
+
+## Which historical decisions have support?
+
+### Takeaway
+Observation-source validation, explicit settlement rules, executable-side pricing and strict risk limits are sound controls. The evidence supports retiring the old model-edge NO leg as a decision about this archive, but does not prove that the replacement YES leg beats the market.
+
+### Cited Findings
+- The archived July 7 decision says the model-edge NO leg lost at every tested edge threshold in an 11-day replay, and that trailing stops worsened results. This is a reasonable reason to stop that specific implementation; the sweep was exploratory and short. [Decision log](../../docs/context/DECISIONS.md); [live code](../../live_dashboard.py).
+- The earlier manual versus auto review reconciled 1,260 fills into 179 manual and 101 auto lots. Manual P&L was +$37.86 and auto +$55.32 over the stated window, but the manual style's concentrated Seattle NO losses were −$30 and −$20. A positive realized P&L in this short window cannot show repeatable edge. [Strategy review](../../docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md).
+- The settlement-lag thesis is conditionally valid for a contract whose authoritative settlement quantity is the same station/day maximum as the observation: once a valid observed high exceeds a bin cap, that bin cannot win. The old study used 758 historically locked markets but states that most residual price opportunities vanished within the crossing minute and the realistic fill estimate was only 25% of quoted opportunities. It also acknowledges bad real-time ticks, source mismatch and timing errors. [Settlement-lag review](../../docs/research/strategy/SETTLEMENT_LAG_STRATEGY.md); [Kalshi weather guidance](https://help.kalshi.com/en/articles/13823837-weather-markets).
+- The source must be read from each market's current rules. The repository dates its observation-floor validity to August 13 and keeps both auto-buy paths off for later events after a claimed move to The Weather Company. Kalshi's general help page currently says NWS for daily and The Weather Company for hourly, so the general page and the repository disagree; neither is a substitute for the specific market rules. [Live gate](../../live_dashboard.py); [Kalshi weather guidance](https://help.kalshi.com/en/articles/13823837-weather-markets); [Kalshi partnership announcement](https://news.kalshi.com/p/kalshi-weather-company-partnership).
+- The cross-bin arbitrage identity is mathematically valid only for a complete, exclusive bucket partition, with all legs executed and fees included. The repository's own live tests show a six-leg Austin attempt filled only five legs and required a loss-making unwind, and a complete Denver fill lost after fees. [Arbitrage review](../../docs/research/strategy/ARB_SCANNER.md).
+- Historical fixed-time 95% interval checks in the existing offline audit find conservative definite misses of 93/244 (38.1%) at noon and 33/258 (12.8%) at 15:00, based on the eventual winning bin. This shows the archived point/interval forecasts often understated uncertainty during trading hours; it is a lower bound because the exact settlement temperature was unavailable. [Audit results](../../research/trading-audit/audit_results.json); [audit method](../../research/trading-audit/audit_existing.py).
+
+### Inferences
+- Keeping auto-buy disabled is supported pending validation of the new settlement source and current forecast calibration. Observation-floor signals should be described as conditional on source and quality checks, rather than unqualified guaranteed wins.
+- The observation band, source freshness, conservative sizing, and fee-aware executable-price checks are defensible controls. Their particular numerical margins and trigger values still need validation.
+- The portfolio can be profitable over the archive without the model probabilities being accurate; outcome selection and payout concentration can explain that apparent conflict.
+
+### Gaps
+- I found no reconciled account-level ledger covering orders, fills, fees, cash flows and settlements that proves live net return by strategy. `trades.json` is empty and available logs are not a substitute. [Trade file](../../trades.json); [historical review](../../docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md).
+- I could not verify the August settlement-source change for each presently traded ticker from its primary contract rules in this local archive; the general Kalshi page conflicts with the code comment. The next agent should capture market-specific rules and source fields at listing/decision time. [Live gate](../../live_dashboard.py); [Kalshi weather guidance](https://help.kalshi.com/en/articles/13823837-weather-markets).
+
+## Which profitability and probability claims fail scrutiny?
+
+### Takeaway
+The cheap-tail YES thresholds and reported P&L are hypotheses selected on the same short archive, with future-information joins, proxy/live model differences and unverified fills. The archive does not provide an independent estimate of market-beating return.
+
+### Cited Findings
+- Re-running the existing cached-outcome proxy on all 15 June 26–July 10 files gives 42 positions, 11 winners and +$1,680.43 under hypothetical $25 sizing; the largest two modeled wins are +$1,133.25 and +$398.36, or 91.1% of total modeled profit. Removing them leaves +$148.82. Reproduce offline with `.venv/bin/python -c 'import backtest_lotto_live as b,json; r=json.load(open(b.CACHE)); ds=["2026-06-%02d"%d for d in range(26,31)]+["2026-07-%02d"%d for d in range(1,11)]; b.report("cached baseline",b.run(ds,r),len(ds))'`. [Proxy implementation](../../backtest_lotto_live.py); [stored audit result](../../research/trading-audit/audit_results.json).
+- These 15 files are not 15 observed profit/loss days in the proxy: the cached outcomes contain no July 10 markets, and the reported positions cover only ten event dates through July 6. Across 2,802 distinct quoted tickers, 408 lack cached outcomes; the proxy skips tickers without a result. The script's full `main()` tries a network refresh and may fail in an offline sandbox. [Proxy skip](../../backtest_lotto_live.py); [audit inventory](../../research/trading-audit/audit_results.json).
+- The July 7 review tuned ensemble margin, minimum probability, maximum ask, entry hour and an edge guard on the same 11-day span. Its missing-ensemble-pass choice partly preserved a major winning tail. That is outcome-informed model selection. Parameter plateaus and removal of the largest winners show fragility but are not a held-out return estimate or confidence bound. [July 7 review](../../docs/research/strategy/STRATEGY_REVIEW_2026-07-07.md); [backtest overfitting research](https://escholarship.org/uc/item/4w1110bb).
+- Both lotto backtests join the last forecast and last quote in each 10-minute text bucket. The existing audit found a later forecast paired with an earlier quote for 33,256/127,942 joined market rows (26.0%); the median lead was 120 seconds and maximum 300 seconds. These joins violate the strict input-available-before-price requirement, so the documentation's blanket “no look-ahead” claim is false. This counts exposed rows, not a measured P&L distortion. [Proxy join](../../backtest_lotto_live.py); [audit results](../../research/trading-audit/audit_results.json).
+- The proxy uses a clipped Gaussian with fixed ±1.5°F and sigma factors. The live candidate builder instead uses Monte Carlo high distributions swept over peak time and ±1°F magnitude, with an ensemble entry required before considering a station. Therefore the backtest is not a replay of the deployed decision function. [Proxy model](../../backtest_lotto_live.py); [live candidate code](../../live_dashboard.py).
+- The proxy accumulates displayed top-of-book size at repeated ticks without evidence that it would fill after earlier simulated consumption, and approximates taker fees by `0.07*p*(1-p)*n`. Kalshi's published fee schedule specifies rounding and product-specific schedules, so historical actual fee terms must be joined by market and trade. [Fill loop](../../backtest_lotto_live.py); [Kalshi fee schedule](https://kalshi.com/docs/kalshi-fee-schedule.pdf).
+- The proxy treats strike bounds as `(floor, cap]` in `bin_prob`, while archived integer temperature bin labels require a settlement rounding map (for example a displayed “71° to 72°” bin spans the continuous values that settle to those integers). This is another probability/model-parity issue. [Proxy probability](../../backtest_lotto_live.py); [archived quote data](../../data/history/prices_2026-06-29.csv).
+- The July 6 review admits the old rule's worst-case model P(YES) ≥85% selected only 12% realized wins in its sample. This is direct evidence that the claimed probabilities cannot be read as calibrated odds, even if selective cheap buys might still have value. [July 6 review](../../docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md).
+
+### Inferences
+- The +$1,680 proxy result is a debugging baseline, not expected future P&L. Price, selection, data availability, outcome source and execution need prospective replay and live reconciliation.
+- Buying a contract because it costs 2–10 cents is not an edge: expected net return requires event probability above executable cost plus fees and adverse execution. The current 0.80 probability threshold does not have the calibration support needed for that comparison.
+- “Minus top two winners” is a concentration stress test, not an honest central estimate as the July review calls it. Date-level resampling would still be weak with only ten active event dates and a rule tuned on those same dates.
+
+### Gaps
+- No preserved historical snapshot of the full live Monte Carlo PMF, complete inputs and model version exists for a faithful past replay. No untouched post-selection sample across the current settlement regime appears in this archive.
+- Missing labels may be systematic, and the exact effect of same-bucket look-ahead on selected trade P&L is not quantified. These require a corrected as-of join and replay before any profitability conclusion.
+
+## What should the next coding agent measure?
+
+### Takeaway
+Build an immutable as-of evaluation and execution ledger, freeze one comparison before collecting a fresh period, and judge both probability quality and net executable return against contemporaneous market prices.
+
+### Cited Findings
+- The existing audit script already streams forecast and price files, resolves cached winning-bin labels, checks historical intervals at station-local times and detects temporal joins. It can be extended without replacing this work. [Audit script](../../research/trading-audit/audit_existing.py); [audit output](../../research/trading-audit/audit_results.json).
+- The current live auto-buy and auto-exit switches are off, and the old settlement-source cutoff blocks post-August 13 auto-buys even if the buy switch is enabled. [Live settings](../../live_dashboard.py).
+- Proper scoring rules such as Brier and logarithmic scores assess predictive probabilities and discourage unsupported confidence; they answer a different question than fee-adjusted P&L. [Gneiting and Raftery research](https://sites.stat.washington.edu/people/raftery/Research/PDF/Gneiting2007jasa.pdf).
+
+### Inferences
+1. Capture every candidate and rejection with market-specific rules/source text, station mapping, contract strike bounds, observation and forecast issue/receipt times, quote capture time, decision time, model version, full distribution, ensemble members, ask/bid depth and fee schedule. Keep immutable raw records plus corrections.
+2. Rebuild one as-of replay that invokes the current decision/probability functions, joins only information available by decision time and only quotes still executable then. Add boundary cases for rounding, DST, missing ensemble, and a forecast arriving later in the same ten-minute bucket. Record counterfactual buy and no-buy decisions.
+3. Reconcile order IDs to fills, actual prices, fees, exits and settlement transfers. For multi-leg opportunities, record all legs and incomplete executions. Group errors and P&L by station-day and date because intraday ticks and bins are strongly dependent.
+4. Freeze a primary prospective hypothesis before looking at new returns: the current model after calibration has lower paired Brier/log loss than the market-implied baseline on the same station-day decisions, and its selected trades have positive net executable return. Separately preregister ensemble-filter and physical-lock hypotheses. Use rolling-origin training only and a later untouched period, with calendar-date block uncertainty and concentration sensitivity. A 90-day collection period can be a starting plan, but extend until enough independent decision days and resolved opportunities exist.
+5. Evaluate score, calibration, 50/80/95% temperature coverage, realized outcome frequency by quoted model-probability band, net return after actual fees/slippage, fill probability, drawdown and top-trade contribution. Set a predeclared minimum economically useful edge and stop rule. Require a positive lower uncertainty bound for that edge before enabling automated sizing.
+
+### Gaps
+- The present archive cannot establish a numeric sample-size target for a small market edge because date-level score/return variance under the revised settlement source has not been measured. The prospective pilot should estimate this variance, then lock sample size before final testing.
+- No current market-beating parameter or source-specific observation floor can be recommended from this evidence.

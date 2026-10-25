@@ -1,7 +1,7 @@
 # Forecast upgrades: solar-phase anchoring + AR(1) band + daily-high distribution
 
 Three changes to the intraday daily-high model, from the research in
-[`recent-weather-forecast/`](recent-weather-forecast/). They replace the three weakest parts of the
+[`intraday-weather/`](../intraday-weather/). They replace the three weakest parts of the
 original harmonic-OLS forecast (see `FORECAST_MODEL.md`): the ill-conditioned free-phase mean, the
 iid uncertainty band, and the absence of a tradeable per-bin probability.
 

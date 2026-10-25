@@ -7,7 +7,7 @@ Read this before proposing architectural or strategy changes.
   observable intraday; YES adds data-noise risk for no extra edge. Status: active.
 - 2026-06 — **Treat observations as bands, not points** (`MADIS_HW_F`,
   `METAR_HW_F`, synth-margin bars) — MADIS is whole-°C, METAR whole-°F, and NWS
-  settles on the continuous max (`QUANTIZATION_FINDINGS.md`). Status: active.
+  settles on the continuous max (`../research/forecast/QUANTIZATION_FINDINGS.md`). Status: active.
 - 2026-06 — **Per-host arm marker `data/AUTO_EXIT_ARMED`** instead of env-only —
   persistent arming across restarts; only Lightsail is armed. Status: active.
 - 2026-06-26 — **Rolling-5-min ASOS pipeline** (`asos_temp.py`) to match Kalshi
@@ -15,13 +15,13 @@ Read this before proposing architectural or strategy changes.
   live `collector.py`.
 - 2026-06-29 — **Post-loss hardening**: synth margin 1.5→2.5°F, +2°F magnitude
   sweep gate, peak-aware exit bars, signal-armed stops — model fired
-  `peak_reached` early and under-predicted highs (`TRADE_REVIEW_2026-06-29.md`).
+  `peak_reached` early and under-predicted highs (`../research/strategy/TRADE_REVIEW_2026-06-29.md`).
   Status: active.
 - 2026-07 — **6h-max floor by coverage window** (`sixmax`) — issuance-based floor
   leaked early-AM values. Status: active.
 - 2026-07-06 — **Low-frequency lotto-tail direction**: prefer rare big wins on
   cheap "or below" tails over scalps (`backtest_lowfreq.py`,
-  `STRATEGY_REVIEW_2026-07-06.md`). Status: research, not live.
+  `../research/strategy/STRATEGY_REVIEW_2026-07-06.md`). Status: research, not live.
 - 2026-07-06 — **Rationalized E/X ruleset approved but deferred** — signal-armed
   stop to replace exit rules 2/6/7/4; implement only when asked. Status: deferred.
 - 2026-07-07 — **Context reorg**: lean CLAUDE.md + `docs/context/` + skills;
@@ -63,3 +63,23 @@ Read this before proposing architectural or strategy changes.
   (what prod actually ran) +$1109 / minus-top-2 −$423. Margin kept at 1.0 (flat
   0.5–1.5, degrades at 2.0); missing-ensemble=pass kept (fail-closed → 11 pos,
   minus-top-2 −$7). Status: active, pending deploy.
+
+- 2026-10-25 — **Do not resume automatic weather buys under the July rules** —
+  Kalshi's dated event rules say daily-temperature settlement moved from NWS to
+  The Weather Company effective 2026-08-14. The historical strategy evidence
+  ends before that source change; current source mapping and calibrated odds are
+  unverified. `auto_buy_check` now fails closed for later dates even if its
+  enable flag is switched on. The YES order price ceiling also preserves the
+  candidate's stated minimum gross edge at every fill. Status: active pending
+  source reconciliation and prospective validation (see
+  `../../reports/Weather trading evidence review.md`).
+
+- 2026-10-25 — **Show event-specific TWC provenance with a public NWS proxy** —
+  Kalshi's market-list API carries `rules_primary` and a CLI climate code for
+  each event. The Weather Company portal says its US Daily Climate values
+  relay NWS/NOAA CLI reports, with CF6 fallback. The dashboard now displays
+  that rule source, a direct TWC portal link, a sampled ASOS high and dated NWS
+  CLI reports. It no longer treats NWS observation floors as impossible-bin
+  proofs for post-transition markets. The public TWC portal is free to view,
+  but its terms restrict automated collection, so no portal poller was added.
+  Status: active; source agreement needs longer prospective validation.

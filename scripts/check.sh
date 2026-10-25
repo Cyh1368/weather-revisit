@@ -9,19 +9,23 @@
 #      semantics; plain python, no pytest in this repo)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+PYTHON="${PYTHON:-python3}"
 
-echo "[1/3] byte-compile all tracked python files"
-git ls-files '*.py' | xargs python3 -m py_compile
+echo "[1/3] byte-compile all repository Python files"
+# Use the working tree rather than Git's index so a staged or unstaged directory
+# reorganization is verified before it is committed. Runtime data is excluded.
+find . -type f -name '*.py' -not -path './.git/*' -not -path './data/*' \
+  -not -path './.venv/*' -not -path './venv/*' -print0 | xargs -0 "$PYTHON" -m py_compile
 echo "      OK"
 
 echo "[2/3] import the live modules"
 # NOT in this list: peak_robustness.py (hits a running dashboard's API at import
 # time — it is a standalone script, never import it from library code).
-python3 -c "import live_dashboard, collector, replayer, forecast, dashboard, \
+"$PYTHON" -c "import live_dashboard, collector, replayer, forecast, dashboard, \
 asos_temp, fetch_madis, fetch_metar, fetch_ensemble, kalshi_auth"
 echo "      OK"
 
 echo "[3/3] unit tests (test_asos_temp.py)"
-python3 test_asos_temp.py
+"$PYTHON" test_asos_temp.py
 
 echo "ALL CHECKS PASSED"

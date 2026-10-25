@@ -1,0 +1,3 @@
+# astra-prompt-1024.md
+
+Go through this repository. Many of the trading decisions made previously are not based on solid statistical analyses, which led to a loss during trading. Identify what decisions are valid and which aren't. Also do a deep research into how the visualization display is currently calculating the odds and what data it uses; identify what can be fixed/improved to beat the market. If you need to collect data over a period of time to answer hypotheses, write down the proposal and another coding agent will build it later. Your job is to use existing data and framework to find what can be improved, then do what you can do for now, and plan what should be done next

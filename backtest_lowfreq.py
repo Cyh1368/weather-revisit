@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Backtest for the low-frequency "lotto-tail" strategy (see STRATEGY_REVIEW_2026-07-06.md).
+"""Backtest for the low-frequency "lotto-tail" strategy (see
+docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md).
 
 Replays data/history/{forecasts,prices}_*.csv tick-by-tick (10-min buckets, no
 look-ahead), buys YES on markets where the model's WORST-CASE probability
@@ -19,12 +20,12 @@ HIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "history
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "market_results_cache.json")
 
 # Strategy constants (2026-07-06 sweep over Jun-26..Jul-06 tick history; see
-# STRATEGY_REVIEW_2026-07-06.md for the full grid and the per-knob sensitivity)
+# docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md for the full grid and the per-knob sensitivity)
 P_MIN = 0.85        # worst-case model prob after robustness sweep
 MAX_PRICE = 0.30    # only lottery-priced entries -> big convex payoffs
 MIN_EDGE = 0.25     # worst-case prob minus ask
 STAKE = 25.0        # max $ accumulated per market per day
-BIAS_F = 0.5        # settlement max ~ sampled max + bias (QUANTIZATION_FINDINGS.md)
+BIAS_F = 0.5        # settlement max ~ sampled max + bias (docs/research/forecast/QUANTIZATION_FINDINGS.md)
 HOURS = range(18, 24)   # UTC entry window: pre-18h entries doubled the losing bleed
 SIGMA_FLOOR = 2.0   # forecast sigma_f collapses too early (2026-06-29 post-mortem);
                     # floor it so "confident" tails need a real margin, not a tight CI

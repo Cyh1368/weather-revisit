@@ -1,5 +1,13 @@
 # Weather dashboard API
 
+Current Kalshi daily-temperature rules cite The Weather Company. NWS CLI,
+MADIS and METAR values exposed here are comparison or intraday proxy data,
+not verified Weather Company settlement values. `GET /api/data` includes a
+`settlement_sources` array with the event's source and climate code parsed from
+Kalshi rules, a link to the public TWC Daily Climate page, the observed ASOS
+high so far, and dated NWS CLI reports. After August 13, 2026, NWS observation
+floors no longer mark current model-market bins impossible.
+
 Two JSON endpoints expose **everything** the live dashboard shows, so the dashboard is
 fully reconstructable programmatically. The parts that need human judgment on the
 dashboard — the **fit-window bar** and the **peak-time slider** — are *inputs* to the
@@ -80,8 +88,8 @@ All measured weather data, per station.
           "uncertainty_half_width_f": 0.5,   // whole-°F native -> ±0.5°F
           "n": 16, "points": [ ... ]
         },
-        "sixmax": {                     // settlement-grade 6-hour-max (a hard floor on the high)
-          "description": "6-hour maximum from the METAR 1xxxx remark — settlement-grade (0.1°C)",
+        "sixmax": {                     // NWS observation proxy for TWC settlement
+          "description": "NWS ASOS 6-hour maximum from the METAR 1xxxx remark; TWC settlement proxy (0.1°C)",
           "uncertainty_half_width_f": 0.09,
           "day_six_max_f": 77,          // today's highest 6h-max so far (whole °F)
           "n": 2,
@@ -102,8 +110,8 @@ All measured weather data, per station.
 ```
 
 Notes:
-- `day_max_f` is the running observed max — the hard, already-realized lower bound on the
-  daily high. `sixmax.day_six_max_f` is the settlement-grade version.
+- `day_max_f` is the running observed ASOS max. Neither it nor
+  `sixmax.day_six_max_f` is a proven hard bound on the current TWC settlement.
 - A **large `dewpoint_depression_f`** (e.g. 45°+) marks a very dry air mass — those
   stations heat fast and the daily high is harder to forecast (the model tends to
   under-predict their sustained afternoon rise).

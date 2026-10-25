@@ -7,17 +7,39 @@ robustness sweeps. It runs as one process — `live_dashboard.py` (dashboard,
 data collectors, auto-buy and auto-exit engines, port 8099) — fed by
 `collector.py` on a Lightsail box, with `forecast.py` as the model.
 
-This README documents the **methodology**. For operations (commands,
-deployment, gotchas) see [`CLAUDE.md`](CLAUDE.md). Two earlier strategies
+This README documents the **methodology**. For the current operating state,
+repository map, historical timeline, and development handoff, start with
+[`docs/REPOSITORY_GUIDE.md`](docs/REPOSITORY_GUIDE.md). For operations
+(commands, deployment, gotchas) see [`CLAUDE.md`](CLAUDE.md). Two earlier strategies
 (settlement-lag and cross-bucket arb) are parked; see
 [Parked strategies](#parked-strategies).
+
+## Current operational status
+
+The dashboard and collectors are maintained. **Automatic entry and exit are
+both disabled in code** (`AUTO_BUY_ENABLED = False` and
+`AUTO_EXIT_ENABLED = False`, as of 2026-07-10), so a local run is
+observational and does not place orders. The historical NO-only model-edge
+entry leg was deleted on 2026-07-07; the latest experimental entry leg is
+lotto-tail **YES**, while the separately model-free guaranteed-win **NO** path
+remains implemented. Do not treat the historical NO-only discussion below as
+the currently enabled strategy.
 
 ---
 
 ## The trade
 
-Kalshi's daily-high markets settle on the **NWS Climatological Report (Daily)**
-maximum — the *continuous* sensor max, rounded half-up to a whole °F and grouped
+**Current settlement notice (October 2026):** Kalshi's event rules name The
+Weather Company as the verifier. Its public Daily Climate page says US values
+relay NWS/NOAA CLI reports, with CF6 as a backup. The dashboard now shows each
+event's source code from Kalshi's rules, a direct link to that page, and NWS
+CLI/ASOS values labeled as proxies. The old automatic entry rules remain
+blocked. The strategy discussion below describes the pre-August research and
+must not be read as a current validated trading plan. See
+[`Weather Company settlement data`](reports/Weather%20Company%20settlement%20data.md).
+
+Historically, the NWS Climatological Report (Daily) supplied the daily-high
+maximum, rounded to a whole °F and grouped
 into 2°F bins plus open-ended tails. The market prices each bin all day; our
 model prices them too. When the model says a bin is very unlikely and the
 market still charges meaningfully for it, we buy **NO** on that bin — but only
@@ -36,7 +58,7 @@ for no extra edge.
 
 Everything downstream depends on treating observations as **bands, not
 points**. The findings (all verified empirically, details in
-[`QUANTIZATION_FINDINGS.md`](QUANTIZATION_FINDINGS.md)):
+[`QUANTIZATION_FINDINGS.md`](docs/research/forecast/QUANTIZATION_FINDINGS.md)):
 
 - **Settlement exceeds any sample.** The NWS max is continuous; a peak between
   observations is still counted. The settled high routinely lands ~1°F above
@@ -79,7 +101,7 @@ and sweeping the pin 14:00↔16:00 moves the prediction a median of only 1.7°F 
 pinning buys enormous stability for a tiny bias. The pin defaults to a
 **per-station peak prior** (coastal/Gulf stations genuinely peak early via sea
 breeze; continental/desert stations climb into mid-afternoon; see
-[`peak-timing-report.md`](peak-timing-report.md)) and is exactly the parameter
+[`peak-timing-report.md`](docs/research/forecast/peak-timing-report.md)) and is exactly the parameter
 the robustness sweep (§5) later perturbs.
 
 Around the mean curve:
@@ -102,16 +124,16 @@ Around the mean curve:
 - **Peak-latch gate.** `peak_reached` (which collapses the CI onto the obs max)
   may only fire on a confirmed turnover or once the clock has actually reached
   the pinned peak — the 2026-06-29 loss came from latching hours early
-  ([`TRADE_REVIEW_2026-06-29.md`](TRADE_REVIEW_2026-06-29.md)).
+  ([`TRADE_REVIEW_2026-06-29.md`](docs/research/strategy/TRADE_REVIEW_2026-06-29.md)).
 - **Weather awareness.** Present weather (rain/fog from METAR) scales the model
   through two levers: active precip caps how far the afternoon can still climb
   (decaying with horizon, so a clearing day recovers) and widens the predictive
   spread. Dry days are untouched. See
-  `recent-weather-forecast/08-precipitation-and-weather-effects.md`.
+  `docs/research/intraday-weather/08-precipitation-and-weather-effects.md`.
 
-Full write-ups: [`FORECAST_MODEL.md`](FORECAST_MODEL.md),
-[`FORECAST_AR1_DISTRIBUTION.md`](FORECAST_AR1_DISTRIBUTION.md), and the
-research deep-dive in [`recent-weather-forecast/`](recent-weather-forecast/).
+Full write-ups: [`FORECAST_MODEL.md`](docs/research/forecast/FORECAST_MODEL.md),
+[`FORECAST_AR1_DISTRIBUTION.md`](docs/research/forecast/FORECAST_AR1_DISTRIBUTION.md), and the
+research deep-dive in [`docs/research/intraday-weather/`](docs/research/intraday-weather/).
 
 ### 4. From curve to bin probabilities: running-max Monte-Carlo
 
@@ -130,7 +152,7 @@ closed form: 2,500 simulated finishes of the day, each path carrying
 
 Each path's running max, rounded to integer °F, is tallied into `high_dist`
 (e.g. `{96: 0.33, 97: 0.56, 98: 0.11}`), which maps directly onto Kalshi's
-bins → `model_p` per bin. Details: [`MONTE_CARLO_HIGH_DIST.md`](MONTE_CARLO_HIGH_DIST.md).
+bins → `model_p` per bin. Details: [`MONTE_CARLO_HIGH_DIST.md`](docs/research/forecast/MONTE_CARLO_HIGH_DIST.md).
 
 ### 5. Edge, and whether the edge is robust
 
@@ -223,7 +245,7 @@ The methodology is self-correcting by procedure:
   the *same* `build_payload` — so any trade, signal, or rule change can be
   inspected exactly as the live system would have seen it.
 - Every loss gets a dated review (e.g.
-  [`TRADE_REVIEW_2026-06-29.md`](TRADE_REVIEW_2026-06-29.md)); the conclusions
+  [`TRADE_REVIEW_2026-06-29.md`](docs/research/strategy/TRADE_REVIEW_2026-06-29.md)); the conclusions
   land as constants whose comments carry the date and incident that set them.
   Reading the constants block of `live_dashboard.py` *is* reading the
   strategy's history.
@@ -263,7 +285,7 @@ memory constraint) is documented in [`CLAUDE.md`](CLAUDE.md).
 Two earlier deterministic-edge strategies are kept runnable but inactive — the
 settlement-lag lock trader (`weather_trader.py`, buys bins that realized
 observations have already decided; see
-[`SETTLEMENT_LAG_STRATEGY.md`](SETTLEMENT_LAG_STRATEGY.md)) and the
+[`SETTLEMENT_LAG_STRATEGY.md`](docs/research/strategy/SETTLEMENT_LAG_STRATEGY.md)) and the
 cross-bucket arbitrage scanner (`arb_scanner.py`; see
-[`ARB_SCANNER.md`](ARB_SCANNER.md)). Everything `poly_*` (Polymarket) is
+[`ARB_SCANNER.md`](docs/research/strategy/ARB_SCANNER.md)). Everything `poly_*` (Polymarket) is
 likewise parked. Do not modify these unless explicitly asked.

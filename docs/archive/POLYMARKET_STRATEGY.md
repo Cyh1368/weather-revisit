@@ -1,7 +1,7 @@
 # Polymarket Weather Markets — Settlement-Lag Edge & Trader
 
 **Status: built, dry-run validated, not yet live** (blocked on deposit-wallet setup + funding;
-see §7). Companion to [`SETTLEMENT_LAG_STRATEGY.md`](SETTLEMENT_LAG_STRATEGY.md) (Kalshi).
+see §7). Companion to [`SETTLEMENT_LAG_STRATEGY.md`](../research/strategy/SETTLEMENT_LAG_STRATEGY.md) (Kalshi).
 
 ---
 

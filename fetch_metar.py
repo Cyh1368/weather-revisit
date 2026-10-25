@@ -84,7 +84,7 @@ _WX_CODES = (set(_PRECIP_TOKENS) | set(_OBSCURATION_TOKENS) |
 
 
 # Dewpoint-depression (T−Td, °F) → recovery-timescale mapping (the "is it clearing?"
-# sensor; see recent-weather-forecast/09-rain-temperature-dynamics.md §3.3).  Near
+# sensor; see docs/research/intraday-weather/09-rain-temperature-dynamics.md §3.3).  Near
 # saturation the surface is wet/overcast and the suppression lingers (slow recovery);
 # as the air dries the sun is returning and the day recovers fast.
 SPREAD_SAT_F = 3.0          # ≤ this: saturated/still wet  → TAU_SLOW
@@ -121,7 +121,7 @@ def classify_wx(wx, precip_in=None, visib=None, spread=None):
     Dry/clear returns the identity ``(1.0, 1.0)`` so the model is byte-for-byte
     unchanged on a normal day.  ``spread`` is T−Td in °F (the recovery sensor);
     ``None`` falls back to a default timescale.  Full rationale:
-    recent-weather-forecast/{08,09}-*.md.
+    docs/research/intraday-weather/{08,09}-*.md.
     """
     s = (wx or "").upper()
     try:

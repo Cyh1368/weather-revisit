@@ -20,7 +20,7 @@ collector.py  — per-tick CSVs: data/*_YYYY-MM-DD.csv
         │
 live_dashboard.py :8099
   ├─ build_payload()      model-vs-market per bin (calls forecast.py)
-  ├─ auto-buy engine      NO-only entries, robustness sweeps
+  ├─ auto-buy engine      disabled; latest experiment is lotto-tail YES plus guaranteed-win NO
   ├─ auto-exit engine     liquidation rules, 1-min sweep
   └─ HTML/JS frontend     one inline string at the bottom of the file
         │

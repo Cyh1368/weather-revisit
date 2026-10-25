@@ -1,0 +1,5 @@
+# Runtime dependencies. Versions are intentionally unpinned: the historical
+# deployment did not record a lockfile; establish tested pins before production use.
+Flask
+requests
+cryptography

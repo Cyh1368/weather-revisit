@@ -21,10 +21,10 @@
   stations is gone; fetch/archive before ~04:00 UTC or fix persist to append/merge.
 - 2026-07-07 — Kalshi hourly NYC temp = KXTEMPNYCH: settles on TWC-reported KNYC
   temp at top of hour (≈ the :51 METAR, whole-°F), trades only the final ~60 min,
-  currently near-zero liquidity. Research module lives in hourly-nyc/ (dry-run,
+  currently near-zero liquidity. Research module lives in `research/hourly-nyc/` (dry-run,
   dashboard :8110); daily system untouched.
 - 2026-07-07 — KNYC (Central Park) has NO public sub-hourly feed (absent from
-  MADIS HFMETAR, IEM 1-min, Synoptic HF); hourly-nyc uses KLGA/KJFK 5-min MADIS
+  MADIS HFMETAR, IEM 1-min, Synoptic HF); `research/hourly-nyc/` uses KLGA/KJFK 5-min MADIS
   proxies (trend only — level needs learned offset, logged in proxy_*.csv).
 - 2026-07-07 — `signals_*.csv` `p_model` is the collector's calibrated
   P(will lock), NOT forecast.py's P(bin wins) — never backtest model-vs-market

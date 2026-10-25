@@ -1,0 +1,1570 @@
+{
+  "method": "Offline audit of historical artifacts, not live MC calibration or executable P&L.",
+  "inventory": {
+    "2026-06-26": {
+      "forecast_rows": 1209,
+      "price_rows": 857255
+    },
+    "2026-06-27": {
+      "forecast_rows": 4283,
+      "price_rows": 122171
+    },
+    "2026-06-28": {
+      "forecast_rows": 3931,
+      "price_rows": 117525
+    },
+    "2026-06-29": {
+      "forecast_rows": 3878,
+      "price_rows": 118321
+    },
+    "2026-06-30": {
+      "forecast_rows": 4080,
+      "price_rows": 120331
+    },
+    "2026-07-01": {
+      "forecast_rows": 4053,
+      "price_rows": 118186
+    },
+    "2026-07-02": {
+      "forecast_rows": 4100,
+      "price_rows": 117926
+    },
+    "2026-07-03": {
+      "forecast_rows": 4168,
+      "price_rows": 123348
+    },
+    "2026-07-04": {
+      "forecast_rows": 4111,
+      "price_rows": 124172
+    },
+    "2026-07-05": {
+      "forecast_rows": 4123,
+      "price_rows": 124148
+    },
+    "2026-07-06": {
+      "forecast_rows": 4168,
+      "price_rows": 126633
+    },
+    "2026-07-07": {
+      "forecast_rows": 4195,
+      "price_rows": 122177
+    },
+    "2026-07-08": {
+      "forecast_rows": 4165,
+      "price_rows": 117694
+    },
+    "2026-07-09": {
+      "forecast_rows": 4109,
+      "price_rows": 115701
+    },
+    "2026-07-10": {
+      "forecast_rows": 2866,
+      "price_rows": 79870
+    }
+  },
+  "market_result_cache_count": 2394,
+  "metadata_markets": 2802,
+  "missing_result_markets": 408,
+  "ten_minute_join": {
+    "joined_market_rows": 127942,
+    "forecast_after_quote": 33256,
+    "max_future_seconds": 299.999995,
+    "median_future_seconds": 120.000006
+  },
+  "historical_interval_coverage_conservative": {
+    "12": {
+      "n": 244,
+      "definite_interval_misses": 93,
+      "peak_reached_n": 45,
+      "peak_reached_definite_misses": 31
+    },
+    "15": {
+      "n": 258,
+      "definite_interval_misses": 33,
+      "peak_reached_n": 191,
+      "peak_reached_definite_misses": 27
+    },
+    "18": {
+      "n": 191,
+      "definite_interval_misses": 2,
+      "peak_reached_n": 190,
+      "peak_reached_definite_misses": 2
+    }
+  },
+  "definite_interval_misses": [
+    {
+      "date": "2026-06-26",
+      "series": "KXHIGHLAX",
+      "hour": 12,
+      "pred": 70.0,
+      "half_width": 1.0,
+      "winner": "KXHIGHLAX-26JUN26-B72.5",
+      "winner_subtitle": "72\u00b0 to 73\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-26",
+      "series": "KXHIGHTATL",
+      "hour": 15,
+      "pred": 88.0,
+      "half_width": 2.1,
+      "winner": "KXHIGHTATL-26JUN26-B91.5",
+      "winner_subtitle": "91\u00b0 to 92\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-26",
+      "series": "KXHIGHTMIN",
+      "hour": 15,
+      "pred": 77.1,
+      "half_width": 1.3,
+      "winner": "KXHIGHTMIN-26JUN26-B79.5",
+      "winner_subtitle": "79\u00b0 to 80\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTBOS",
+      "hour": 12,
+      "pred": 98.4,
+      "half_width": 18.0,
+      "winner": "KXHIGHTBOS-26JUN27-T74",
+      "winner_subtitle": "73\u00b0 or below",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 79.0,
+      "half_width": 0.4,
+      "winner": "KXHIGHTDC-26JUN27-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTDAL",
+      "hour": 12,
+      "pred": 92.5,
+      "half_width": 2.6,
+      "winner": "KXHIGHTDAL-26JUN27-B97.5",
+      "winner_subtitle": "97\u00b0 to 98\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTNOLA",
+      "hour": 12,
+      "pred": 89.0,
+      "half_width": 1.0,
+      "winner": "KXHIGHTNOLA-26JUN27-B92.5",
+      "winner_subtitle": "92\u00b0 to 93\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHDEN",
+      "hour": 12,
+      "pred": 89.0,
+      "half_width": 3.4,
+      "winner": "KXHIGHDEN-26JUN27-B96.5",
+      "winner_subtitle": "96\u00b0 to 97\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 64.7,
+      "half_width": 1.6,
+      "winner": "KXHIGHTSFO-26JUN27-B67.5",
+      "winner_subtitle": "67\u00b0 to 68\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTLV",
+      "hour": 12,
+      "pred": 101.2,
+      "half_width": 2.6,
+      "winner": "KXHIGHTLV-26JUN27-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTPHX",
+      "hour": 12,
+      "pred": 100.0,
+      "half_width": 2.1,
+      "winner": "KXHIGHTPHX-26JUN27-B108.5",
+      "winner_subtitle": "108\u00b0 to 109\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-27",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 65.0,
+      "half_width": 0.6,
+      "winner": "KXHIGHTSEA-26JUN27-B69.5",
+      "winner_subtitle": "69\u00b0 to 70\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 89.5,
+      "half_width": 1.4,
+      "winner": "KXHIGHTSATX-26JUN28-B92.5",
+      "winner_subtitle": "92\u00b0 to 93\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHDEN",
+      "hour": 12,
+      "pred": 83.2,
+      "half_width": 8.8,
+      "winner": "KXHIGHDEN-26JUN28-B94.5",
+      "winner_subtitle": "94\u00b0 to 95\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHLAX",
+      "hour": 12,
+      "pred": 67.5,
+      "half_width": 0.6,
+      "winner": "KXHIGHLAX-26JUN28-B71.5",
+      "winner_subtitle": "71\u00b0 to 72\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHMIA",
+      "hour": 15,
+      "pred": 90.0,
+      "half_width": 1.0,
+      "winner": "KXHIGHMIA-26JUN28-B92.5",
+      "winner_subtitle": "92\u00b0 to 93\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHTPHX",
+      "hour": 12,
+      "pred": 97.7,
+      "half_width": 2.8,
+      "winner": "KXHIGHTPHX-26JUN28-B104.5",
+      "winner_subtitle": "104\u00b0 to 105\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHTLV",
+      "hour": 12,
+      "pred": 86.0,
+      "half_width": 0.9,
+      "winner": "KXHIGHTLV-26JUN28-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHTMIN",
+      "hour": 15,
+      "pred": 90.6,
+      "half_width": 4.4,
+      "winner": "KXHIGHTMIN-26JUN28-T84",
+      "winner_subtitle": "83\u00b0 or below",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHTPHX",
+      "hour": 15,
+      "pred": 102.1,
+      "half_width": 1.1,
+      "winner": "KXHIGHTPHX-26JUN28-B104.5",
+      "winner_subtitle": "104\u00b0 to 105\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-28",
+      "series": "KXHIGHTLV",
+      "hour": 15,
+      "pred": 90.0,
+      "half_width": 1.3,
+      "winner": "KXHIGHTLV-26JUN28-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 83.0,
+      "half_width": 1.2,
+      "winner": "KXHIGHTDC-26JUN29-B88.5",
+      "winner_subtitle": "88\u00b0 to 89\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTATL",
+      "hour": 12,
+      "pred": 90.0,
+      "half_width": 3.0,
+      "winner": "KXHIGHTATL-26JUN29-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHPHIL",
+      "hour": 12,
+      "pred": 85.0,
+      "half_width": 1.5,
+      "winner": "KXHIGHPHIL-26JUN29-B90.5",
+      "winner_subtitle": "90\u00b0 to 91\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 88.0,
+      "half_width": 1.8,
+      "winner": "KXHIGHTSATX-26JUN29-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTDAL",
+      "hour": 12,
+      "pred": 91.0,
+      "half_width": 1.9,
+      "winner": "KXHIGHTDAL-26JUN29-B97.5",
+      "winner_subtitle": "97\u00b0 to 98\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 90.0,
+      "half_width": 2.0,
+      "winner": "KXHIGHAUS-26JUN29-B96.5",
+      "winner_subtitle": "96\u00b0 to 97\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 67.7,
+      "half_width": 2.4,
+      "winner": "KXHIGHTSFO-26JUN29-B74.5",
+      "winner_subtitle": "74\u00b0 to 75\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHLAX",
+      "hour": 12,
+      "pred": 68.0,
+      "half_width": 0.7,
+      "winner": "KXHIGHLAX-26JUN29-B72.5",
+      "winner_subtitle": "72\u00b0 to 73\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTLV",
+      "hour": 12,
+      "pred": 82.0,
+      "half_width": 3.7,
+      "winner": "KXHIGHTLV-26JUN29-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTSFO",
+      "hour": 15,
+      "pred": 72.0,
+      "half_width": 1.4,
+      "winner": "KXHIGHTSFO-26JUN29-B74.5",
+      "winner_subtitle": "74\u00b0 to 75\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-29",
+      "series": "KXHIGHTLV",
+      "hour": 15,
+      "pred": 87.0,
+      "half_width": 3.3,
+      "winner": "KXHIGHTLV-26JUN29-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHPHIL",
+      "hour": 12,
+      "pred": 85.7,
+      "half_width": 3.3,
+      "winner": "KXHIGHPHIL-26JUN30-B90.5",
+      "winner_subtitle": "90\u00b0 to 91\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTBOS",
+      "hour": 12,
+      "pred": 80.8,
+      "half_width": 3.3,
+      "winner": "KXHIGHTBOS-26JUN30-B88.5",
+      "winner_subtitle": "88\u00b0 to 89\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTATL",
+      "hour": 12,
+      "pred": 90.0,
+      "half_width": 2.7,
+      "winner": "KXHIGHTATL-26JUN30-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTOKC",
+      "hour": 12,
+      "pred": 87.2,
+      "half_width": 4.1,
+      "winner": "KXHIGHTOKC-26JUN30-B94.5",
+      "winner_subtitle": "94\u00b0 to 95\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 86.4,
+      "half_width": 3.3,
+      "winner": "KXHIGHTSATX-26JUN30-B92.5",
+      "winner_subtitle": "92\u00b0 to 93\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 89.7,
+      "half_width": 3.5,
+      "winner": "KXHIGHAUS-26JUN30-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 56.0,
+      "half_width": 0.8,
+      "winner": "KXHIGHTSEA-26JUN30-B64.5",
+      "winner_subtitle": "64\u00b0 to 65\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHLAX",
+      "hour": 12,
+      "pred": 69.0,
+      "half_width": 0.8,
+      "winner": "KXHIGHLAX-26JUN30-B71.5",
+      "winner_subtitle": "71\u00b0 to 72\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 60.0,
+      "half_width": 1.1,
+      "winner": "KXHIGHTSEA-26JUN30-B64.5",
+      "winner_subtitle": "64\u00b0 to 65\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-06-30",
+      "series": "KXHIGHTSFO",
+      "hour": 15,
+      "pred": 69.2,
+      "half_width": 2.0,
+      "winner": "KXHIGHTSFO-26JUN30-B72.5",
+      "winner_subtitle": "72\u00b0 to 73\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHPHIL",
+      "hour": 12,
+      "pred": 89.1,
+      "half_width": 3.8,
+      "winner": "KXHIGHPHIL-26JUL01-B97.5",
+      "winner_subtitle": "97\u00b0 to 98\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTATL",
+      "hour": 12,
+      "pred": 91.0,
+      "half_width": 2.7,
+      "winner": "KXHIGHTATL-26JUL01-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 89.5,
+      "half_width": 3.7,
+      "winner": "KXHIGHTDC-26JUL01-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 88.0,
+      "half_width": 1.9,
+      "winner": "KXHIGHTSATX-26JUL01-B94.5",
+      "winner_subtitle": "94\u00b0 to 95\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 89.8,
+      "half_width": 3.7,
+      "winner": "KXHIGHAUS-26JUL01-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTDAL",
+      "hour": 12,
+      "pred": 90.0,
+      "half_width": 2.8,
+      "winner": "KXHIGHTDAL-26JUL01-B96.5",
+      "winner_subtitle": "96\u00b0 to 97\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTMIN",
+      "hour": 12,
+      "pred": 78.0,
+      "half_width": 1.5,
+      "winner": "KXHIGHTMIN-26JUL01-B84.5",
+      "winner_subtitle": "84\u00b0 to 85\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHLAX",
+      "hour": 12,
+      "pred": 68.4,
+      "half_width": 1.3,
+      "winner": "KXHIGHLAX-26JUL01-B71.5",
+      "winner_subtitle": "71\u00b0 to 72\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTLV",
+      "hour": 12,
+      "pred": 89.2,
+      "half_width": 6.9,
+      "winner": "KXHIGHTLV-26JUL01-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTDC",
+      "hour": 15,
+      "pred": 95.0,
+      "half_width": 1.8,
+      "winner": "KXHIGHTDC-26JUL01-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTLV",
+      "hour": 15,
+      "pred": 95.0,
+      "half_width": 2.4,
+      "winner": "KXHIGHTLV-26JUL01-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-01",
+      "series": "KXHIGHTPHX",
+      "hour": 15,
+      "pred": 99.0,
+      "half_width": 2.2,
+      "winner": "KXHIGHTPHX-26JUL01-B102.5",
+      "winner_subtitle": "102\u00b0 to 103\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHMIA",
+      "hour": 12,
+      "pred": 89.4,
+      "half_width": 2.9,
+      "winner": "KXHIGHMIA-26JUL02-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHCHI",
+      "hour": 12,
+      "pred": 87.0,
+      "half_width": 2.2,
+      "winner": "KXHIGHCHI-26JUL02-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 89.0,
+      "half_width": 4.2,
+      "winner": "KXHIGHAUS-26JUL02-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHTNOLA",
+      "hour": 12,
+      "pred": 86.0,
+      "half_width": 1.5,
+      "winner": "KXHIGHTNOLA-26JUL02-B89.5",
+      "winner_subtitle": "89\u00b0 to 90\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 87.9,
+      "half_width": 2.3,
+      "winner": "KXHIGHTSATX-26JUL02-B92.5",
+      "winner_subtitle": "92\u00b0 to 93\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHDEN",
+      "hour": 12,
+      "pred": 72.8,
+      "half_width": 8.5,
+      "winner": "KXHIGHDEN-26JUL02-B89.5",
+      "winner_subtitle": "89\u00b0 to 90\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 66.7,
+      "half_width": 2.6,
+      "winner": "KXHIGHTSFO-26JUL02-B70.5",
+      "winner_subtitle": "70\u00b0 to 71\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 62.2,
+      "half_width": 2.8,
+      "winner": "KXHIGHTSEA-26JUL02-B68.5",
+      "winner_subtitle": "68\u00b0 to 69\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHLAX",
+      "hour": 12,
+      "pred": 69.0,
+      "half_width": 1.0,
+      "winner": "KXHIGHLAX-26JUL02-B72.5",
+      "winner_subtitle": "72\u00b0 to 73\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-02",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 65.0,
+      "half_width": 1.6,
+      "winner": "KXHIGHTSEA-26JUL02-B68.5",
+      "winner_subtitle": "68\u00b0 to 69\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 87.0,
+      "half_width": 2.8,
+      "winner": "KXHIGHTSATX-26JUL03-B94.5",
+      "winner_subtitle": "94\u00b0 to 95\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHTMIN",
+      "hour": 12,
+      "pred": 77.0,
+      "half_width": 1.8,
+      "winner": "KXHIGHTMIN-26JUL03-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 89.8,
+      "half_width": 4.7,
+      "winner": "KXHIGHAUS-26JUL03-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 66.4,
+      "half_width": 2.7,
+      "winner": "KXHIGHTSEA-26JUL03-B73.5",
+      "winner_subtitle": "73\u00b0 to 74\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHTLV",
+      "hour": 12,
+      "pred": 93.3,
+      "half_width": 6.9,
+      "winner": "KXHIGHTLV-26JUL03-B101.5",
+      "winner_subtitle": "101\u00b0 to 102\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 66.3,
+      "half_width": 1.7,
+      "winner": "KXHIGHTSFO-26JUL03-B70.5",
+      "winner_subtitle": "70\u00b0 to 71\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-03",
+      "series": "KXHIGHAUS",
+      "hour": 15,
+      "pred": 95.0,
+      "half_width": 1.9,
+      "winner": "KXHIGHAUS-26JUL03-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 87.6,
+      "half_width": 3.9,
+      "winner": "KXHIGHTSATX-26JUL04-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTNOLA",
+      "hour": 12,
+      "pred": 90.9,
+      "half_width": 2.6,
+      "winner": "KXHIGHTNOLA-26JUL04-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 90.7,
+      "half_width": 4.6,
+      "winner": "KXHIGHAUS-26JUL04-B97.5",
+      "winner_subtitle": "97\u00b0 to 98\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTLV",
+      "hour": 12,
+      "pred": 96.2,
+      "half_width": 6.1,
+      "winner": "KXHIGHTLV-26JUL04-B103.5",
+      "winner_subtitle": "103\u00b0 to 104\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 64.5,
+      "half_width": 2.0,
+      "winner": "KXHIGHTSFO-26JUL04-B69.5",
+      "winner_subtitle": "69\u00b0 to 70\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHPHIL",
+      "hour": 15,
+      "pred": 99.0,
+      "half_width": 1.2,
+      "winner": "KXHIGHPHIL-26JUL04-B101.5",
+      "winner_subtitle": "101\u00b0 to 102\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 62.0,
+      "half_width": 1.0,
+      "winner": "KXHIGHTSEA-26JUL04-B72.5",
+      "winner_subtitle": "72\u00b0 to 73\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHCHI",
+      "hour": 15,
+      "pred": 82.7,
+      "half_width": 0.8,
+      "winner": "KXHIGHCHI-26JUL04-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHAUS",
+      "hour": 15,
+      "pred": 94.0,
+      "half_width": 2.2,
+      "winner": "KXHIGHAUS-26JUL04-B97.5",
+      "winner_subtitle": "97\u00b0 to 98\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTDAL",
+      "hour": 15,
+      "pred": 95.0,
+      "half_width": 2.2,
+      "winner": "KXHIGHTDAL-26JUL04-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 67.0,
+      "half_width": 1.3,
+      "winner": "KXHIGHTSEA-26JUL04-B72.5",
+      "winner_subtitle": "72\u00b0 to 73\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-04",
+      "series": "KXHIGHCHI",
+      "hour": 18,
+      "pred": 82.0,
+      "half_width": 2.2,
+      "winner": "KXHIGHCHI-26JUL04-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHPHIL",
+      "hour": 12,
+      "pred": 83.2,
+      "half_width": 2.5,
+      "winner": "KXHIGHPHIL-26JUL05-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 90.2,
+      "half_width": 3.2,
+      "winner": "KXHIGHTDC-26JUL05-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 86.0,
+      "half_width": 1.3,
+      "winner": "KXHIGHTSATX-26JUL05-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHTMIN",
+      "hour": 12,
+      "pred": 80.1,
+      "half_width": 4.5,
+      "winner": "KXHIGHTMIN-26JUL05-B86.5",
+      "winner_subtitle": "86\u00b0 to 87\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHTPHX",
+      "hour": 12,
+      "pred": 101.0,
+      "half_width": 5.6,
+      "winner": "KXHIGHTPHX-26JUL05-B109.5",
+      "winner_subtitle": "109\u00b0 to 110\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHPHIL",
+      "hour": 15,
+      "pred": 90.0,
+      "half_width": 1.9,
+      "winner": "KXHIGHPHIL-26JUL05-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 67.4,
+      "half_width": 4.7,
+      "winner": "KXHIGHTSEA-26JUL05-B76.5",
+      "winner_subtitle": "76\u00b0 to 77\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-05",
+      "series": "KXHIGHTPHX",
+      "hour": 15,
+      "pred": 106.0,
+      "half_width": 2.3,
+      "winner": "KXHIGHTPHX-26JUL05-B109.5",
+      "winner_subtitle": "109\u00b0 to 110\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTATL",
+      "hour": 12,
+      "pred": 84.0,
+      "half_width": 1.5,
+      "winner": "KXHIGHTATL-26JUL06-B91.5",
+      "winner_subtitle": "91\u00b0 to 92\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 82.8,
+      "half_width": 1.3,
+      "winner": "KXHIGHTDC-26JUL06-B90.5",
+      "winner_subtitle": "90\u00b0 to 91\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHMIA",
+      "hour": 12,
+      "pred": 88.7,
+      "half_width": 3.4,
+      "winner": "KXHIGHMIA-26JUL06-B93.5",
+      "winner_subtitle": "93\u00b0 to 94\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 88.0,
+      "half_width": 1.5,
+      "winner": "KXHIGHTSATX-26JUL06-B95.5",
+      "winner_subtitle": "95\u00b0 to 96\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTNOLA",
+      "hour": 12,
+      "pred": 86.0,
+      "half_width": 1.8,
+      "winner": "KXHIGHTNOLA-26JUL06-B90.5",
+      "winner_subtitle": "90\u00b0 to 91\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTDAL",
+      "hour": 12,
+      "pred": 92.0,
+      "half_width": 3.2,
+      "winner": "KXHIGHTDAL-26JUL06-B99.5",
+      "winner_subtitle": "99\u00b0 to 100\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHPHIL",
+      "hour": 15,
+      "pred": 80.0,
+      "half_width": 0.4,
+      "winner": "KXHIGHPHIL-26JUL06-B81.5",
+      "winner_subtitle": "81\u00b0 to 82\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 77.0,
+      "half_width": 5.3,
+      "winner": "KXHIGHTSEA-26JUL06-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTATL",
+      "hour": 15,
+      "pred": 88.0,
+      "half_width": 1.6,
+      "winner": "KXHIGHTATL-26JUL06-B91.5",
+      "winner_subtitle": "91\u00b0 to 92\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTPHX",
+      "hour": 12,
+      "pred": 106.0,
+      "half_width": 5.7,
+      "winner": "KXHIGHTPHX-26JUL06-B113.5",
+      "winner_subtitle": "113\u00b0 to 114\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 65.0,
+      "half_width": 1.0,
+      "winner": "KXHIGHTSFO-26JUL06-B68.5",
+      "winner_subtitle": "68\u00b0 to 69\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHAUS",
+      "hour": 15,
+      "pred": 94.0,
+      "half_width": 2.5,
+      "winner": "KXHIGHAUS-26JUL06-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTDAL",
+      "hour": 15,
+      "pred": 96.0,
+      "half_width": 2.4,
+      "winner": "KXHIGHTDAL-26JUL06-B99.5",
+      "winner_subtitle": "99\u00b0 to 100\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHPHIL",
+      "hour": 18,
+      "pred": 80.0,
+      "half_width": 0.4,
+      "winner": "KXHIGHPHIL-26JUL06-B81.5",
+      "winner_subtitle": "81\u00b0 to 82\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 81.0,
+      "half_width": 2.1,
+      "winner": "KXHIGHTSEA-26JUL06-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-06",
+      "series": "KXHIGHTPHX",
+      "hour": 15,
+      "pred": 110.0,
+      "half_width": 2.3,
+      "winner": "KXHIGHTPHX-26JUL06-B113.5",
+      "winner_subtitle": "113\u00b0 to 114\u00b0",
+      "peak_reached": "1"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 76.0,
+      "half_width": 2.9,
+      "winner": "KXHIGHTDC-26JUL07-B83.5",
+      "winner_subtitle": "83\u00b0 to 84\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 90.6,
+      "half_width": 6.8,
+      "winner": "KXHIGHAUS-26JUL07-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 58.2,
+      "half_width": 1.4,
+      "winner": "KXHIGHTSFO-26JUL07-B62.5",
+      "winner_subtitle": "62\u00b0 to 63\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 64.0,
+      "half_width": 6.4,
+      "winner": "KXHIGHTSEA-26JUL07-B75.5",
+      "winner_subtitle": "75\u00b0 to 76\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHTPHX",
+      "hour": 12,
+      "pred": 105.8,
+      "half_width": 6.3,
+      "winner": "KXHIGHTPHX-26JUL07-B113.5",
+      "winner_subtitle": "113\u00b0 to 114\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHTDC",
+      "hour": 15,
+      "pred": 81.0,
+      "half_width": 1.3,
+      "winner": "KXHIGHTDC-26JUL07-B83.5",
+      "winner_subtitle": "83\u00b0 to 84\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-07",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 70.0,
+      "half_width": 2.8,
+      "winner": "KXHIGHTSEA-26JUL07-B75.5",
+      "winner_subtitle": "75\u00b0 to 76\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHPHIL",
+      "hour": 12,
+      "pred": 79.5,
+      "half_width": 3.2,
+      "winner": "KXHIGHPHIL-26JUL08-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 78.0,
+      "half_width": 4.0,
+      "winner": "KXHIGHTDC-26JUL08-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHAUS",
+      "hour": 12,
+      "pred": 91.7,
+      "half_width": 4.4,
+      "winner": "KXHIGHAUS-26JUL08-B99.5",
+      "winner_subtitle": "99\u00b0 to 100\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 89.4,
+      "half_width": 3.3,
+      "winner": "KXHIGHTSATX-26JUL08-B97.5",
+      "winner_subtitle": "97\u00b0 to 98\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTDAL",
+      "hour": 12,
+      "pred": 94.9,
+      "half_width": 5.0,
+      "winner": "KXHIGHTDAL-26JUL08-B101.5",
+      "winner_subtitle": "101\u00b0 to 102\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 59.0,
+      "half_width": 1.9,
+      "winner": "KXHIGHTSFO-26JUL08-B65.5",
+      "winner_subtitle": "65\u00b0 to 66\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTDC",
+      "hour": 15,
+      "pred": 82.0,
+      "half_width": 1.9,
+      "winner": "KXHIGHTDC-26JUL08-B85.5",
+      "winner_subtitle": "85\u00b0 to 86\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTSEA",
+      "hour": 12,
+      "pred": 63.5,
+      "half_width": 3.7,
+      "winner": "KXHIGHTSEA-26JUL08-B70.5",
+      "winner_subtitle": "70\u00b0 to 71\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-08",
+      "series": "KXHIGHTSEA",
+      "hour": 15,
+      "pred": 67.0,
+      "half_width": 1.8,
+      "winner": "KXHIGHTSEA-26JUL08-B70.5",
+      "winner_subtitle": "70\u00b0 to 71\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-09",
+      "series": "KXHIGHTDC",
+      "hour": 12,
+      "pred": 84.0,
+      "half_width": 2.1,
+      "winner": "KXHIGHTDC-26JUL09-B89.5",
+      "winner_subtitle": "89\u00b0 to 90\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-09",
+      "series": "KXHIGHTSATX",
+      "hour": 12,
+      "pred": 89.7,
+      "half_width": 5.0,
+      "winner": "KXHIGHTSATX-26JUL09-B96.5",
+      "winner_subtitle": "96\u00b0 to 97\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-09",
+      "series": "KXHIGHTOKC",
+      "hour": 12,
+      "pred": 90.0,
+      "half_width": 5.3,
+      "winner": "KXHIGHTOKC-26JUL09-B98.5",
+      "winner_subtitle": "98\u00b0 to 99\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-09",
+      "series": "KXHIGHDEN",
+      "hour": 12,
+      "pred": 81.6,
+      "half_width": 6.5,
+      "winner": "KXHIGHDEN-26JUL09-B90.5",
+      "winner_subtitle": "90\u00b0 to 91\u00b0",
+      "peak_reached": "0"
+    },
+    {
+      "date": "2026-07-09",
+      "series": "KXHIGHTSFO",
+      "hour": 12,
+      "pred": 62.1,
+      "half_width": 2.7,
+      "winner": "KXHIGHTSFO-26JUL09-B68.5",
+      "winner_subtitle": "68\u00b0 to 69\u00b0",
+      "peak_reached": "0"
+    }
+  ],
+  "existing_lotto_proxy": {
+    "positions": 42,
+    "wins": 11,
+    "pnl": 1680.4303909583944,
+    "minus_top2": 148.8235854417942,
+    "daily": {
+      "26JUN30": -138.711124029712,
+      "26JUN27": -13.76712494379661,
+      "26JUN29": 1105.992503483164,
+      "26JUL02": -40.7616454544,
+      "26JUL06": 1.5328999022485803,
+      "26JUN28": 34.60175408280301,
+      "26JUL03": -25.026168576,
+      "26JUL01": 297.2810197374874,
+      "26JUN26": -20.866332,
+      "26JUL04": 480.15460875659994
+    },
+    "positions_detail": [
+      {
+        "ticker": "KXHIGHTDAL-26JUN30-T95",
+        "pnl": -26.715
+      },
+      {
+        "ticker": "KXHIGHTOKC-26JUN27-T100",
+        "pnl": -26.715
+      },
+      {
+        "ticker": "KXHIGHCHI-26JUN29-T92",
+        "pnl": -26.0893860628
+      },
+      {
+        "ticker": "KXHIGHTSEA-26JUL02-T66",
+        "pnl": -25.6928489344
+      },
+      {
+        "ticker": "KXHIGHAUS-26JUN29-T96",
+        "pnl": -25.639733215492
+      },
+      {
+        "ticker": "KXHIGHTOKC-26JUN30-T94",
+        "pnl": -25.5702962608
+      },
+      {
+        "ticker": "KXHIGHTLV-26JUN30-T92",
+        "pnl": -25.486919913312
+      },
+      {
+        "ticker": "KXHIGHTSATX-26JUN30-T92",
+        "pnl": -25.2386179656
+      },
+      {
+        "ticker": "KXHIGHDEN-26JUN29-T87",
+        "pnl": -25.222226976944
+      },
+      {
+        "ticker": "KXHIGHTATL-26JUL06-T89",
+        "pnl": -25.186980018211
+      },
+      {
+        "ticker": "KXHIGHTATL-26JUN28-T90",
+        "pnl": -25.17557484
+      },
+      {
+        "ticker": "KXHIGHTLV-26JUN29-T91",
+        "pnl": -25.1477573216
+      },
+      {
+        "ticker": "KXHIGHCHI-26JUN30-T94",
+        "pnl": -25.033326890000005
+      },
+      {
+        "ticker": "KXHIGHTBOS-26JUL03-T99",
+        "pnl": -25.026168576
+      },
+      {
+        "ticker": "KXHIGHTMIN-26JUL01-T84",
+        "pnl": -24.801540850000002
+      },
+      {
+        "ticker": "KXHIGHTSEA-26JUN26-T68",
+        "pnl": -17.862288
+      },
+      {
+        "ticker": "KXHIGHTPHX-26JUN28-T100",
+        "pnl": -15.0319962
+      },
+      {
+        "ticker": "KXHIGHTDAL-26JUN28-T96",
+        "pnl": -13.670689199999995
+      },
+      {
+        "ticker": "KXHIGHTSATX-26JUN29-T93",
+        "pnl": -11.986500000000005
+      },
+      {
+        "ticker": "KXHIGHDEN-26JUL02-T89",
+        "pnl": -10.989277840000002
+      },
+      {
+        "ticker": "KXHIGHAUS-26JUN28-T94",
+        "pnl": -10.441431200000002
+      },
+      {
+        "ticker": "KXHIGHDEN-26JUN28-T90",
+        "pnl": -9.668136
+      },
+      {
+        "ticker": "KXHIGHTPHX-26JUN29-T100",
+        "pnl": -9.63278784
+      },
+      {
+        "ticker": "KXHIGHTDC-26JUN29-T84",
+        "pnl": -8.308374
+      },
+      {
+        "ticker": "KXHIGHTSEA-26JUN30-T64",
+        "pnl": -7.999873
+      },
+      {
+        "ticker": "KXHIGHTNOLA-26JUL02-T89",
+        "pnl": -4.07951868
+      },
+      {
+        "ticker": "KXHIGHAUS-26JUN27-T94",
+        "pnl": -3.7593348000000004
+      },
+      {
+        "ticker": "KXHIGHAUS-26JUN26-T94",
+        "pnl": -3.0040440000000004
+      },
+      {
+        "ticker": "KXHIGHTATL-26JUN30-T93",
+        "pnl": -2.66709
+      },
+      {
+        "ticker": "KXHIGHTSEA-26JUN28-T64",
+        "pnl": -0.8976240000000001
+      },
+      {
+        "ticker": "KXHIGHTLV-26JUN28-T91",
+        "pnl": -0.43084686
+      },
+      {
+        "ticker": "KXHIGHTDC-26JUN28-T81",
+        "pnl": 6.6130700000000004
+      },
+      {
+        "ticker": "KXHIGHTATL-26JUL04-T94",
+        "pnl": 8.57438668
+      },
+      {
+        "ticker": "KXHIGHTMIN-26JUN27-T83",
+        "pnl": 16.70720985620339
+      },
+      {
+        "ticker": "KXHIGHTSFO-26JUN28-T73",
+        "pnl": 19.49825314263636
+      },
+      {
+        "ticker": "KXHIGHTOKC-26JUL06-T93",
+        "pnl": 26.71987992045958
+      },
+      {
+        "ticker": "KXHIGHLAX-26JUL04-T74",
+        "pnl": 73.22464056
+      },
+      {
+        "ticker": "KXHIGHTOKC-26JUN28-T94",
+        "pnl": 83.80672924016663
+      },
+      {
+        "ticker": "KXHIGHTOKC-26JUN29-T94",
+        "pnl": 104.7680449
+      },
+      {
+        "ticker": "KXHIGHTBOS-26JUL01-T93",
+        "pnl": 322.08256058748736
+      },
+      {
+        "ticker": "KXHIGHTPHX-26JUL04-T104",
+        "pnl": 398.35558151659995
+      },
+      {
+        "ticker": "KXHIGHTSEA-26JUN29-T65",
+        "pnl": 1133.251224
+      }
+    ]
+  },
+  "june29_cached_results": {
+    "KXHIGHTLV-26JUN29-B93.5": "yes",
+    "KXHIGHTPHX-26JUN29-B102.5": "yes",
+    "KXHIGHTMIN-26JUN29-T94": "yes",
+    "KXHIGHTSFO-26JUN29-B74.5": "yes"
+  }
+}

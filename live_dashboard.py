@@ -20,7 +20,7 @@ half is replaced.
 Persistence (the "data collection"):
   data/temp5min_<LSTdate>.csv   5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
 """
-import csv, os, json, time, datetime, threading, random, uuid, math
+import csv, os, json, time, datetime, threading, random, uuid, math, re
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -33,6 +33,7 @@ import asos_temp
 import fetch_madis
 import fetch_metar
 import fetch_ensemble
+import fetch_nws_cli
 import kalshi_auth
 
 app = Flask(__name__)
@@ -119,18 +120,24 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # losers concentrate in the settlement bin the model systematically under-reads (~1 bin;
 # see MADIS/METAR quantization + peak_reached notes).  Replaced with the lotto-tail YES
 # ruleset backtested at +$1029/11d (backtest_lowfreq.py, 25 trades, 3 tail winners carry
-# it; STRATEGY_REVIEW_2026-07-06.md): cheap convex YES whose WORST-CASE model prob stays
+# it; docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md): cheap convex YES whose WORST-CASE model prob stays
 # high.  Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any qualifying contract.
 # Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
 AUTO_BUY_ENABLED = False          # 2026-07-10: user paused all auto-trading for manual
                                   # trading (see AUTO_EXIT_ENABLED); covers the lotto-tail
                                   # YES leg AND the guaranteed-win NO path (both gate on
                                   # this switch in auto_buy_check).
+# Kalshi changed daily-temperature settlement from NWS to The Weather Company
+# effective 2026-08-14.  The observation-floor and forecast rules below were
+# researched against NWS settlements ending in July.  Keep both entry paths
+# blocked for later event dates until the new source has been reconciled and
+# validated on out-of-sample settlements, even if AUTO_BUY_ENABLED is flipped.
+AUTO_BUY_LAST_VALIDATED_DATE = datetime.date(2026, 8, 13)
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
 AUTO_BUY_DOLLARS = 1.00           # $ stake per qualifying market/day (2026-07-07: backtest ran
                                   # $25; $5 at launch → $1 → $0.50 the same day as trial size,
                                   # then back to $1 per user after the ensemble-gate retune
-                                  # (STRATEGY_REVIEW_2026-07-07.md: 30% win rate, +$285 even
+                                  # (docs/research/strategy/STRATEGY_REVIEW_2026-07-07.md: 30% win rate, +$285 even
                                   # minus the top-2 winners).  ~70% of these trades lose the
                                   # full stake by design; the rare tail pays for the leg)
 AUTO_BUY_TAIL_PMIN = 0.80         # worst-case model P(YES) over the peak sweep AND the ±1°F
@@ -232,7 +239,7 @@ SURF_GRID = list(range(SURF_GRID_LO_MIN, SURF_GRID_HI_MIN + 1, SURF_GRID_STEP_MI
 # forecast uses when the user hasn't dragged the peak slider).  Set to each station's
 # OBSERVED most-likely peak time (the dry-day argmax of the diurnal curve) — coastal /
 # Gulf / tropical stations peak hours earlier (sea breeze, marine layer), interior
-# stations later; see peak-timing-report.md.  LST = observed wall-clock peak − 1h (DST);
+# stations later; see docs/research/forecast/peak-timing-report.md.  LST = observed wall-clock peak − 1h (DST);
 # wall conversion (default_peak_wall) re-adds the live DST offset.  Values are a prior
 # from a short history, meant to be tuned as more days land; anything not listed (or with
 # too little / too variable data, e.g. KDCA, KDEN) falls back to DEFAULT_PEAK_LST_H.
@@ -261,7 +268,7 @@ PEAK_SLIDER_HI_MIN = 19 * 60   # stations genuinely peak this early (sea breeze 
 # Likely window (LOCAL wall-clock minutes) in which the station SETTLES to its daily high
 # — i.e. when the contract is effectively decided — from the last ~3 days of observations,
 # DRY/normal-weather days only.  A confident RANGE (not a point): bracket of when the max
-# is typically reached/held.  Shown as text by each chart.  See peak-timing-report.md;
+# is typically reached/held.  Shown as text by each chart.  See docs/research/forecast/peak-timing-report.md;
 # tune as more days land.  Wall-clock (current season); stations not listed get no caption.
 PEAK_RANGE_WALL = {
     "KMIA": (690, 840),  "KATL": (720, 1020), "KPHL": (780, 960),  "KDCA": (840, 990),
@@ -312,6 +319,8 @@ STATE = {
     "raw": {ic: {} for ic in STATIONS},   # ic -> {minute_epoch: temp_f}  (MADIS 5-min)
     "metar": {ic: {} for ic in STATIONS}, # ic -> {obs_epoch: temp_f}     (official hourly)
     "sixmax": {ic: {} for ic in STATIONS},# ic -> {obs_epoch: six_c}      (6-hour max, 0.1°C)
+    "nws_cli": {},                          # CLI location -> date -> parsed NWS report
+    "last_nws_cli": None,
     "wx": {},                              # ic -> {wx, precip_in, visib, ts} (present weather)
     "ensemble": {},                        # ic -> ensemble summary (fetch_ensemble.fetch_station)
     "prices": [],                          # live Kalshi price rows (snapshot-shaped)
@@ -590,6 +599,15 @@ def _event_date(ticker):
     return datetime.date(2000 + int(code[:2]), _MONTHS[code[2:5]], int(code[5:]))
 
 
+def _market_settlement_rule(market):
+    """Extract only explicit source and climate ID from Kalshi's event rule text."""
+    rule = market.get("rules_primary") or ""
+    source = ("The Weather Company" if "weather company" in rule.lower()
+              else "NWS" if "national weather service" in rule.lower() else "unverified")
+    match = re.search(r"\bCLI[A-Z0-9]{3,4}\b", rule)
+    return source, (match.group(0) if match else None)
+
+
 def _price_rows_for(series, is_low, ts_str):
     """Fetch one series' open markets and map them to snapshot-shaped price rows.  Isolated
     and self-retrying: a single series' timeout/error returns [] instead of propagating, so
@@ -615,9 +633,12 @@ def _price_rows_for(series, is_low, ts_str):
         except Exception:
             ev = ""
         cap, fl = m.get("cap_strike"), m.get("floor_strike")
+        source, climate_id = _market_settlement_rule(m)
         rows.append({
             "ts_utc": ts_str, "ticker": ticker, "series": series,
             "event_date": ev,
+            "event_ticker": m.get("event_ticker") or ticker.rsplit("-", 1)[0],
+            "settlement_source": source, "climate_id": climate_id,
             "subtitle": m.get("yes_sub_title") or m.get("subtitle") or "",
             "cap_strike": cap if cap is not None else "",
             "floor_strike": fl if fl is not None else "",
@@ -671,6 +692,41 @@ def refresh_prices():
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")]
         STATE["last_prices"] = time.time()
     return True
+
+
+def refresh_nws_cli():
+    """Fetch recent NWS CLI highs for climate IDs named in current Kalshi rules.
+
+    These reports are a comparison source, never an automatic-trading lock or a
+    substitute for the Weather Company's final published value.
+    """
+    with LOCK:
+        codes = sorted({p.get("climate_id") for p in STATE["prices"]
+                        if p.get("settlement_source") == "The Weather Company"
+                        and p.get("climate_id")})
+    if not codes:
+        return False
+    fresh, failures = {}, []
+    fetched_at = time.time()
+    for code in codes:
+        try:
+            fresh[code] = {date: {**row, "fetched_at": fetched_at}
+                           for date, row in fetch_nws_cli.fetch_recent(
+                               code, max_products=6).items()}
+        except Exception as e:
+            failures.append(f"{code}: {e}")
+    with LOCK:
+        cutoff = (datetime.datetime.now(UTC).date() - datetime.timedelta(days=7)).isoformat()
+        for code, reports in fresh.items():
+            merged = {**STATE["nws_cli"].get(code, {}), **reports}
+            STATE["nws_cli"][code] = {date: row for date, row in merged.items()
+                                      if date >= cutoff}
+        if fresh:
+            STATE["last_nws_cli"] = fetched_at
+        STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("nws_cli")]
+        if failures:
+            STATE["errors"].append(f"nws_cli: {len(failures)}/{len(codes)} locations failed")
+    return bool(fresh)
 
 
 def refresh_positions():
@@ -1556,9 +1612,11 @@ def evaluate_buy_candidates(payload):
                     "local_min": b.get("local_min"),
                     # audit trail: gate inputs at entry (None = gate passed on missing)
                     "ens_day_high": eh, "bin_floor": b.get("floor"), "bin_cap": b.get("cap"),
-                    # ceiling passed to buy_contract: never fill a level above the
-                    # validated lottery price
-                    "max_cost": AUTO_BUY_TAIL_MAX_PRICE})
+                    # The order-book walk may fill beyond the displayed best ask.
+                    # Preserve the required gross edge at every filled level, not
+                    # merely at the quote that triggered this candidate.
+                    "max_cost": min(AUTO_BUY_TAIL_MAX_PRICE,
+                                    math.floor((p_worst - AUTO_BUY_TAIL_MIN_EDGE) * 100) / 100)})
     return out
 
 
@@ -1597,6 +1655,10 @@ def auto_buy_check():
     data-readiness gate and the AUTO_EXIT_ARMED marker (dry-run when not armed).  Runs the
     model-free guaranteed-win path first (its own lighter freshness gate)."""
     if not AUTO_BUY_ENABLED:
+        return
+    if datetime.datetime.now(UTC).date() > AUTO_BUY_LAST_VALIDATED_DATE:
+        _auto_exit_log({"event": "buy_check_skip", "reason": "settlement source unvalidated",
+                        "last_validated_date": AUTO_BUY_LAST_VALIDATED_DATE.isoformat()})
         return
     try:
         payload = build_payload()
@@ -1866,6 +1928,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         raw = {ic: dict(slots) for ic, slots in STATE["raw"].items()}
         metar_raw = {ic: dict(slots) for ic, slots in STATE["metar"].items()}
         six_raw = {ic: dict(slots) for ic, slots in STATE["sixmax"].items()}
+        nws_cli_raw = {code: dict(reports) for code, reports in STATE["nws_cli"].items()}
         wx_raw = dict(STATE["wx"])
         ens_raw = dict(STATE["ensemble"])
         last_ensemble = STATE["last_ensemble"]
@@ -1934,6 +1997,55 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         snap = {**snap, "prices": live_prices}
     date_for_cuts = now.strftime("%Y-%m-%d")
     high_map, low_map = dash.integer_cutoffs(snap, date_for_cuts)
+
+    # Kalshi's rules identify the settlement source per event.  NWS/ASOS values
+    # remain useful intraday proxies but cannot prove a TWC-settled bin impossible.
+    # Suppress the old hard-floor conditioning and zero-probability strikeouts
+    # after the source change.  Keep the observations visible in a separate panel.
+    model_floors = (six_floor_by_series if now.date() <= AUTO_BUY_LAST_VALIDATED_DATE
+                    else {})
+    settlement_sources = []
+    for ic in STATIONS:
+        if only is not None and ic not in only:
+            continue
+        local_date = now.astimezone(ZoneInfo(ICAO_TO_TZ.get(ic, "UTC"))).date()
+        event_date = local_date.isoformat()
+        series = dash.ICAO_TO_SERIES.get(ic)
+        rules = [p for p in snap.get("prices", [])
+                 if p.get("series") == series and p.get("event_date") == event_date]
+        source = rules[0].get("settlement_source", "unverified") if rules else "unverified"
+        climate_id = rules[0].get("climate_id") if rules else None
+        if any(p.get("climate_id") != climate_id or
+               p.get("settlement_source") != source for p in rules):
+            source, climate_id = "conflicting rules", None
+        try:
+            rule_age = round(now_ts - datetime.datetime.fromisoformat(
+                rules[0]["ts_utc"].replace("Z", "+00:00")).timestamp()) if rules else None
+        except (KeyError, TypeError, ValueError):
+            rule_age = None
+        report_today = (nws_cli_raw.get(climate_id) or {}).get(event_date) if climate_id else None
+        prior_date = (local_date - datetime.timedelta(days=1)).isoformat()
+        report_prior = (nws_cli_raw.get(climate_id) or {}).get(prior_date) if climate_id else None
+        # A sampled ASOS/METAR maximum is a proxy, not a settlement floor for TWC.
+        madis_high = max(raw.get(ic, {}).values(), default=None)
+        six_high = (fetch_metar.c2f(max(six_raw[ic].values()))
+                    if six_raw.get(ic) else None)
+        proxy_values = [v for v in (madis_high, six_high) if v is not None]
+        ticker = rules[0].get("ticker") if rules else None
+        settlement_sources.append({
+            "icao": ic, "city": dash.CITY.get(ic, ic), "series": series,
+            "event_date": event_date, "source": source, "climate_id": climate_id,
+            "rule_age_sec": rule_age,
+            "rule_url": ("https://api.elections.kalshi.com/trade-api/v2/markets/" + ticker
+                         if ticker else None),
+            "twc_url": "https://weather.com/kalshi",
+            "asos_proxy_high_f": round(max(proxy_values), 1) if proxy_values else None,
+            "asos_proxy_obs_age_sec": (round(now_ts - max(raw[ic])) if raw.get(ic) else None),
+            "nws_cli_today": (report_today if report_today and
+                              report_today.get("fetched_at", 0) <= now_ts else None),
+            "nws_cli_previous": (report_prior if report_prior and
+                                 report_prior.get("fetched_at", 0) <= now_ts else None),
+        })
 
     # shared x-range across charts
     first = [m[0][0] for m in merged.values()]
@@ -2031,7 +2143,8 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                                       microsecond=0).timestamp() - local_mid)
         r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
                                       halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
-                                      wx_state=wx_state, peak_sec=peak_sec)
+                                      wx_state=wx_state, peak_sec=peak_sec,
+                                      rng=random.Random(f"{ic}:main"))
              if awake and len(fit_pts) >= 6 else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
@@ -2061,11 +2174,11 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             for pm in SURF_GRID:
                 ps = (local_now.replace(hour=pm // 60, minute=pm % 60, second=0,
                                         microsecond=0).timestamp() - local_mid)
-                random.seed(sum(map(ord, ic)) * 10000 + pm)
                 rs = forecast.fit_and_predict(
                     fit_pts, day_end_epoch=day_end_epoch, halfwidths=fit_hw,
                     peak_end_epoch=peak_end_epoch, wx_state=wx_state,
-                    peak_sec=ps, n_sims=SURF_N_SIMS)
+                    peak_sec=ps, n_sims=SURF_N_SIMS,
+                    rng=random.Random(sum(map(ord, ic)) * 10000 + pm))
                 dists[pm] = (rs.get("high_dist") if rs else None) or {}
             sweep_dists[ic] = dists
 
@@ -2143,7 +2256,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                     for ic, f in fc_map.items()}
     model_markets = dash.build_model_markets(
         {"forecasts": snap_fc_full, "prices": snap.get("prices", [])},
-        floors=six_floor_by_series)
+        floors=model_floors)
 
     # Surfaced-opportunities sweep table: for each tradeable bin (6h-max-possible,
     # priced on Kalshi), the model probability at every swept peak time (parallel to
@@ -2159,7 +2272,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         # Condition each swept distribution on the 6h-max floor (same renormalization
         # build_model_markets applies), so the auto-buy/surfaced probabilities don't
         # keep dead below-floor mass that makes NO on the surviving bins look cheap.
-        floor_ser = six_floor_by_series.get(g.get("series", ""))
+        floor_ser = model_floors.get(g.get("series", ""))
         cond = {pm: dash.condition_dist_floor(dists[pm], floor_ser) for pm in SURF_GRID}
         for row in g.get("rows", []):
             if row.get("impossible") or row.get("kalshi_p") is None:
@@ -2280,6 +2393,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         "ensemble": ensemble, "ensemble_age_sec": ens_age,
         "contracts": contracts, "opportunities": opportunities,
         "model_markets": model_markets,
+        "settlement_sources": settlement_sources,
         "peak_range": PEAK_RANGE_WALL,         # likely daily-high settle window (wall min)
         "peak_prior_lst": PEAK_PRIOR_LST_H,    # per-station default peak (LST hours)
         "default_peak_lst": DEFAULT_PEAK_LST_H,
@@ -2401,7 +2515,7 @@ def api_data():
 # ════════════════════════════════════════════════════════════════════════════
 MADIS_DESC = "MADIS HF-ASOS, rolling 5-minute average temperature"
 METAR_DESC = "Official routine hourly METAR (whole-°F native; the 0.1°C is re-expressed)"
-SIXMAX_DESC = "6-hour maximum from the METAR 1xxxx remark — settlement-grade (0.1°C)"
+SIXMAX_DESC = "NWS ASOS 6-hour maximum from the METAR 1xxxx remark; TWC settlement proxy (0.1°C)"
 SIXMAX_HW_F = 0.09          # 0.1°C resolution -> ±0.05°C ≈ ±0.09°F
 
 
@@ -2626,7 +2740,8 @@ def api_forecast():
             continue
         r = forecast.fit_and_predict(fit_pts, day_end_epoch=day_end, halfwidths=fit_hw,
                                      peak_end_epoch=peak_end, wx_state=wx_state,
-                                     peak_sec=peak_sec, n_sims=n_sims)
+                                     peak_sec=peak_sec, n_sims=n_sims,
+                                     rng=random.Random(f"{ic}:main"))
         if r is None:
             result[ic] = {**base, "status": "no_forecast", "reason": "fit failed (singular/insufficient)"}
             continue
@@ -2636,11 +2751,8 @@ def api_forecast():
         if hd_i:
             mean = sum(k * v for k, v in hd_i.items())
             var = sum(v * (k - mean) ** 2 for k, v in hd_i.items())
-            cum = 0.0; p10 = p90 = min(hd_i)
-            for k in sorted(hd_i):
-                cum += hd_i[k]
-                if cum <= 0.10: p10 = k
-                if cum <= 0.90: p90 = k
+            p10 = forecast.distribution_quantile(hd_i, 0.10)
+            p90 = forecast.distribution_quantile(hd_i, 0.90)
             stats = {"mean_f": round(mean, 2), "std_f": round(var ** 0.5, 2), "p10_f": p10, "p90_f": p90}
         pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
         result[ic] = {
@@ -2663,7 +2775,8 @@ def api_forecast():
 
     # attach the model-vs-market bins (model prob vs live Kalshi prob + edge), per station
     mm = dash.build_model_markets({"forecasts": fc_full, "prices": snap.get("prices", [])},
-                                  floors=six_floor_by_series)
+                                  floors=(six_floor_by_series
+                                          if now.date() <= AUTO_BUY_LAST_VALIDATED_DATE else {}))
     mm_by_ic = {g["icao"]: g for g in mm}
     for ic, res in result.items():
         g = mm_by_ic.get(ic)
@@ -2864,6 +2977,9 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   .statusbar{display:flex;gap:14px;align-items:center;flex-wrap:wrap;font-size:11px;color:#8b949e;
     padding:4px 0;border-bottom:1px solid #21262d;margin-bottom:2px}
   .statusbar .app{color:#c9d1d9;font-weight:600;font-size:12px}
+  .source-alert{padding:7px 9px;margin:6px 0;border:1px solid #9e6a03;
+    border-radius:4px;background:#332306;color:#f0d58a;font-size:11px}
+  .source-alert a{color:#f0d58a}
   .badge{padding:1px 6px;border-radius:3px;font-size:10px;font-weight:600;text-transform:uppercase;
     letter-spacing:0.3px}
   .badge.armed{background:#3a1418;color:#f85149}
@@ -2873,6 +2989,19 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   <span class="app">weather-live</span>
   <span class="dim" id="status">loading…</span>
 </div>
+<div class="source-alert">Kalshi's current daily-temperature rules cite The Weather Company.
+  The airport readings below are intraday proxies. They are not the final daily value,
+  and current bins are no longer marked impossible from those readings.
+  Automatic buying remains blocked.</div>
+<div class="sec">Settlement source and proxy <span class="dim" id="source-meta"></span></div>
+<p class="dim">Kalshi rule source is read from each event. The Weather Company's
+  <a href="https://weather.com/kalshi" target="_blank" rel="noopener">Daily Climate page</a>
+  is the publication to inspect for final values. NWS CLI is a public comparison source;
+  ASOS is a live airport proxy. A published value can still be revised.</p>
+<table id="source-table"><thead><tr>
+  <th class="txt">City / event</th><th>Kalshi rule</th><th>ASOS high so far</th>
+  <th>NWS CLI today</th><th>NWS CLI prior day</th><th>TWC daily</th>
+</tr></thead><tbody></tbody></table>
 
 <div class="sec">Cities <span class="dim" id="citymap-meta"></span>
   <a href="#" id="map-all" style="text-transform:none;font-weight:400">all</a> /
@@ -2954,10 +3083,10 @@ __CRITERIA__
   <th>Obs (Z)</th><th>Age</th><th>n</th>
 </tr></thead><tbody></tbody></table>
 
-<div class="sec" title="± is the 95% interval; ✓ peaked = predicted peak time passed.">Predicted high <span class="dim" id="fcast-meta"></span></div>
+<div class="sec" title="± is 1.96 times the model's pointwise standard error at its selected peak, not a validated daily-high coverage interval; ✓ peaked = predicted peak time passed.">Predicted high <span class="dim" id="fcast-meta"></span></div>
 <table id="ftable"><thead><tr>
   <th class="txt">City</th><th>Series</th><th title="settles">5min max °F</th><th>Pred °F</th>
-  <th>±95%</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
+  <th>±1.96 SE</th><th>Peak (Z)</th><th>Status</th><th>n</th><th class="txt">Model</th>
 </tr></thead><tbody></tbody></table>
 
 <script>
@@ -2981,6 +3110,24 @@ $('citymap-cols').addEventListener('click',e=>{
   renderCityMap(); renderForecasts(); renderLocations();
 });
 function fmtAge(s){ if(s==null) return '?'; return s<90?s+'s':Math.round(s/60)+'m'; }
+function renderSettlementSources(){
+  const rows=DATA.settlement_sources||[], tb=$('source-table').querySelector('tbody');
+  const cli=r=>r&&r.high_f!=null
+    ?`<a href="${r.url}" target="_blank" rel="noopener" title="NWS issued ${r.issued_at||'unknown'}">${r.high_f}°</a> <span class="dim">${r.coverage==='full_day'?'full day':'partial'} · ${r.date}</span>`
+    :'<span class="dim">—</span>';
+  tb.innerHTML=rows.map(r=>{
+    const rules=r.rule_url?` <a href="${r.rule_url}" target="_blank" rel="noopener">rules</a>`:'';
+    const rule=r.source==='The Weather Company'?'TWC':r.source;
+    const proxy=r.asos_proxy_high_f==null?'—':`${r.asos_proxy_high_f}° <span class="dim">${r.asos_proxy_obs_age_sec==null?'':fmtAge(r.asos_proxy_obs_age_sec)+' obs age'}</span>`;
+    const stale=r.rule_age_sec!=null&&r.rule_age_sec>900
+      ?` <span class="stale" title="Kalshi rule row last refreshed ${fmtAge(r.rule_age_sec)} ago">stale</span>`:'';
+    return `<tr><td class="txt">${r.city} <span class="dim">${r.event_date}</span>${rules}</td>`
+      +`<td>${rule}${r.climate_id?' <span class="dim">'+r.climate_id+'</span>':''}${stale}</td>`
+      +`<td>${proxy}</td><td>${cli(r.nws_cli_today)}</td><td>${cli(r.nws_cli_previous)}</td>`
+      +`<td><a href="${r.twc_url}" target="_blank" rel="noopener">view report</a></td></tr>`;
+  }).join('');
+  $('source-meta').textContent=`— ${rows.filter(r=>r.source==='The Weather Company').length}/${rows.length} current rules identified`;
+}
 function renderStatus(){
   const o=DATA.obs_age_sec;            // time since newest MADIS observation
   const oCls=o==null?'dim':(o>900?'stale':(o<600?'fresh':'warn'));
@@ -3497,8 +3644,8 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag,ensByIcao){
     const sm=sixByIcao[c.icao];
     const sx=sm==null?'':` · 6hr-max ${sm}°`;
     right=`<div class="mm-h"><b>${name}</b><span class="dim">${om}${ph}${sx}</span></div>`
-      +`<table class="mm-t"><thead><tr><th class="txt">Bin</th><th>Kalshi</th>`
-      +`<th>Model</th><th>Edge</th></tr></thead><tbody>${rows}</tbody></table>`;
+      +`<table class="mm-t"><thead><tr><th class="txt">Bin</th><th title="YES bid/ask midpoint, not an executable price">YES mid</th>`
+      +`<th title="Uncalibrated Monte Carlo probability conditional on model assumptions">Model</th><th title="Model minus YES midpoint in percentage points, before spread and fees">Mid gap</th></tr></thead><tbody>${rows}</tbody></table>`;
   } else {
     right=`<div class="mm-h"><b>${cityByIcao[c.icao]||c.icao}</b></div>`
       +`<p class="dim">No daily-high bins yet (needs ≥6 obs &amp; open contracts).</p>`;
@@ -3724,7 +3871,7 @@ $('loc-rows').addEventListener('pointerdown',e=>{ if(e.target.closest&&e.target.
 // so the other stations' charts/bins/sweep are kept and only one station recomputes.
 function mergePartial(P){
   const ics=new Set(P.partial||[]);
-  ['charts','forecasts','metar','model_markets','surfaced_sweep','sixmax'].forEach(k=>{
+  ['charts','forecasts','metar','model_markets','surfaced_sweep','sixmax','settlement_sources'].forEach(k=>{
     const kept=(DATA[k]||[]).filter(e=>!ics.has(e.icao));
     const add=(P[k]||[]).filter(e=>ics.has(e.icao));
     DATA[k]=kept.concat(add);
@@ -3745,7 +3892,7 @@ async function refresh(userDriven, onlyIcao){
     const P=await r.json();
     if(P.partial) mergePartial(P); else DATA=P;
     rebuildEnsMaps();
-    renderStatus();renderCityMap();renderForecasts();renderSurfaced();renderPositions();renderLocations();renderEnsemble();renderMetar();
+    renderStatus();renderSettlementSources();renderCityMap();renderForecasts();renderSurfaced();renderPositions();renderLocations();renderEnsemble();renderMetar();
   }catch(e){ $('status').innerHTML='<span class="stale">fetch error</span>'; }
   finally{ if(userDriven && --_recalcN<=0){ _recalcN=0; $('loc-rows').classList.remove('recalc'); } }
 }
@@ -3757,19 +3904,22 @@ refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 # Rendered from the live constants so the description can never drift from the code.
 CRITERIA_HTML = f"""
 <details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
-  <span class="dim">(entry &amp; exit rules, from the live constants)</span></summary>
+  <span class="dim">(historical entry rules; buying blocked under current source)</span></summary>
 <div class="legend" style="margin-top:6px">
+<p style="color:#c33"><b>Current Weather Company settlement has not been validated for
+these rules. Auto-buy remains blocked after 2026-08-13 even if its switch is enabled.
+NWS observation floors no longer mark current bins impossible.</b></p>
 {'' if AUTO_BUY_ENABLED and AUTO_EXIT_ENABLED else
  '<p style="color:#c33"><b>AUTO-TRADING PAUSED (2026-07-10, manual trading): '
  + ('' if AUTO_BUY_ENABLED else 'auto-buy OFF')
  + ('' if AUTO_BUY_ENABLED or AUTO_EXIT_ENABLED else ', ')
  + ('' if AUTO_EXIT_ENABLED else 'auto-exit OFF')
- + '.</b> The rules below are dormant until re-enabled.</p>'}
-<p><b>Guaranteed-win entry (${AUTO_BUY_GUARANTEED_DOLLARS:.0f}/bin — or the remaining cash
-balance if less, model-free):</b> if the
+ + '.</b> The historical rules below are inactive.</p>'}
+<p><b>Historical NWS-only floor entry (${AUTO_BUY_GUARANTEED_DOLLARS:.0f}/bin — or the remaining cash
+balance if less):</b> under the old source assumption, if the
 day's confirmed observed high has already climbed above a bin's entire range (the bin is
 struck out as impossible — floor = strongest of the 6h-synoptic / hourly-METAR / MADIS 5-min
-running max, each band-de-rated), its NO is a locked-in win: buy it whenever the NO still
+running max, each band-de-rated), its NO was treated as locked: buy it whenever the NO still
 fills below {AUTO_BUY_GUARANTEED_MAX_COST*100:.0f}¢, on fresh obs alone (no edge/peak/dry/synth
 gate).</p>
 <p><b>Lotto-tail entry (auto-buy — YES contracts only, ${AUTO_BUY_DOLLARS:g}/market, checked
@@ -3811,8 +3961,8 @@ have to re-rise past its own peak) never arms; direct rules still apply.</p>
       {AUTO_EXIT_ARM_WEAK_C:.0%}, or the observed day-max within {AUTO_EXIT_ARM_OBS_GAP_F}°F of the
       bin bottom → stop {AUTO_EXIT_STOP_WEAK*100:.0f}¢ below the mark (skipped when the station has
       no live ensemble).</li>
-  <li><b>6h-max invalidates bin</b> <i>(direct, immediate)</i> — the observation floor rules the
-      held bin impossible (a losing bin that can no longer settle in-the-money).</li>
+  <li><b>Historical 6h-max invalidation</b> <i>(pre-transition only)</i> — this rule needs
+      source-matched proof, so current TWC bins are not marked impossible from NWS observations.</li>
   <li><b>Take-profit</b> <i>(direct)</i> — held-side price ≥ {AUTO_EXIT_TAKE_PROFIT:.0%} exits
       unconditionally (executable-quote confirmed).</li>
   <li><b>Risk-cap trim</b> <i>(immediate, partial)</i> — any arm active and the auto-bought cost
@@ -3835,14 +3985,27 @@ def index():
 
 def start_background():
     reload_today()
-    reload_sixmax_today()               # restore today's 6h-max floors
+    reload_sixmax_today()               # restore today's NWS 6h-max proxy
     refresh_madis()                     # prime the data source before first request
     refresh_metar()                     # prime the official hourly-METAR overlay
-    refresh_sixmax()                    # prime the 6-hour-max (settlement-grade) floors
+    refresh_sixmax()                    # prime the NWS 6-hour-max proxy
     refresh_prices()                    # prime live Kalshi quotes
     refresh_positions()                 # prime your open Kalshi positions (also for the first exit check)
     threading.Thread(target=refresher_loop, daemon=True).start()
+    threading.Thread(target=nws_cli_loop, daemon=True).start()
     threading.Thread(target=auto_exit_loop, daemon=True).start()
+
+
+def nws_cli_loop():
+    """Keep slower public climate-report requests off the observation poller."""
+    while True:
+        try:
+            refresh_nws_cli()
+        except Exception as e:
+            with LOCK:
+                STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("nws_cli")]
+                STATE["errors"].append(f"nws_cli: {e}")
+        time.sleep(6 * 3600)
 
 
 def auto_exit_loop():

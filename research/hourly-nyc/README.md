@@ -81,9 +81,9 @@ Target: `T_settle` = whole-°F rounding of the :51 METAR before event close.
 ## Run
 
 ```bash
-python3 hourly-nyc/model_hourly.py          # one-shot: model vs market table in terminal
-python3 hourly-nyc/dashboard_hourly.py      # dashboard at http://localhost:8110
-python3 hourly-nyc/collector_hourly.py      # logging loop (research; run locally, NOT Lightsail yet)
+python3 research/hourly-nyc/model_hourly.py          # one-shot: model vs market table in terminal
+python3 research/hourly-nyc/dashboard_hourly.py      # dashboard at http://localhost:8110
+python3 research/hourly-nyc/collector_hourly.py      # logging loop (research; run locally, NOT Lightsail yet)
 ```
 
 ## Open questions / next steps
