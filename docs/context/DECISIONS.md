@@ -91,3 +91,13 @@ Read this before proposing architectural or strategy changes.
   did not cleanly separate the trades, so it is not used as a hard gate. The wider
   stress blocks Seattle while the looser price floor preserves Houston-like 4–5 point
   opportunities that remain robust. Status: active, prospective validation required.
+
+- 2026-10-27 — **Supersede the global ±2°F surface rule after the nine-position
+  replay** — restore ±1°F, require executable favored-side price ≥75¢, require
+  ensemble directional agreement, use 4¢ robust-edge and remaining-profit floors,
+  and treat absolute model/ensemble temperature distance as diagnostic only. This
+  retained all five winners and rejected all four losers in the available Oct 24–27
+  held-position sample; ±2°F unfairly suppresses bounded buckets, while the old
+  absolute-distance veto wrongly rejects Denver. Small-sample result: prospective
+  validation required; see `../research/strategy/SURFACE_RULE_REVIEW_2026-10-27.md`.
+  Status: active.

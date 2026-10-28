@@ -124,10 +124,13 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 AUTO_TRADE_ENABLED = True         # The current surfaced-opportunity entry path is enabled.
                                   # Live order placement still requires AUTO_EXIT_ARMED.
 AUTO_TRADE_DOLLARS = 1.00         # Fixed stake per contract; never read from UI controls.
-AUTO_TRADE_MIN_PROFIT_CENTS = 5   # Fixed after-fee maximum-profit threshold.
+AUTO_TRADE_MIN_PROFIT_CENTS = 4   # Preserve Houston-like ~5¢ gross winners after fees.
 AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 4  # Keep Houston-like 4–5¢ edges when independently
                                      # confirmed; model-risk protection belongs in the
                                      # stress tests below, not an overly tight price gate.
+AUTO_TRADE_MIN_SIDE_PRICE_CENTS = 75  # Oct-24..27 replay: all four losers failed this
+                                      # or ensemble direction; all five winners passed
+                                      # both (Chicago was the boundary case at 76¢).
 AUTO_TRADE_LEDGER = os.path.join(DATADIR, "auto_trade_decisions.jsonl")
 AUTO_BUY_ENABLED = AUTO_TRADE_ENABLED  # compatibility for older status/config references
 # Kalshi changed daily-temperature settlement from NWS to The Weather Company
@@ -176,12 +179,10 @@ AUTO_BUY_TAIL_ENS_MARGIN_F = 1.0  # ensemble-in-bin gate (2026-07-07): the ensem
                                   # 0.5–1.5, degrades at 2.0 (starts killing winners).  Missing
                                   # ensemble = PASS (blocking starved entries in quota gaps:
                                   # 37→5 positions and it dropped the +$846 Seattle tail)
-AUTO_BUY_MAG_SWEEP_F = 2          # ±°F magnitude shift evaluated alongside the peak-time sweep.
-                                  # 2026-10-27 Seattle lost after a +1°F stress still assigned
-                                  # only 2.75% to the losing bin; +2°F moves the replay squarely
-                                  # into that bin and blocks the trade.  Houston's broad below-
-                                  # threshold winner survives, so this targets forecast miss risk
-                                  # without restoring the overly tight 8-point edge floor.
+AUTO_BUY_MAG_SWEEP_F = 1          # ±°F magnitude shift evaluated alongside the peak-time sweep.
+                                  # A global ±2°F rule disproportionately suppresses one-degree
+                                  # buckets. Market confidence + ensemble direction reject the
+                                  # Seattle loss while retaining all five available winners.
 MARKET_FOLLOW_MIN_EDGE = 0.08     # dashboard/auto-entry: minimum model-vs-market gap
                                   # (model_ps_up/model_ps_down in the payload).  The tail gate
                                   # takes the MIN P(YES) across unshifted/up/down — the model's
@@ -846,9 +847,10 @@ def _auto_trade_log(rec):
     """Append a complete auto-trade decision or order event to the local ledger."""
     rec = dict(rec)
     rec.setdefault("ts_utc", datetime.datetime.now(UTC).isoformat())
-    rec.setdefault("rule", "surface-v2")
+    rec.setdefault("rule", "surface-v3")
     rec.setdefault("min_robust_gap_cents", AUTO_TRADE_MIN_ROBUST_GAP_CENTS)
     rec.setdefault("min_profit_cents", AUTO_TRADE_MIN_PROFIT_CENTS)
+    rec.setdefault("min_side_price_cents", AUTO_TRADE_MIN_SIDE_PRICE_CENTS)
     try:
         with _AUTO_TRADE_LEDGER_LOCK:
             with open(AUTO_TRADE_LEDGER, "a") as fh:
@@ -1768,8 +1770,8 @@ def evaluate_surface_auto_trades(payload):
         if (in_bin if side == "YES" else not in_bin) is False:
             continue
         ens_diff = abs(float(pred_hi) - float(ens_temp))
-        ens_tol = max(2.0, 1.5 * float(ens_sd))
-        if ens_diff > ens_tol:
+        ens_tol = max(2.0, 1.5 * float(ens_sd))  # displayed/logged diagnostic only
+        if cost < AUTO_TRADE_MIN_SIDE_PRICE_CENTS / 100.0:
             continue
         if robust_gap < AUTO_TRADE_MIN_ROBUST_GAP_CENTS / 100.0:
             continue
@@ -1797,7 +1799,9 @@ def evaluate_surface_auto_trades(payload):
             "model_ps": [base[i] for i in idx], "model_ps_up": [up[i] for i in idx],
             "model_ps_down": [down[i] for i in idx],
             "min_robust_gap_cents": AUTO_TRADE_MIN_ROBUST_GAP_CENTS,
-            "min_profit_cents": AUTO_TRADE_MIN_PROFIT_CENTS, "dollars": AUTO_TRADE_DOLLARS,
+            "min_profit_cents": AUTO_TRADE_MIN_PROFIT_CENTS,
+            "min_side_price_cents": AUTO_TRADE_MIN_SIDE_PRICE_CENTS,
+            "dollars": AUTO_TRADE_DOLLARS,
         })
     return out
 
@@ -3179,9 +3183,10 @@ __CRITERIA__
 <ul>
   <li><b>Decision window:</b> station-local time is 12:00–19:00 and time to the ensemble peak is under 2.5 hours.</li>
   <li><b>Follow the market:</b> YES is favored when the YES midpoint is at least 50%; otherwise NO is favored.</li>
+  <li><b>Market confirmation:</b> the executable favored side costs at least {AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢.</li>
   <li><b>Robust net edge:</b> after the executable ask and estimated taker fee, the favored side keeps at least <span id="surf-gap-rule">{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}</span> percentage points of model edge at every selected peak-time setting and under both +{AUTO_BUY_MAG_SWEEP_F}°F and −{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts.</li>
-  <li><b>Minimum payoff:</b> the maximum profit after estimated fees is at least <span id="surf-profit-rule">5¢</span> per contract. This blocks very expensive contracts whose occasional full loss overwhelms many tiny wins.</li>
-  <li><b>Independent agreement:</b> the ensemble-mean high selects the same side using half-degree rounding boundaries, and the model high is within max(2°F, 1.5 ensemble standard deviations) of that mean.</li>
+  <li><b>Minimum payoff:</b> the maximum profit after estimated fees is at least <span id="surf-profit-rule">{AUTO_TRADE_MIN_PROFIT_CENTS}¢</span> per contract.</li>
+  <li><b>Independent agreement:</b> the ensemble-mean high selects the same side using half-degree rounding boundaries. Absolute temperature disagreement is displayed diagnostically, not used as a veto when both models select the same side.</li>
   <li><b>Fail closed:</b> missing executable quotes, market, ensemble, peak-sweep, or magnitude-sweep data rejects the opportunity.</li>
 </ul>
 <p><b>Research signal, not calibrated odds.</b> Fees are estimated with Kalshi's standard taker-fee formula and can differ because of rounding or fee changes. Check book depth, settlement source, and data freshness before considering a trade.</p>
@@ -3190,8 +3195,8 @@ __CRITERIA__
   <div class="ctl"><span>Minimum robust gap <b id="surf-gap-lab">{AUTO_TRADE_MIN_ROBUST_GAP_CENTS} points</b></span>
     <input type="range" id="surf-gap" min="-2" max="10" step="1" value="{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}"
       title="minimum model win probability minus executable cost and estimated fee across every stress scenario, in percentage points"></div>
-  <div class="ctl"><span>Minimum profit <b id="surf-profit-lab">5¢</b></span>
-    <input type="range" id="surf-profit" min="-2" max="10" step="1" value="5"
+  <div class="ctl"><span>Minimum profit <b id="surf-profit-lab">{AUTO_TRADE_MIN_PROFIT_CENTS}¢</b></span>
+    <input type="range" id="surf-profit" min="-2" max="10" step="1" value="{AUTO_TRADE_MIN_PROFIT_CENTS}"
       title="minimum maximum profit after estimated fees, in cents per contract"></div>
 </div>
 <div class="surf-sort">Sort: <a id="sort-edge" onclick="setSurfSort('edge')">edge</a>
@@ -3394,10 +3399,10 @@ function binLabel(r){
 // client re-slices the selected peak window and applies the user-selected net edge
 // after executable cost and estimated fees across every stress scenario, plus
 // independent ensemble agreement and a minimum after-fee payout.
-const SURF_DEF={rwLo:720,rwHi:1140,ttp:2.5,gapPts:MM_THRESH_PTS,payoutCents:5};
+const SURF_DEF={rwLo:720,rwHi:1140,ttp:2.5,gapPts:MM_THRESH_PTS,payoutCents:{AUTO_TRADE_MIN_PROFIT_CENTS}};
 let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
 surfC.gapPts=clampNum(surfC.gapPts,-2,10,MM_THRESH_PTS);
-surfC.payoutCents=clampNum(surfC.payoutCents,-2,10,5);
+surfC.payoutCents=clampNum(surfC.payoutCents,-2,10,{AUTO_TRADE_MIN_PROFIT_CENTS});
 function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify({gapPts:surfC.gapPts,payoutCents:surfC.payoutCents})); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
 function setSurfSort(m){ surfSort=m; localStorage.setItem('surfSort',m); renderSurfaced(); }
@@ -3477,7 +3482,9 @@ function ensembleCheck(b,side){
   const sd=Number(e.peak_temp_sd); if(!Number.isFinite(sd)) return {ok:false};
   const tol=Math.max(ENS_MIN_TOL_F,ENS_SD_MULT*sd);
   const diff=Math.abs(b.pred_hi-x);
-  return {ok:sideOk&&diff<=tol,diff,tol};
+  // Direction is the independent vote. Denver on Oct 26 had a large absolute level
+  // disagreement, but both forecasts correctly selected the same threshold side.
+  return {ok:sideOk,diff,tol};
 }
 function marketFollowStats(b){
   const grid=DATA.surf_grid||[]; if(b.kalshi_p==null) return null;
@@ -3498,7 +3505,8 @@ function marketFollowStats(b){
   const worstWin=marketSide==='YES'?robustLo:1-robustHi;
   const netEdge=worstWin-cost-fee, maxProfit=1-cost-fee;
   const ens=ensembleCheck(b,marketSide);
-  const robust=netEdge>=surfC.gapPts/100&&maxProfit>=surfC.payoutCents/100;
+  const robust=cost>={AUTO_TRADE_MIN_SIDE_PRICE_CENTS}/100
+    &&netEdge>=surfC.gapPts/100&&maxProfit>=surfC.payoutCents/100;
   const side=robust&&ens.ok?marketSide:null;
   return {side,marketSide,med,mpLo,mpHi,robustLo,robustHi,edge:netEdge,
     cost,fee,maxProfit,worstWin,ensDiff:ens.diff,ensTol:ens.tol};
@@ -3740,7 +3748,7 @@ function renderSurfaced(){
     }).join('');
   }).join('');
   posSwFills();
-  $('surf-meta').textContent=`— ${nSurf} opportunities / ${rows.length} cities · robust gap ≥ ${surfC.gapPts} points · profit ≥ ${surfC.payoutCents}¢ · ensemble confirmed · sort: ${surfSort}`;
+  $('surf-meta').textContent=`— ${nSurf} opportunities / ${rows.length} cities · favored side ≥ {AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢ · robust gap ≥ ${surfC.gapPts} points · profit ≥ ${surfC.payoutCents}¢ · ensemble direction confirmed · sort: ${surfSort}`;
 }
 // place the coloured fill on every per-row sweep slider after a (re)render
 function posSwFills(){ document.querySelectorAll('#surfaced .swmini').forEach(d=>{
@@ -4118,10 +4126,11 @@ ${AUTO_TRADE_DOLLARS:.2f} on the market-favored side: YES when the YES midpoint 
   <li>Station-local decision time is 12:00–19:00, with less than 2.5 hours to the ensemble peak.</li>
   <li>The model probability must remain robust across the ensemble peak ±1 standard deviation
       sweep and both ±{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts.</li>
+  <li>The executable favored side must cost at least <b>{AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢</b>.</li>
   <li>Fixed minimum robust gap: <b>{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢</b> after executable cost and estimated taker fee.</li>
   <li>Fixed minimum maximum profit: <b>{AUTO_TRADE_MIN_PROFIT_CENTS}¢</b> after estimated taker fee.</li>
-  <li>The independent ensemble must select the same bin side and the predicted high must be within
-      max(2°F, 1.5 ensemble standard deviations).</li>
+  <li>The independent ensemble mean must select the same contract side. Absolute temperature
+      disagreement is retained as a diagnostic, not a veto.</li>
   <li>No order is placed when a position already exists for the ticker.</li>
 </ul>
 <p><b>At-most-once guard:</b> before a live order request, the ticker is permanently recorded in
@@ -4132,7 +4141,8 @@ separate.</p>
 bin, model probability arrays, predicted high, observed high, ensemble values, executable quote,
 fee, robust gap, maximum profit, thresholds, and order result or skip reason in the local ledger.</p>
 <p class="dim">The dashboard's robust-gap and minimum-profit sliders only change what is displayed.
-Auto-trade always uses {AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢ and {AUTO_TRADE_MIN_PROFIT_CENTS}¢.</p>
+Auto-trade always uses a {AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢ favored-side floor,
+{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢ robust gap, and {AUTO_TRADE_MIN_PROFIT_CENTS}¢ remaining profit.</p>
 </div></details>"""
 HTML = HTML.replace("__CRITERIA__", CRITERIA_HTML)
 

@@ -60,3 +60,7 @@
   stress; a +2°F replay puts substantial probability in the losing bin. Fit residual
   sigma was only modestly worse than Houston (0.83°F vs 0.72°F), so curve-fit sigma is
   diagnostic rather than a defensible hard gate on this sample.
+- 2026-10-27 — Nine-position Oct 24–27 replay: ensemble direction + executable
+  favored-side price ≥75¢ separated all 5 winners from all 4 losers; Chicago was the
+  lowest-cost retained winner at 76¢. Treat this as a prospective rule, not calibrated
+  evidence—the sample is tiny and only one position was auto-placed.
