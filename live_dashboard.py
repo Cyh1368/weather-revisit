@@ -53,10 +53,8 @@ POSITIONS_REFRESH_SEC = 60  # live Kalshi portfolio-positions poll cadence (1 mi
 # LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
 # log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
 AUTO_EXIT_CHECK_SEC = 60          # exit-criteria sweep cadence (1 minute)
-AUTO_EXIT_ENABLED = False         # 2026-07-10: user paused ALL auto-trading (exits too — an
-                                  # auto-exit would liquidate manual positions) to trade
-                                  # manually; dashboard + collectors keep running. Flip back
-                                  # to True (with AUTO_BUY_ENABLED) to resume the auto legs.
+AUTO_EXIT_ENABLED = False         # Auto-exit remains disabled; auto-entry is independently
+                                  # controlled by AUTO_TRADE_ENABLED below.
 # Armed = env AUTO_EXIT_ARMED set, OR the per-host marker file data/AUTO_EXIT_ARMED exists.
 # The marker is per-host (data/ is local, not in git), so "armed by default" persists across
 # restarts on the host that has it WITHOUT arming the other host — running both armed would
@@ -123,18 +121,21 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # it; docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md): cheap convex YES whose WORST-CASE model prob stays
 # high.  Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any qualifying contract.
 # Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
-AUTO_BUY_ENABLED = False          # 2026-07-10: user paused all auto-trading for manual
-                                  # trading (see AUTO_EXIT_ENABLED); covers the lotto-tail
-                                  # YES leg AND the guaranteed-win NO path (both gate on
-                                  # this switch in auto_buy_check).
+AUTO_TRADE_ENABLED = True         # The current surfaced-opportunity entry path is enabled.
+                                  # Live order placement still requires AUTO_EXIT_ARMED.
+AUTO_TRADE_DOLLARS = 1.00         # Fixed stake per contract; never read from UI controls.
+AUTO_TRADE_MIN_PROFIT_CENTS = 5   # Fixed after-fee maximum-profit threshold.
+AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 8  # Fixed worst-case model edge after cost + fee.
+AUTO_TRADE_LEDGER = os.path.join(DATADIR, "auto_trade_decisions.jsonl")
+AUTO_BUY_ENABLED = AUTO_TRADE_ENABLED  # compatibility for older status/config references
 # Kalshi changed daily-temperature settlement from NWS to The Weather Company
 # effective 2026-08-14.  The observation-floor and forecast rules below were
 # researched against NWS settlements ending in July.  Keep both entry paths
-# blocked for later event dates until the new source has been reconciled and
-# validated on out-of-sample settlements, even if AUTO_BUY_ENABLED is flipped.
+# retained for the legacy observation-floor conditioning path; the current auto-trade rule
+# below uses the surfaced model/market/ensemble rule instead.
 AUTO_BUY_LAST_VALIDATED_DATE = datetime.date(2026, 8, 13)
 AUTO_BUY_CHECK_SEC = 60           # entry-criteria sweep cadence (1 minute)
-AUTO_BUY_DOLLARS = 1.00           # $ stake per qualifying market/day (2026-07-07: backtest ran
+AUTO_BUY_DOLLARS = 1.00           # Retained for historical constants and old reports only.
                                   # $25; $5 at launch → $1 → $0.50 the same day as trial size,
                                   # then back to $1 per user after the ensemble-gate retune
                                   # (docs/research/strategy/STRATEGY_REVIEW_2026-07-07.md: 30% win rate, +$285 even
@@ -174,6 +175,7 @@ AUTO_BUY_TAIL_ENS_MARGIN_F = 1.0  # ensemble-in-bin gate (2026-07-07): the ensem
                                   # ensemble = PASS (blocking starved entries in quota gaps:
                                   # 37→5 positions and it dropped the +$846 Seattle tail)
 AUTO_BUY_MAG_SWEEP_F = 1          # ±°F magnitude shift evaluated alongside the peak-time sweep
+MARKET_FOLLOW_MIN_EDGE = 0.08     # dashboard/auto-entry: minimum model-vs-market gap
                                   # (model_ps_up/model_ps_down in the payload).  The tail gate
                                   # takes the MIN P(YES) across unshifted/up/down — the model's
                                   # documented failure is magnitude, not just peak time.  Also
@@ -599,6 +601,11 @@ def _event_date(ticker):
     return datetime.date(2000 + int(code[:2]), _MONTHS[code[2:5]], int(code[5:]))
 
 
+def _current_event_dates(now):
+    """Return event dates that are today for at least one configured station."""
+    return {datetime.date.fromisoformat(asos_temp.lst_date(ic, now)) for ic in STATIONS}
+
+
 def _market_settlement_rule(market):
     """Extract only explicit source and climate ID from Kalshi's event rule text."""
     rule = market.get("rules_primary") or ""
@@ -823,6 +830,49 @@ def _auto_exit_log(rec):
         pass
     with LOCK:
         STATE["auto_exit_recent"] = (STATE["auto_exit_recent"] + [rec])[-30:]
+
+
+_AUTO_TRADE_LEDGER_LOCK = threading.Lock()
+
+
+def _auto_trade_log(rec):
+    """Append a complete auto-trade decision or order event to the local ledger."""
+    rec = dict(rec)
+    rec.setdefault("ts_utc", datetime.datetime.now(UTC).isoformat())
+    rec.setdefault("rule", "surface-v2")
+    rec.setdefault("min_robust_gap_cents", AUTO_TRADE_MIN_ROBUST_GAP_CENTS)
+    rec.setdefault("min_profit_cents", AUTO_TRADE_MIN_PROFIT_CENTS)
+    try:
+        with _AUTO_TRADE_LEDGER_LOCK:
+            with open(AUTO_TRADE_LEDGER, "a") as fh:
+                fh.write(json.dumps(rec, default=str) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def _auto_trade_claims():
+    """Return every ticker reserved by a prior live auto-trade attempt.
+
+    Claims are intentionally permanent.  A timeout after an exchange request may leave
+    the fill unknown, so reserving before the request is the only safe at-most-once guard.
+    """
+    claims = set()
+    try:
+        with _AUTO_TRADE_LEDGER_LOCK:
+            with open(AUTO_TRADE_LEDGER) as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    if rec.get("event") == "auto_trade_claim" and rec.get("ticker"):
+                        claims.add(rec["ticker"])
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    return claims
 
 
 def _exit_sweep_window(ens_entry):
@@ -1439,6 +1489,14 @@ def auto_exit_check():
                         "n_exits": len(exits),
                         "exits": [{"ticker": t, "side": e["position"].get("side"),
                                    "reasons": e["reasons"]} for t, e in triggered.items()]})
+    # A contract claimed by the auto-trade ledger is permanently outside all automated
+    # follow-up actions. Manual operator endpoints remain available if intervention is
+    # needed after an order or cancellation.
+    claimed = _auto_trade_claims()
+    for tk in sorted(set(triggered) & claimed):
+        _auto_exit_log({"event": "auto_trade_followup_skip", "ticker": tk,
+                        "reason": "permanent auto-trade claim"})
+    triggered = {tk: e for tk, e in triggered.items() if tk not in claimed}
     # (b) debounce: act only on tickers confirmed this sweep AND last sweep, or with an
     # immediate (6h-max) reason.
     for tk, e in triggered.items():
@@ -1586,6 +1644,11 @@ def evaluate_buy_candidates(payload):
         if ya is None or ya <= 0:
             continue
         yes_cost = ya / 100.0
+        # Follow the market: only buy YES when YES is already the market's
+        # favored side.  A large model edge is not enough when the market is
+        # pricing the opposite side as more likely.
+        if b.get("kalshi_p") is None or b["kalshi_p"] < 0.5:
+            continue
         if yes_cost > AUTO_BUY_TAIL_MAX_PRICE:
             continue
         if p_worst - yes_cost < AUTO_BUY_TAIL_MIN_EDGE:
@@ -1637,6 +1700,11 @@ def evaluate_guaranteed_buys(payload):
             yb = row.get("yes_bid")                     # CENTS; NO fills at 1 − yes_bid/100
             if not ticker or yb is None:
                 continue
+            # The observation may make NO a certainty, but the entry still
+            # follows the market only when NO is its favored side and the
+            # market disagreement clears the dashboard threshold.
+            if yb > 50 or yb < MARKET_FOLLOW_MIN_EDGE * 100:
+                continue
             no_cost = 1.0 - yb / 100.0
             if no_cost >= AUTO_BUY_GUARANTEED_MAX_COST:
                 continue
@@ -1649,16 +1717,87 @@ def evaluate_guaranteed_buys(payload):
     return out
 
 
+def evaluate_surface_auto_trades(payload):
+    """Evaluate the fixed auto-trade version of the newest opportunity surface rule."""
+    grid = payload.get("surf_grid", [])
+    ens_by = {e.get("icao"): e for e in payload.get("ensemble", [])}
+    out = []
+    for b in payload.get("surfaced_sweep", []):
+        ticker, ic, lmin = b.get("ticker"), b.get("icao"), b.get("local_min")
+        if not ticker or ic is None or lmin is None or not (720 <= lmin <= 1140):
+            continue
+        ens = ens_by.get(ic) or {}
+        peak = ens.get("peak_wall_min")
+        if peak is None or max(0, (peak - lmin) / 60.0) >= 2.5:
+            continue
+        if b.get("kalshi_p") is None:
+            continue
+        side = "YES" if float(b["kalshi_p"]) >= 0.5 else "NO"
+        quote_cents = b.get("yes_ask") if side == "YES" else (
+            None if b.get("yes_bid") is None else 100 - float(b["yes_bid"]))
+        if quote_cents is None or not 0 < float(quote_cents) < 100:
+            continue
+        lo, hi = _exit_sweep_window(ens)
+        idx = [i for i, pm in enumerate(grid) if lo <= pm <= hi]
+        base, up, down = b.get("model_ps"), b.get("model_ps_up"), b.get("model_ps_down")
+        if not idx or not base or not up or not down:
+            continue
+        if any(i >= len(base) or i >= len(up) or i >= len(down) for i in idx):
+            continue
+        base_window = [float(base[i]) for i in idx]
+        all_window = base_window + [float(up[i]) for i in idx] + [float(down[i]) for i in idx]
+        robust_lo, robust_hi = min(all_window), max(all_window)
+        cost = float(quote_cents) / 100.0
+        fee = _kalshi_fee(cost)
+        worst_win = robust_lo if side == "YES" else 1.0 - robust_hi
+        robust_gap = worst_win - cost - fee
+        max_profit = 1.0 - cost - fee
+        ens_temp, ens_sd, pred_hi = ens.get("peak_temp_mean"), ens.get("peak_temp_sd"), b.get("pred_hi")
+        if ens_temp is None or ens_sd is None or pred_hi is None:
+            continue
+        floor, cap = b.get("floor"), b.get("cap")
+        in_bin = ((floor is None or float(ens_temp) >= float(floor) - 0.5)
+                  and (cap is None or float(ens_temp) < float(cap) + 0.5))
+        if (in_bin if side == "YES" else not in_bin) is False:
+            continue
+        ens_diff = abs(float(pred_hi) - float(ens_temp))
+        ens_tol = max(2.0, 1.5 * float(ens_sd))
+        if ens_diff > ens_tol:
+            continue
+        if robust_gap < AUTO_TRADE_MIN_ROBUST_GAP_CENTS / 100.0:
+            continue
+        if max_profit < AUTO_TRADE_MIN_PROFIT_CENTS / 100.0:
+            continue
+        try:
+            event_date = str(_event_date(ticker))
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+        out.append({
+            "ticker": ticker, "event_date": event_date, "icao": ic,
+            "city": b.get("city", ic), "bin": b.get("subtitle", ""),
+            "floor": floor, "cap": cap, "side": side, "local_min": lmin,
+            "peak_wall_min": peak, "pred_hi": pred_hi, "obs_max": b.get("obs_max"),
+            "kalshi_p": b.get("kalshi_p"), "quote_cents": round(float(quote_cents), 4),
+            "cost": round(cost, 6), "fee": round(fee, 6),
+            "robust_probability_low": round(robust_lo, 6),
+            "robust_probability_high": round(robust_hi, 6),
+            "worst_win_probability": round(worst_win, 6),
+            "robust_gap_cents": round(robust_gap * 100, 4),
+            "max_profit_cents": round(max_profit * 100, 4),
+            "ensemble_peak_temp_mean": ens_temp, "ensemble_peak_temp_sd": ens_sd,
+            "ensemble_distance_f": round(ens_diff, 4), "ensemble_tolerance_f": round(ens_tol, 4),
+            "sweep_grid": [grid[i] for i in idx],
+            "model_ps": [base[i] for i in idx], "model_ps_up": [up[i] for i in idx],
+            "model_ps_down": [down[i] for i in idx],
+            "min_robust_gap_cents": AUTO_TRADE_MIN_ROBUST_GAP_CENTS,
+            "min_profit_cents": AUTO_TRADE_MIN_PROFIT_CENTS, "dollars": AUTO_TRADE_DOLLARS,
+        })
+    return out
+
+
 def auto_buy_check():
-    """One entry-criteria sweep: buy AUTO_BUY_DOLLARS of every qualifying station-bin we do
-    not already hold (and have not already auto-bought this process).  Shares the auto-exit
-    data-readiness gate and the AUTO_EXIT_ARMED marker (dry-run when not armed).  Runs the
-    model-free guaranteed-win path first (its own lighter freshness gate)."""
-    if not AUTO_BUY_ENABLED:
-        return
-    if datetime.datetime.now(UTC).date() > AUTO_BUY_LAST_VALIDATED_DATE:
-        _auto_exit_log({"event": "buy_check_skip", "reason": "settlement source unvalidated",
-                        "last_validated_date": AUTO_BUY_LAST_VALIDATED_DATE.isoformat()})
+    """Place at most one fixed-$1 order for each newly surfaced opportunity."""
+    if not AUTO_TRADE_ENABLED:
         return
     try:
         payload = build_payload()
@@ -1667,75 +1806,48 @@ def auto_buy_check():
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_buy")] \
                               + [f"auto_buy: {e}"]
         return
-    obs_age = payload.get("obs_age_sec")
-    # No double-down: never place an order for a station-bin (ticker) we already hold — on
-    # EITHER side — nor one we already auto-bought this process.  The ticker comes straight
-    # from Kalshi on every position, so this set is the authoritative station-bin guard.
     held = {p.get("ticker") for p in payload.get("positions", []) if p.get("ticker")}
-
-    # Guaranteed-win path (model-free): fire FIRST and on a lighter gate.  It needs no
-    # ensemble — only that the observation that ruled the bin out is FRESH (a stale obs
-    # floor could rest on data that has since been corrected).  obs_age is the freshest MADIS
-    # ob across stations; reuse the same 15-min bound as the edge path's readiness gate.
-    if AUTO_BUY_GUARANTEED and obs_age is not None and obs_age <= 900:
-        gcands = evaluate_guaranteed_buys(payload)
-        _auto_exit_log({"event": "guaranteed_buy_check", "n_candidates": len(gcands),
-                        "candidates": [{"ticker": c["ticker"], "no_cost": c["no_cost"]}
-                                       for c in gcands]})
-        for c in gcands:
-            tk = c["ticker"]
-            if tk in held or tk in _auto_bought_tickers:
-                continue
-            _auto_exit_log({"event": "guaranteed_buy_signal", "ticker": tk, "city": c["city"],
-                            "bin": c["bin"], "side": c["side"], "no_cost": c["no_cost"],
-                            "six_floor_f": c.get("six_floor_f"),
-                            "dollars": AUTO_BUY_GUARANTEED_DOLLARS, "max_cost": c["max_cost"]})
-            try:
-                res = buy_contract(tk, c["side"], AUTO_BUY_GUARANTEED_DOLLARS,
-                                   max_cost=c["max_cost"], clamp_to_balance=True)
-                _auto_exit_log({"event": "guaranteed_buy_result", "ticker": tk, "result": res})
-                _auto_bought_tickers.add(tk)
-                if isinstance(res, dict) and res.get("spent_dollars"):
-                    _AUTO_BOUGHT_COST[tk] = _AUTO_BOUGHT_COST.get(tk, 0.0) + res["spent_dollars"]
-            except Exception as ex:
-                _auto_exit_log({"event": "guaranteed_buy_exception", "ticker": tk,
-                                "error": str(ex)})
-
-    # data-readiness gate (edge path): only act on the same complete picture the dashboard shows
-    n_ens = len(payload.get("ensemble", []))
-    if not (n_ens >= 15 and obs_age is not None and obs_age <= 900):
-        _auto_exit_log({"event": "buy_check_skip", "reason": "data not ready",
-                        "n_ensemble": n_ens, "obs_age_sec": obs_age})
-        return
-    candidates = evaluate_buy_candidates(payload)
-    _auto_exit_log({"event": "buy_check", "n_candidates": len(candidates),
-                    "candidates": [{"ticker": c["ticker"], "side": c["side"],
-                                    "edge": c["edge"]} for c in candidates]})
+    claims = _auto_trade_claims()
+    candidates = evaluate_surface_auto_trades(payload)
+    _auto_trade_log({"event": "auto_trade_sweep", "n_candidates": len(candidates),
+                     "held_tickers": sorted(held), "claimed_tickers": sorted(claims)})
     for c in candidates:
         tk = c["ticker"]
         if tk in held:
-            _auto_exit_log({"event": "buy_skip", "ticker": tk, "reason": "already holding station-bin"})
+            _auto_trade_log({**c, "event": "auto_trade_decision", "action": "skip",
+                             "reason": "already holding contract"})
             continue
-        if tk in _auto_bought_tickers:
-            _auto_exit_log({"event": "buy_skip", "ticker": tk, "reason": "already auto-bought"})
+        if tk in claims:
+            _auto_trade_log({**c, "event": "auto_trade_decision", "action": "skip",
+                             "reason": "permanent prior auto-trade claim"})
             continue
-        _auto_exit_log({"event": "buy_signal", "ticker": tk, "city": c["city"], "bin": c["bin"],
-                        "side": c["side"], "edge": c["edge"], "p_worst": c.get("p_worst"),
-                        "kalshi_p": c["kalshi_p"], "dollars": AUTO_BUY_DOLLARS,
-                        "yes_cost": c.get("yes_cost"), "max_cost": c.get("max_cost"),
-                        "ens_day_high": c.get("ens_day_high"),
-                        "bin_floor": c.get("bin_floor"), "bin_cap": c.get("bin_cap")})
+        if not AUTO_EXIT_ARMED:
+            _auto_trade_log({**c, "event": "auto_trade_decision", "action": "dry_run",
+                             "reason": "live order arm is off"})
+            continue
+        # Reserve before the exchange request. A timeout after reaching the exchange must
+        # not cause a restart to submit the same ticker a second time.
+        claim_written = _auto_trade_log({**c, "event": "auto_trade_claim", "action": "reserved",
+                                         "reason": "at-most-once order guard"})
+        if not claim_written:
+            _auto_exit_log({"event": "auto_trade_blocked", "ticker": tk,
+                            "reason": "could not persist permanent claim"})
+            continue
+        claims.add(tk)
+        order_started = datetime.datetime.now(UTC).isoformat()
         try:
-            res = buy_contract(tk, c["side"], AUTO_BUY_DOLLARS, max_cost=c.get("max_cost"))
-            _auto_exit_log({"event": "buy_result", "ticker": tk, "result": res})
-            # Guard against re-buying every sweep: once we place an order (or a dry-run),
-            # mark the ticker.  Live fills also show up in positions next refresh.
-            _auto_bought_tickers.add(tk)
-            # attribution for the risk-cap trim: only these dollars are ever trimmed
+            res = buy_contract(tk, c["side"], AUTO_TRADE_DOLLARS, max_cost=c["cost"])
+            _auto_trade_log({**c, "event": "auto_trade_result", "action": "order_result",
+                             "order_started_at": order_started,
+                             "order_completed_at": datetime.datetime.now(UTC).isoformat(),
+                             "result": res})
             if isinstance(res, dict) and res.get("spent_dollars"):
                 _AUTO_BOUGHT_COST[tk] = _AUTO_BOUGHT_COST.get(tk, 0.0) + res["spent_dollars"]
         except Exception as ex:
-            _auto_exit_log({"event": "buy_exception", "ticker": tk, "error": str(ex)})
+            _auto_trade_log({**c, "event": "auto_trade_result", "action": "exception",
+                             "order_started_at": order_started,
+                             "order_completed_at": datetime.datetime.now(UTC).isoformat(),
+                             "error": str(ex)})
 
 
 # Append-only archive of every distinct ensemble prediction set we receive (the NWP
@@ -2097,6 +2209,8 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         fit_hw = [MADIS_HW_F] * len(fit_pts)
         for ep, v in sorted(metar_raw.get(ic, {}).items()):
             fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
+        full_day_pts = list(fit_pts)
+        full_day_hw = list(fit_hw)
         # Fit window (absolute epochs).  Default left edge = 8am local (the stable zone);
         # the user can override per station by dragging the bar.  Right edge open = now.
         # Trims the flat overnight plateau / dawn-edge that destabilise the fit.
@@ -2144,7 +2258,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
                                       halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
                                       wx_state=wx_state, peak_sec=peak_sec,
-                                      rng=random.Random(f"{ic}:main"))
+                                      rng=random.Random(f"{ic}:main"),
+                                      running_max_temps=full_day_pts,
+                                      running_max_halfwidths=full_day_hw)
              if awake and len(fit_pts) >= 6 else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
@@ -2178,7 +2294,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                     fit_pts, day_end_epoch=day_end_epoch, halfwidths=fit_hw,
                     peak_end_epoch=peak_end_epoch, wx_state=wx_state,
                     peak_sec=ps, n_sims=SURF_N_SIMS,
-                    rng=random.Random(sum(map(ord, ic)) * 10000 + pm))
+                    rng=random.Random(sum(map(ord, ic)) * 10000 + pm),
+                    running_max_temps=full_day_pts,
+                    running_max_halfwidths=full_day_hw)
                 dists[pm] = (rs.get("high_dist") if rs else None) or {}
             sweep_dists[ic] = dists
 
@@ -2319,9 +2437,17 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                 row_by_ticker[tk] = (g, row)
     positions = []
     ens_by_ic = {e["icao"]: e for e in ensemble}
+    current_event_dates = _current_event_dates(now)
     with LOCK:
         raw_positions = list(STATE["positions"])
     for p in raw_positions:
+        try:
+            if _event_date(p.get("ticker", "")) not in current_event_dates:
+                continue
+        except (IndexError, KeyError, TypeError, ValueError):
+            # A malformed or non-weather portfolio ticker is not a current weather
+            # contract and must not appear as an un-enriched row in this table.
+            continue
         fp = p["fp"]
         qty = abs(fp)
         side = "YES" if fp > 0 else "NO"
@@ -2693,6 +2819,8 @@ def api_forecast():
         fit_hw = [MADIS_HW_F] * len(fit_pts)
         for ep, v in sorted(metar[ic].items()):
             fit_pts.append((ep, v)); fit_hw.append(METAR_HW_F)
+        full_day_pts = list(fit_pts)
+        full_day_hw = list(fit_hw)
         # fit window — defaults match the dashboard (start 08:00 local, end = now)
         if ic in from_arg:
             fhm = _hhmm(from_arg[ic]); lo = _wall_epoch(local_now, fhm) if fhm else None
@@ -2741,7 +2869,9 @@ def api_forecast():
         r = forecast.fit_and_predict(fit_pts, day_end_epoch=day_end, halfwidths=fit_hw,
                                      peak_end_epoch=peak_end, wx_state=wx_state,
                                      peak_sec=peak_sec, n_sims=n_sims,
-                                     rng=random.Random(f"{ic}:main"))
+                                     rng=random.Random(f"{ic}:main"),
+                                     running_max_temps=full_day_pts,
+                                     running_max_halfwidths=full_day_hw)
         if r is None:
             result[ic] = {**base, "status": "no_forecast", "reason": "fit failed (singular/insufficient)"}
             continue
@@ -2910,7 +3040,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
     font-size:9px;color:#8b949e;font-family:monospace}
   .peakbar input[type=range]{flex:0 0 150px;height:14px;accent-color:#bc8cff}
   .peakbar .pk-lab{color:#bc8cff;font-weight:bold}
-  /* Surfaced-opportunities criteria controls (report-time window + sweep interval) */
+  /* Robust market-following opportunity sweep */
   .surf-controls{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:flex-end;
     margin:4px 0 4px;padding:4px 0}
   .surf-controls .ctl{display:flex;flex-direction:column;gap:2px}
@@ -3036,27 +3166,26 @@ __CRITERIA__
   <table id="exitlog"><thead><tr><th>Time</th><th>Event</th><th class="txt">Contract</th><th class="txt">Detail</th></tr></thead><tbody></tbody></table>
 </details>
 
-<div class="sec" title="A bin surfaces when its model-vs-Kalshi edge is robust across a peak-time sweep: the model-probability range over the sweep must sit entirely on one side, with enough of the swept peaks edge-signed / strong. Green=buy YES, red=buy NO.">Surfaced opportunities <span class="dim" id="surf-meta"></span></div>
-<span id="lg-p0" style="display:none">75</span><span id="lg-p1" style="display:none">25</span>
-<span id="lg-mp" style="display:none">75</span><span id="lg-me" style="display:none">20</span>
-<span id="lg-p0b" style="display:none">75</span><span id="lg-p1b" style="display:none">25</span>
-<span id="lg-mpb" style="display:none">25</span><span id="lg-meb" style="display:none">20</span>
-<span id="lg-cHi" style="display:none">60</span><span id="lg-c" style="display:none">40</span>
+<div class="sec" title="Only opportunities that follow the market's favored side, survive the model sensitivity sweeps, and agree with the independent ensemble are shown. Green=buy YES, red=buy NO.">Robust market-following opportunities <span class="dim" id="surf-meta"></span></div>
+<details class="legend" open><summary><b>Opportunity surface criteria</b></summary>
+<p>A contract appears only when every rule below passes:</p>
+<ul>
+  <li><b>Decision window:</b> station-local time is 12:00–19:00 and time to the ensemble peak is under 2.5 hours.</li>
+  <li><b>Follow the market:</b> YES is favored when the YES midpoint is at least 50%; otherwise NO is favored.</li>
+  <li><b>Robust net edge:</b> after the executable ask and estimated taker fee, the favored side keeps at least <span id="surf-gap-rule">8</span> percentage points of model edge at every selected peak-time setting and under both +1°F and −1°F magnitude shifts.</li>
+  <li><b>Minimum payoff:</b> the maximum profit after estimated fees is at least <span id="surf-profit-rule">5¢</span> per contract. This blocks very expensive contracts whose occasional full loss overwhelms many tiny wins.</li>
+  <li><b>Independent agreement:</b> the ensemble-mean high selects the same side using half-degree rounding boundaries, and the model high is within max(2°F, 1.5 ensemble standard deviations) of that mean.</li>
+  <li><b>Fail closed:</b> missing executable quotes, market, ensemble, peak-sweep, or magnitude-sweep data rejects the opportunity.</li>
+</ul>
+<p><b>Research signal, not calibrated odds.</b> Fees are estimated with Kalshi's standard taker-fee formula and can differ because of rounding or fee changes. Check book depth, settlement source, and data freshness before considering a trade.</p>
+</details>
 <div class="surf-controls">
-  <div class="ctl"><span>Report window <b id="rw-lab"></b></span>
-    <div class="dual" id="rw-dual" title="station-local report window"><div class="dl-track"></div><div class="dl-fill" id="rw-fill"></div>
-      <input type="range" id="rw-lo" min="600" max="1260" step="30">
-      <input type="range" id="rw-hi" min="600" max="1260" step="30"></div></div>
-  <div class="ctl"><span>Max TTP <b id="ttp-lab"></b></span>
-    <input type="range" id="ttp-max" min="0" max="12" step="0.5" title="max time to ensemble peak (h)"></div>
-  <div class="knobs">
-    <label title="min % of swept peaks edge-signed">p₀<input type="number" id="k-p0" min="0" max="100" step="5"></label>
-    <label title="min % of swept peaks strong">p₁<input type="number" id="k-p1" min="0" max="100" step="5"></label>
-    <label title="min model %">mp<input type="number" id="k-mp" min="50" max="100" step="5"></label>
-    <label title="min edge pts">edge<input type="number" id="k-me" min="0" max="100" step="5"></label>
-    <label title="model_p range must sit entirely below c% (NO) or above (100−c)% (YES)">c%<input type="number" id="k-c" min="0" max="50" step="5"></label>
-  </div>
-  <a class="rst" id="surf-reset">reset</a>
+  <div class="ctl"><span>Minimum robust gap <b id="surf-gap-lab">8 points</b></span>
+    <input type="range" id="surf-gap" min="-2" max="10" step="1" value="8"
+      title="minimum model win probability minus executable cost and estimated fee across every stress scenario, in percentage points"></div>
+  <div class="ctl"><span>Minimum profit <b id="surf-profit-lab">5¢</b></span>
+    <input type="range" id="surf-profit" min="-2" max="10" step="1" value="5"
+      title="minimum maximum profit after estimated fees, in cents per contract"></div>
 </div>
 <div class="surf-sort">Sort: <a id="sort-edge" onclick="setSurfSort('edge')">edge</a>
   <a id="sort-tz" onclick="setSurfSort('tz')">tz</a></div>
@@ -3064,11 +3193,11 @@ __CRITERIA__
   <th class="txt">Location</th><th title="time zone">TZ</th>
   <th class="txt" title="per-location peak sweep window — defaults to ensemble peak ±1sd">Sweep</th>
   <th title="time to ensemble predicted peak (h), floored at 0">TTP</th>
-  <th class="txt">Bin</th><th>Side</th><th>Kalshi</th>
-  <th title="model probability over the peak sweep">Model</th><th>Edge</th><th title="share of swept peaks: edge-signed / strong">Support</th>
+  <th class="txt">Bin</th><th>Side</th><th title="executable ask for the selected side">Cost</th>
+  <th title="model probability over the peak sweep">Model</th><th title="worst-case model win probability minus executable cost and estimated fee">Net edge</th>
 </tr></thead><tbody></tbody></table>
 
-<div class="sec" title="5-min temp chart + Kalshi daily-high bins per location. Edge = model − market, highlighted when |edge| ≥ 8pts. Green=buy YES, red=buy NO.">By location <span class="dim" id="mm-meta"></span></div>
+<div class="sec" title="5-min temperature chart and Kalshi bins. A bin is highlighted only when it passes every opportunity surface criterion above.">By location <span class="dim" id="mm-meta"></span></div>
 <div id="loc-rows"></div>
 
 <div class="sec" title="Open-Meteo multi-model ensemble (GFS/ICON/ECMWF/GEM). Peak timing/shape check, not absolute level.">Ensemble peak <span class="dim" id="ens-meta"></span></div>
@@ -3242,7 +3371,9 @@ function renderForecasts(){
   }).join('');
   $('fcast-meta').textContent=`— ${rows.length} stations`;
 }
-const MM_THRESH=0.08;
+const MM_THRESH_PTS=8;
+const KALSHI_TAKER_RATE=0.07;
+const ENS_MIN_TOL_F=2.0, ENS_SD_MULT=1.5;
 const TZNAME={'-5':'Eastern','-6':'Central','-7':'Mountain','-8':'Pacific'};
 // compact bin label from strikes: both -> "80-81", cap-only -> "≤73", floor-only -> "≥82"
 function binLabel(r){
@@ -3251,14 +3382,16 @@ function binLabel(r){
   if(r.floor!=null) return `≥${r.floor+1}`;
   return r.subtitle||'';
 }
-// ── Surfaced-opportunities criteria (all client-side; re-slice the server's peak
-// sweep instantly).  rwLo/rwHi = report window (station local minutes); swLo/swHi =
-// peak-sweep interval (wall minutes); p0/p1/mp/me = the percentage + strength gates. ──
-// c = model-sweep band threshold: the model_p range over the sweep must sit ENTIRELY below
-// c% (→ NO) or entirely above (100−c)% (→ YES); an ambiguous range like [0%–88%] fails.
-const SURF_DEF={rwLo:720,rwHi:1140,p0:75,p1:25,mp:75,me:20,c:10,ttp:2.5};   // report window is global (12–7pm); ttp=max hours-to-peak filter (c=10 kept from the retired model-edge NO rule — this panel is display-only research, the 2026-07-07 lotto-tail auto-buy uses its own gates)
+// ── Robust market-following opportunity surface (client-side). ──
+// The server computes probabilities over peak-time and ±1°F magnitude sweeps. The
+// client re-slices the selected peak window and applies the user-selected net edge
+// after executable cost and estimated fees across every stress scenario, plus
+// independent ensemble agreement and a minimum after-fee payout.
+const SURF_DEF={rwLo:720,rwHi:1140,ttp:2.5,gapPts:MM_THRESH_PTS,payoutCents:5};
 let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
-function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify(surfC)); }
+surfC.gapPts=clampNum(surfC.gapPts,-2,10,MM_THRESH_PTS);
+surfC.payoutCents=clampNum(surfC.payoutCents,-2,10,5);
+function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify({gapPts:surfC.gapPts,payoutCents:surfC.payoutCents})); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
 function setSurfSort(m){ surfSort=m; localStorage.setItem('surfSort',m); renderSurfaced(); }
 // PER-LOCATION peak-sweep interval (wall minutes): defaults to a window centred on the
@@ -3284,50 +3417,31 @@ function swDefault(ic){
 function swOf(ic){ const s=swByLoc[ic]; return (s&&s.lo!=null)?{lo:s.lo,hi:s.hi}:swDefault(ic); }
 function hmLabel(mins){ let h=Math.floor(mins/60),m=mins%60,ap=h<12?'am':'pm',h12=(h%12)||12;
   return h12+(m?':'+String(m).padStart(2,'0'):'')+ap; }
-function clampNum(v,lo,hi,d){ v=parseFloat(v); if(isNaN(v))return d; return Math.max(lo,Math.min(hi,v)); }
-function syncSurfLabels(){
-  $('rw-lab').textContent=hmLabel(surfC.rwLo)+'–'+hmLabel(surfC.rwHi);
-  $('ttp-lab').textContent='< '+(+surfC.ttp).toFixed(1)+'h';
-}
-function syncSurfLegend(){
-  $('lg-p0').textContent=surfC.p0; $('lg-p0b').textContent=surfC.p0;
-  $('lg-p1').textContent=surfC.p1; $('lg-p1b').textContent=surfC.p1;
-  $('lg-mp').textContent=surfC.mp; $('lg-mpb').textContent=100-surfC.mp;
-  $('lg-me').textContent=surfC.me; $('lg-meb').textContent=surfC.me;
-  $('lg-c').textContent=surfC.c; $('lg-cHi').textContent=100-surfC.c;
-}
-function posFill(loEl,hiEl,fillEl){       // place the coloured fill between the two thumbs
+function clampNum(v,lo,hi,d){ v=parseFloat(v); return isNaN(v)?d:Math.max(lo,Math.min(hi,v)); }
+function posFill(loEl,hiEl,fillEl){
   const mn=+loEl.min,sp=(+loEl.max)-mn; if(sp<=0)return;
   const lf=(+loEl.value-mn)/sp, hf=(+hiEl.value-mn)/sp;
   fillEl.style.left=(lf*100)+'%'; fillEl.style.width=((hf-lf)*100)+'%';
 }
-function posAllFills(){ posFill($('rw-lo'),$('rw-hi'),$('rw-fill')); }
-function applySurfToInputs(){
-  $('rw-lo').value=surfC.rwLo; $('rw-hi').value=surfC.rwHi;
-  $('k-p0').value=surfC.p0; $('k-p1').value=surfC.p1; $('k-mp').value=surfC.mp; $('k-me').value=surfC.me;
-  $('k-c').value=surfC.c; $('ttp-max').value=surfC.ttp;
-  posAllFills();
-}
-function bindRange(loId,hiId,fillId,setFn){
-  const loEl=$(loId),hiEl=$(hiId),fillEl=$(fillId);
-  const h=e=>{ let lo=+loEl.value,hi=+hiEl.value;
-    if(lo>hi){ if(e.target===loEl) hi=lo; else lo=hi; loEl.value=lo; hiEl.value=hi; }
-    posFill(loEl,hiEl,fillEl);
-    setFn(lo,hi); saveSurf(); syncSurfLabels(); renderSurfaced(); };
-  loEl.addEventListener('input',h); hiEl.addEventListener('input',h);
-}
 function initSurfControls(){
-  applySurfToInputs(); syncSurfLabels(); syncSurfLegend();
-  bindRange('rw-lo','rw-hi','rw-fill',(lo,hi)=>{surfC.rwLo=lo;surfC.rwHi=hi;});
-  const onKnob=()=>{
-    surfC.p0=clampNum($('k-p0').value,0,100,75); surfC.p1=clampNum($('k-p1').value,0,100,25);
-    surfC.mp=clampNum($('k-mp').value,50,100,75); surfC.me=clampNum($('k-me').value,0,100,20);
-    surfC.c=clampNum($('k-c').value,0,50,40);
-    applySurfToInputs(); saveSurf(); syncSurfLegend(); renderSurfaced();
+  const gap=$('surf-gap'), profit=$('surf-profit');
+  const syncControls=()=>{
+    gap.value=surfC.gapPts;
+    $('surf-gap-lab').textContent=surfC.gapPts+' points';
+    $('surf-gap-rule').textContent=surfC.gapPts;
+    profit.value=surfC.payoutCents;
+    $('surf-profit-lab').textContent=surfC.payoutCents+'¢';
+    $('surf-profit-rule').textContent=surfC.payoutCents+'¢';
   };
-  ['k-p0','k-p1','k-mp','k-me','k-c'].forEach(id=>$(id).addEventListener('change',onKnob));
-  $('ttp-max').addEventListener('input',()=>{ surfC.ttp=clampNum($('ttp-max').value,0,12,3);
-    saveSurf(); syncSurfLabels(); renderSurfaced(); });
+  syncControls();
+  gap.addEventListener('input',()=>{
+    surfC.gapPts=clampNum(gap.value,-2,10,MM_THRESH_PTS);
+    saveSurf(); syncControls(); renderSurfaced(); renderLocations();
+  });
+  profit.addEventListener('input',()=>{
+    surfC.payoutCents=clampNum(profit.value,-2,10,5);
+    saveSurf(); syncControls(); renderSurfaced(); renderLocations();
+  });
   // per-location sweep sliders live INSIDE the surfaced table; delegate their events.
   // During drag (input) only the dragged slider's fill/label update + state is stored;
   // the table re-renders on release (change) so the dragged thumb survives the drag.
@@ -3338,21 +3452,52 @@ function initSurfControls(){
     let lv=+lo.value, hv=+hi.value;
     if(lv>hv){ if(inp.classList.contains('sw-lo')) hv=lv; else lv=hv; lo.value=lv; hi.value=hv; }
     swByLoc[d.dataset.ic]={lo:lv,hi:hv};
-    posFill(lo,hi,d.querySelector('.dl-fill'));
     const lab=d.querySelector('.sw-lab'); if(lab) lab.textContent=hmLabel(lv)+'–'+hmLabel(hv);
   });
   $('surfaced').addEventListener('change',e=>{
     const inp=e.target; if(inp.classList&&(inp.classList.contains('sw-lo')||inp.classList.contains('sw-hi'))){
       saveSwByLoc(); renderSurfaced(); }
   });
-  $('surf-reset').addEventListener('click',e=>{ e.preventDefault();
-    surfC=Object.assign({},SURF_DEF); swByLoc={}; saveSurf(); saveSwByLoc();   // also reset sweep to ensemble defaults
-    applySurfToInputs(); syncSurfLabels(); syncSurfLegend(); renderSurfaced(); });
 }
-// Surfaced opportunities: a bin's edge (model − Kalshi) must be ROBUST across the
-// peak-time sweep.  For each candidate bin we read the server-computed model_p at
-// every swept peak (DATA.surfaced_sweep / DATA.surf_grid), slice to the chosen sweep
-// interval, gate the station by the report window, and apply the percentage rule.
+function ensembleCheck(b,side){
+  const e=ENS_BY[b.icao], x=e&&e.peak_temp_mean;
+  if(x==null||b.pred_hi==null) return {ok:false}; // disagreement cannot pass silently
+  // Ensemble temperatures are continuous.  These half-degree edges map them to
+  // Kalshi's inclusive whole-degree buckets (for example 80.5° rounds to 81°).
+  const inBin=(b.floor==null||x>=b.floor-0.5)&&(b.cap==null||x<b.cap+0.5);
+  const sideOk=side==='YES'?inBin:!inBin;
+  if(e.peak_temp_sd==null) return {ok:false};
+  const sd=Number(e.peak_temp_sd); if(!Number.isFinite(sd)) return {ok:false};
+  const tol=Math.max(ENS_MIN_TOL_F,ENS_SD_MULT*sd);
+  const diff=Math.abs(b.pred_hi-x);
+  return {ok:sideOk&&diff<=tol,diff,tol};
+}
+function marketFollowStats(b){
+  const grid=DATA.surf_grid||[]; if(b.kalshi_p==null) return null;
+  const sw=swOf(b.icao), idx=[];
+  grid.forEach((pm,i)=>{ if(pm>=sw.lo&&pm<=sw.hi) idx.push(i); });
+  if(!idx.length) return null;
+  const base=idx.map(i=>b.model_ps[i]);
+  const up=b.model_ps_up?idx.map(i=>b.model_ps_up[i]):[];
+  const down=b.model_ps_down?idx.map(i=>b.model_ps_down[i]):[];
+  if(!up.length||!down.length) return null;        // sensitivity data is mandatory
+  const all=base.concat(up,down), mpLo=Math.min(...base), mpHi=Math.max(...base);
+  const robustLo=Math.min(...all), robustHi=Math.max(...all);
+  const sm=base.slice().sort((a,b)=>a-b), med=sm[(sm.length-1)>>1];
+  const marketSide=b.kalshi_p>=0.5?'YES':'NO';
+  const quote=marketSide==='YES'?Number(b.yes_ask):100-Number(b.yes_bid);
+  if(!Number.isFinite(quote)||quote<=0||quote>=100) return null;
+  const cost=quote/100, fee=KALSHI_TAKER_RATE*cost*(1-cost);
+  const worstWin=marketSide==='YES'?robustLo:1-robustHi;
+  const netEdge=worstWin-cost-fee, maxProfit=1-cost-fee;
+  const ens=ensembleCheck(b,marketSide);
+  const robust=netEdge>=surfC.gapPts/100&&maxProfit>=surfC.payoutCents/100;
+  const side=robust&&ens.ok?marketSide:null;
+  return {side,marketSide,med,mpLo,mpHi,robustLo,robustHi,edge:netEdge,
+    cost,fee,maxProfit,worstWin,ensDiff:ens.diff,ensTol:ens.tol};
+}
+// Every surfaced contract must also pass the station-local decision window and
+// time-to-ensemble-peak limit. Missing stress or ensemble data fails closed.
 // ── Current-positions tracker (read-only; synced from your live Kalshi account) ─────
 // Server enriches each held contract (DATA.positions) with city/bin/dollar figures.  For
 // the exit-criteria flag we re-derive, client-side, the same per-location peak-sweep model
@@ -3513,9 +3658,7 @@ function renderExitLog(){
   $('exitlog-meta').textContent=`· ${L.length} event${L.length>1?'s':''}`;
 }
 function renderSurfaced(){
-  const grid=DATA.surf_grid||[], sweep=DATA.surfaced_sweep||[];
-  const minP=surfC.mp/100, minE=surfC.me/100, p0=surfC.p0/100, p1=surfC.p1/100;
-  const cLo=surfC.c/100, cHi=1-surfC.c/100;          // NO: model band entirely <cLo ; YES: >cHi
+  const sweep=DATA.surfaced_sweep||[];
   const tz=DATA.tz||{}, TZL={'-5':'ET','-6':'CT','-7':'MT','-8':'PT'};
   const pct=v=>v==null?'—':(100*v).toFixed(0)+'%';
   // ONE row per city.  Evaluate EVERY in-window bin (kept whether it surfaces or not) so the
@@ -3525,21 +3668,8 @@ function renderSurfaced(){
     const c=cities[b.icao]||(cities[b.icao]={city:b.city,icao:b.icao,bins:[],lmin:b.local_min});
     const inWin=b.local_min!=null&&b.local_min>=surfC.rwLo&&b.local_min<=surfC.rwHi;
     if(!inWin||b.kalshi_p==null) return;
-    const sw=swOf(b.icao);
-    const idx=[]; grid.forEach((pm,i)=>{ if(pm>=sw.lo&&pm<=sw.hi) idx.push(i); });
-    if(!idx.length) return;
-    const mps=idx.map(i=>b.model_ps[i]), edges=mps.map(mp=>mp-b.kalshi_p), n=mps.length;
-    const mpLo=Math.min(...mps), mpHi=Math.max(...mps);
-    const mpUpHi=b.model_ps_up?Math.max(...idx.map(i=>b.model_ps_up[i])):null;      // +1°F magnitude sweep
-    const mpDownHi=b.model_ps_down?Math.max(...idx.map(i=>b.model_ps_down[i])):null; // −1°F (below bins)
-    const posFrac=edges.filter(e=>e>0).length/n, negFrac=edges.filter(e=>e<0).length/n;
-    const posStrong=mps.filter((mp,i)=>mp>minP&&edges[i]>minE).length/n;
-    const negStrong=mps.filter((mp,i)=>mp<(1-minP)&&edges[i]<-minE).length/n;
-    const sm=mps.slice().sort((a,b)=>a-b), med=sm[(sm.length-1)>>1], medEdge=med-b.kalshi_p;
-    // NEW: model-sweep band must sit ENTIRELY on one side (mpLo>cHi for YES, mpHi<cLo for NO)
-    let side=null;
-    if(posFrac>=p0&&posStrong>=p1&&mpLo>cHi) side='YES';
-    else if(negFrac>=p0&&negStrong>=p1&&mpHi<cLo) side='NO';
+    const st=marketFollowStats(b); if(!st) return;
+    const {side,med,mpLo,mpHi,robustLo,robustHi,edge:medEdge}=st;
     // distance from our predicted high to this bin: (in) when inside [floor,cap];
     // else signed gap to the nearest edge — +x bin sits above the prediction, −x below.
     let dist='';
@@ -3550,24 +3680,22 @@ function renderSurfaced(){
       else dist='in';
     }
     c.bins.push({bin:binLabel(b),dist,side,lean:medEdge>0?'YES':'NO',kp:b.kalshi_p,
-      mpMed:med,mpLo,mpHi,mpUpHi,mpDownHi,edge:medEdge,
-      supSign:(medEdge>0?posFrac:negFrac),supStrong:(medEdge>0?posStrong:negStrong)});
+      mpMed:med,mpLo,mpHi,robustLo,robustHi,edge:st.edge,cost:st.cost,
+      });
   });
   const rows=Object.values(cities).map(c=>{
     const pass=c.bins.filter(x=>x.side).sort((a,b)=>Math.abs(b.edge)-Math.abs(a.edge));
-    const all=c.bins.slice().sort((a,b)=>Math.abs(b.edge)-Math.abs(a.edge));
-    c.surf=pass.length>0; c.nPass=pass.length; c.best=pass[0]||all[0]||null;
-    // Bins to actually render: EVERY passing bin (one row each) when surfaced; else the
-    // single best-lean bin so the city still appears.
-    c.show=c.surf?pass:(c.best?[c.best]:[]);
+    c.surf=pass.length>0; c.nPass=pass.length; c.best=pass[0];
+    // Keep the opportunity table focused: non-qualifying bins are not rendered.
+    c.show=pass;
     c.off=(tz[c.icao]==null?99:tz[c.icao]);
     // TTP: hours from the station's current local time to its ensemble predicted peak,
     // floored at 0 (peak already reached -> 0).  null when no ensemble peak yet.
     const pk=ENS_PEAK[c.icao];
     c.ttp=(pk!=null&&c.lmin!=null)?Math.max(0,(pk-c.lmin)/60):null;
     return c;
-  }).filter(c=>c.best)
-    .filter(c=>c.ttp==null||c.ttp<surfC.ttp);   // TTP filter (keep unknown-peak cities)
+  }).filter(c=>c.surf)
+    .filter(c=>c.ttp!=null&&c.ttp<surfC.ttp);   // missing ensemble peak time fails closed
   if(surfSort==='tz'){
     rows.sort((a,b)=> a.off!==b.off ? b.off-a.off : Math.abs(b.best.edge)-Math.abs(a.best.edge));
   } else {
@@ -3576,8 +3704,8 @@ function renderSurfaced(){
   $('sort-edge').className=surfSort==='edge'?'on':''; $('sort-tz').className=surfSort==='tz'?'on':'';
   const tb=$('surfaced').querySelector('tbody');
   if(!rows.length){
-    tb.innerHTML='<tr><td colspan="10" class="dim">No cities in the report window yet.</td></tr>';
-    $('surf-meta').textContent=`— report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)} · sweep per-location`; return; }
+    tb.innerHTML='<tr><td colspan="9" class="dim">No contracts pass every opportunity surface criterion.</td></tr>';
+    $('surf-meta').textContent='— no robust, ensemble-confirmed opportunities'; return; }
   let nSurf=0;
   tb.innerHTML=rows.map(c=>{
     const surfaced=c.surf; if(surfaced) nSurf+=c.nPass;
@@ -3595,26 +3723,17 @@ function renderSurfaced(){
     return c.show.map((o,i)=>{
       const cls=surfaced?(o.side==='YES'?'mm-buy':'mm-sell'):'';
       const e=100*o.edge, edge=(e>0?'+':'')+e.toFixed(0);
-      const sd=o.side?(o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>')
-                     :`<span class="dim">${o.lean.toLowerCase()}?</span>`;      // grey lean
-      let mr=o.mpLo===o.mpHi?pct(o.mpMed):`${pct(o.mpMed)} <span class="dim">[${pct(o.mpLo)}–${pct(o.mpHi)}]</span>`;
-      // ±1°F magnitude sweep: for a NO lean, red = shifted band breaches the c-band, so the
-      // auto-buy magnitude gate would BLOCK this bin even if it surfaces here.  The ↓ shift
-      // only gates BELOW bins (dist<0: bin under the predicted high).
-      if(o.mpUpHi!=null)
-        mr+=` <span class="${o.mpUpHi<cLo?'dim':'no'}" title="max model prob with the high +1°F (auto-buy magnitude gate: must stay < c)">↑1° ${pct(o.mpUpHi)}</span>`;
-      if(o.mpDownHi!=null&&o.dist&&o.dist.startsWith('-'))
-        mr+=` <span class="${o.mpDownHi<cLo?'dim':'no'}" title="max model prob with the high −1°F (below-bin auto-buy gate: must stay < c)">↓1° ${pct(o.mpDownHi)}</span>`;
-      const sup=`${(100*o.supSign).toFixed(0)}% / ${(100*o.supStrong).toFixed(0)}%`;
+      const sd=o.side==='YES'?'<span class="yes">YES</span>':'<span class="no">NO</span>';
+      let mr=`${pct(o.mpMed)} <span class="dim">[robust ${pct(o.robustLo)}–${pct(o.robustHi)}]</span>`;
       const edgeCell=o.side?edge:`<span class="dim">${edge}</span>`;
       const head=i===0?`<td class="txt"${rs}><b>${name}</b></td><td class="dim"${rs}>${tzl}</td>${swCell}${ttpCell}`:'';
       const distTag=o.dist?` <span class="dim">(${o.dist})</span>`:'';
       return `<tr class="${cls}">${head}`
-        +`<td class="txt">${o.bin}${distTag}</td><td>${sd}</td><td>${pct(o.kp)}</td><td>${mr}</td><td>${edgeCell}</td><td class="dim">${sup}</td></tr>`;
+        +`<td class="txt">${o.bin}${distTag}</td><td>${sd}</td><td>${pct(o.cost)}</td><td>${mr}</td><td>${edgeCell}</td></tr>`;
     }).join('');
   }).join('');
   posSwFills();
-  $('surf-meta').textContent=`— ${nSurf} surfaced bins / ${rows.length} cities · report ${hmLabel(surfC.rwLo)}–${hmLabel(surfC.rwHi)} · band c=${surfC.c}% · sort: ${surfSort}`;
+  $('surf-meta').textContent=`— ${nSurf} opportunities / ${rows.length} cities · robust gap ≥ ${surfC.gapPts} points · profit ≥ ${surfC.payoutCents}¢ · ensemble confirmed · sort: ${surfSort}`;
 }
 // place the coloured fill on every per-row sweep slider after a (re)render
 function posSwFills(){ document.querySelectorAll('#surfaced .swmini').forEach(d=>{
@@ -3633,8 +3752,11 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag,ensByIcao){
           +`<td>${pct(r.kalshi_p)}</td><td>0%</td><td>—</td></tr>`;
       }
       let edge='—',cls='';
-      if(r.misprice!=null){ const e=100*r.misprice; edge=(e>0?'+':'')+e.toFixed(0);
-        if(Math.abs(r.misprice)>=MM_THRESH){ cls=r.misprice>0?'mm-buy':'mm-sell'; onFlag(); } }
+      if(r.misprice!=null){
+        const b=(DATA.surfaced_sweep||[]).find(x=>x.ticker===r.ticker);
+        const st=b?marketFollowStats(b):null;
+        if(st){ const e=100*st.edge; edge=(e>0?'+':'')+e.toFixed(0); }
+        if(st&&st.side){ cls=st.side==='YES'?'mm-buy':'mm-sell'; onFlag(); } }
       return `<tr class="${cls}"><td class="txt">${r.subtitle||''}</td>`
         +`<td>${pct(r.kalshi_p)}</td><td>${pct(r.model_p)}</td><td>${edge}</td></tr>`;
     }).join('');
@@ -3644,8 +3766,8 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag,ensByIcao){
     const sm=sixByIcao[c.icao];
     const sx=sm==null?'':` · 6hr-max ${sm}°`;
     right=`<div class="mm-h"><b>${name}</b><span class="dim">${om}${ph}${sx}</span></div>`
-      +`<table class="mm-t"><thead><tr><th class="txt">Bin</th><th title="YES bid/ask midpoint, not an executable price">YES mid</th>`
-      +`<th title="Uncalibrated Monte Carlo probability conditional on model assumptions">Model</th><th title="Model minus YES midpoint in percentage points, before spread and fees">Mid gap</th></tr></thead><tbody>${rows}</tbody></table>`;
+      +`<table class="mm-t"><thead><tr><th class="txt">Bin</th><th title="YES bid/ask midpoint, used only to determine the market-favored side">YES mid</th>`
+      +`<th title="Uncalibrated Monte Carlo probability conditional on model assumptions">Model</th><th title="Worst-case model win probability minus executable ask and estimated taker fee">Net edge</th></tr></thead><tbody>${rows}</tbody></table>`;
   } else {
     right=`<div class="mm-h"><b>${cityByIcao[c.icao]||c.icao}</b></div>`
       +`<p class="dim">No daily-high bins yet (needs ≥6 obs &amp; open contracts).</p>`;
@@ -3902,7 +4024,7 @@ refresh(); setInterval(()=>{ if(!_dragging) refresh(); },30000);
 
 # ── Auto-trade criteria panel (Current positions section) ───────────────────────────
 # Rendered from the live constants so the description can never drift from the code.
-CRITERIA_HTML = f"""
+_LEGACY_CRITERIA_HTML = f"""
 <details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
   <span class="dim">(historical entry rules; buying blocked under current source)</span></summary>
 <div class="legend" style="margin-top:6px">
@@ -3974,6 +4096,36 @@ is skipped and only the price-only fallback runs — take-profit and the catastr
 &lt;{AUTO_EXIT_PRICE_FLOOR:.0%}-of-entry stop — so a blind period can neither trap a loser nor miss
 a near-certain payout.</p>
 <p class="dim">Live order placement is {"<b>ARMED</b>" if AUTO_EXIT_ARMED else "in dry-run"} on this host.</p>
+</div></details>"""
+CRITERIA_HTML = f"""
+<details id="criteria-wrap"><summary class="exitlog-sum">Auto-trade criteria
+  <span class="dim">(fixed entry rule, independent of the display sliders)</span></summary>
+<div class="legend" style="margin-top:6px">
+<p><b>Status:</b> auto-trade is {"enabled" if AUTO_TRADE_ENABLED else "disabled"}; auto-exit is
+{"enabled" if AUTO_EXIT_ENABLED else "disabled"}; live orders are
+{"armed" if AUTO_EXIT_ARMED else "in dry-run because the live-order arm is off"}.</p>
+<p><b>Entry:</b> when the newest robust opportunity surface rule qualifies, place exactly
+${AUTO_TRADE_DOLLARS:.2f} on the market-favored side: YES when the YES midpoint is at least
+50%, otherwise NO. The executable quote is YES ask for YES and 100% minus YES bid for NO.</p>
+<ul>
+  <li>Station-local decision time is 12:00–19:00, with less than 2.5 hours to the ensemble peak.</li>
+  <li>The model probability must remain robust across the ensemble peak ±1 standard deviation
+      sweep and both ±{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts.</li>
+  <li>Fixed minimum robust gap: <b>{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢</b> after executable cost and estimated taker fee.</li>
+  <li>Fixed minimum maximum profit: <b>{AUTO_TRADE_MIN_PROFIT_CENTS}¢</b> after estimated taker fee.</li>
+  <li>The independent ensemble must select the same bin side and the predicted high must be within
+      max(2°F, 1.5 ensemble standard deviations).</li>
+  <li>No order is placed when a position already exists for the ticker.</li>
+</ul>
+<p><b>At-most-once guard:</b> before a live order request, the ticker is permanently recorded in
+<code>{AUTO_TRADE_LEDGER}</code>. A later cancellation, manual intervention, timeout, restart, or
+changed market data cannot cause the code to submit that ticker again. Manual operator actions remain
+separate.</p>
+<p><b>Audit:</b> every surfaced candidate decision records its timestamp, ticker, side, event date,
+bin, model probability arrays, predicted high, observed high, ensemble values, executable quote,
+fee, robust gap, maximum profit, thresholds, and order result or skip reason in the local ledger.</p>
+<p class="dim">The dashboard's robust-gap and minimum-profit sliders only change what is displayed.
+Auto-trade always uses {AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢ and {AUTO_TRADE_MIN_PROFIT_CENTS}¢.</p>
 </div></details>"""
 HTML = HTML.replace("__CRITERIA__", CRITERIA_HTML)
 

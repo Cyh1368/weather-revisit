@@ -108,12 +108,15 @@ def distribution_quantile(dist, probability):
 def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                     day_end_epoch=None, n_sims=N_SIMS, halfwidths=None,
                     peak_end_epoch=None, max_remaining_rise=MAX_REMAINING_RISE_F,
-                    wx_state=None, peak_sec=PEAK_SEC, rng=None):
+                    wx_state=None, peak_sec=PEAK_SEC, rng=None,
+                    running_max_temps=None, running_max_halfwidths=None):
     """Fit the diurnal model to one day's observations and predict the daily high.
 
-    ``temps`` is an iterable of ``(epoch_seconds, temp_f)`` for a single
-    measurement day (any order).  Returns a dict, or ``None`` when there are too
-    few points to fit:
+    ``temps`` is the subset of a measurement day used to fit the harmonic curve.
+    ``running_max_temps`` may contain the complete measurement day; when supplied,
+    its maximum anchors the already-observed daily high without forcing overnight
+    or dawn observations into the regression.  Returns a dict, or ``None`` when
+    there are too few points to fit:
 
         predicted_high   float °F   max of the drawn (persistence-corrected) curve, >= obs max
         high_ci95        float °F   95% half-width of the high estimate
@@ -173,7 +176,6 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     hw_in = list(halfwidths) if halfwidths is not None else [Q_HALF_F] * len(temps)
     trip = sorted(zip(temps, hw_in), key=lambda x: x[0][0])
     pts = [t for t, _ in trip]
-    hws = [h for _, h in trip]
     if len(pts) < 6:
         return None
     t0 = pts[0][0]
@@ -295,30 +297,42 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
     # recover.  A dry day (rise_factor = 1) is the flat ceiling as before — and even
     # under rain the cap never exceeds obs_max + max_remaining_rise, so the original
     # morning-blow-up guard is fully preserved.  Floored at obs_max: never fights data.
-    obs_max_val = max(y for _, y in obs)
+    # The regression window and the physical running maximum are different inputs.
+    # A trimmed fit can exclude dawn noise, but it must not erase a warmer reading
+    # that already happened during the same settlement day.
+    max_temps = list(running_max_temps) if running_max_temps is not None else temps
+    max_hws = (list(running_max_halfwidths) if running_max_halfwidths is not None
+               else ([Q_HALF_F] * len(max_temps) if running_max_temps is not None
+                     else hw_in))
+    if len(max_temps) != len(max_hws):
+        raise ValueError("running_max_halfwidths must parallel running_max_temps")
+    max_trip = sorted(zip(max_temps, max_hws), key=lambda x: x[0][0])
+    max_i = max(range(len(max_trip)), key=lambda i: max_trip[i][0][1])
+    observed_day_max = max_trip[max_i][0][1]
+    observed_day_max_hw = max_trip[max_i][1]
+    obs_max_val = observed_day_max
 
     # Turnover detection (see TURNOVER_* notes): the day has rolled over when the running
     # max happened a while ago AND the temperature has since dropped clearly below it.
-    # ``obs_max``/``obs_max_hw`` (the peak point's value and measurement band) are reused
-    # below for the obs-floor and the Monte-Carlo seed.
+    # Turnover itself uses the regression-window peak and recent fitted observations;
+    # the full-day maximum separately remains the physical floor and simulation seed.
     imax = max(range(n), key=lambda i: obs[i][1])
-    obs_max = obs[imax][1]
-    obs_max_hw = hws[imax]
+    fit_obs_max = obs[imax][1]
     # Time since the max was LAST seen (not first): a re-touch of the max resets the
     # clock, so an oscillating-near-the-top station is not mistaken for a clean turnover.
-    t_peak_last = max(tt for tt, v in obs if v >= obs_max - 1e-9)
+    t_peak_last = max(tt for tt, v in obs if v >= fit_obs_max - 1e-9)
     since_peak = t_last - t_peak_last
     recent = [v for tt, v in obs if tt >= t_last - TURNOVER_WINDOW_SEC]
     recent_max = max(recent) if recent else obs[-1][1]
     rolled_over = (since_peak >= TURNOVER_MIN_SINCE_SEC
-                   and recent_max <= obs_max - TURNOVER_DROP_F)
+                   and recent_max <= fit_obs_max - TURNOVER_DROP_F)
     # On a confirmed turnover the high is in: forbid the forward path from exceeding the
     # observed max at all.  The residual settlement spread then comes ONLY from the peak
-    # reading's own measurement band (the Monte-Carlo seed ``obs_max ± obs_max_hw``), not
+    # reading's own measurement band (the full-day Monte-Carlo seed), not
     # from further extrapolated climbing — so the high_dist concentrates on the true value
     # of the observed peak instead of piling against a rounded-up cap.  ``inf`` (no
     # turnover) leaves the cap entirely unchanged.
-    turn_cap = obs_max if rolled_over else float("inf")
+    turn_cap = max(observed_day_max, fit_obs_max) if rolled_over else float("inf")
 
     def cap_at(t):
         if rise_factor >= 1.0:
@@ -366,7 +380,7 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         if hi_v is None or c > hi_v:
             hi_v, hi_t = c, tt
 
-    # obs_max / obs_max_hw computed above (with the turnover check).
+    # The full-day observed maximum and its measurement width were computed above.
     # Peak-latch gate: flagging peak_reached (and collapsing the predicted high onto the
     # running obs max with a near-zero CI) is only legitimate when the day is actually
     # done.  "Done" means EITHER a confirmed turnover (``rolled_over``) OR the clock has
@@ -390,13 +404,13 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
         # Floor at the running obs max: the day can never finish below what's already been
         # measured.  The mean stays here while peak_rel sits in the future, so the CI (and
         # the running-max MC) carry the still-open afternoon upside instead of collapsing.
-        predicted_high = max(hi_v, obs_max)
-    elif obs_max >= hi_v:                        # done, and obs max already above the curve peak
+        predicted_high = max(hi_v, observed_day_max)
+    elif observed_day_max >= hi_v:               # done, and obs max already above curve peak
         peak_rel = max(obs, key=lambda q: q[1])[0]
-        predicted_high = obs_max
+        predicted_high = observed_day_max
     else:                                        # done, curve peak above obs (already cap-clipped)
         peak_rel = hi_t
-        predicted_high = max(hi_v, obs_max)
+        predicted_high = max(hi_v, observed_day_max)
     peak_se = se_at(peak_rel)[1]
 
     # Daily-high distribution via running-max Monte-Carlo (the contracts settle on
@@ -434,11 +448,12 @@ def fit_and_predict(temps, horizon_sec=HORIZON_SEC, step_sec=STEP_SEC,
                 bstar = [beta[a] + sigma_pred * sum(L[a][k] * z[k] for k in range(a + 1))
                          for a in range(p)]
                 # The observed running max's true value is uniform over its own
-                # measurement band (±obs_max_hw): ±0.9°F for a whole-°C MADIS peak,
+                # measurement band: ±0.9°F for a whole-°C MADIS peak,
                 # but only ±0.5°F if a whole-°F METAR/SPECI reading is the max
                 # — collapsing the high distribution onto that value.
                 e = e_last
-                pk = obs_max + rng.uniform(-obs_max_hw, obs_max_hw)
+                pk = observed_day_max + rng.uniform(-observed_day_max_hw,
+                                                     observed_day_max_hw)
                 for bv, cap in zip(bvecs, caps):
                     m = sum(bstar[a] * bv[a] for a in range(p))
                     e = rho * e + rng.gauss(0.0, sd_inn)

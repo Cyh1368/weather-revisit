@@ -72,6 +72,27 @@ class SettlementSourceTests(unittest.TestCase):
                 live.STATE["prices"], live.STATE["nws_cli"] = old_prices, old_cli
                 live.STATE["last_nws_cli"], live.STATE["errors"] = old_timestamp, old_errors
 
+    def test_positions_only_include_current_event_dates(self):
+        now = datetime.datetime(2026, 10, 27, 15, tzinfo=datetime.timezone.utc)
+        old_position = {"ticker": "KXHIGHCHI-26OCT26-T70", "fp": -1.0,
+                        "exposure": 0.50, "traded": 0.50, "realized_pnl": 0.0,
+                        "fees": 0.0}
+        today_position = {"ticker": "KXHIGHCHI-26OCT27-T70", "fp": -1.0,
+                          "exposure": 0.50, "traded": 0.50, "realized_pnl": 0.0,
+                          "fees": 0.0}
+        with live.LOCK:
+            old_positions, old_prices = live.STATE["positions"], live.STATE["prices"]
+            live.STATE["positions"] = [old_position, today_position]
+            live.STATE["prices"] = []
+        try:
+            with mock.patch.object(live.dash, "build_model_markets", return_value=[]):
+                payload = live.build_payload(now=now)
+            self.assertEqual([p["ticker"] for p in payload["positions"]],
+                             [today_position["ticker"]])
+        finally:
+            with live.LOCK:
+                live.STATE["positions"], live.STATE["prices"] = old_positions, old_prices
+
 
 if __name__ == "__main__":
     unittest.main()

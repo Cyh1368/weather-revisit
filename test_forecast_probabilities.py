@@ -38,6 +38,17 @@ def run():
     dist = forecast.fit_and_predict(plateau, day_end_epoch=midnight + 86400,
                                     n_sims=1, rng=FixedRandom())["high_dist"]
     assert dist == {81: 1.0}, dist
+    # Trimming dawn observations out of the regression must not erase a daily
+    # maximum that has already occurred and still constrains contract settlement.
+    earlier_peak = [(midnight + 7 * 3600, 80.0)]
+    fit_only = [(midnight + (8 * 3600) + i * 600, 74.0 - 0.2 * i)
+                for i in range(7)]
+    out = forecast.fit_and_predict(
+        fit_only, day_end_epoch=midnight + 86400,
+        peak_end_epoch=midnight + 19 * 3600, n_sims=137,
+        rng=random.Random(7), running_max_temps=earlier_peak + fit_only)
+    assert out["predicted_high"] >= 80.0, out
+    assert min(out["high_dist"]) >= 79, out["high_dist"]
     print("forecast probability checks passed")
 
 

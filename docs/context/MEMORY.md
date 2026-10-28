@@ -47,3 +47,12 @@
   ruleset (backtest_lowfreq.py is the stale 07-06 config). 15d Jun26–Jul10: gated
   +$1680 / minus-top-2 +$149; gate-off (what prod actually ran) minus-top-2 −$423;
   margin sweep flat 0.5–1.5, cliff at 2.0; fail-closed missing-ensemble halves P&L.
+- 2026-10-26 — Oct 25 market-follow audit: ATL YES and AUS NO lost while CHI NO won.
+  The two losers contradicted the independent ensemble mean, and all three signals were
+  fragile to a ±1°F magnitude shift; never treat the Monte Carlo percentage as calibrated.
+- 2026-10-26 — Fit-start sensitivity is material: on the Oct 25 entries, starts from
+  06:00–10:00 moved bin probabilities by 41–47 points. Keep 08:00 as a regression
+  heuristic, but always seed the contract running maximum from the complete local day.
+- 2026-10-27 — Oct 26 surface trades were SEA NO 95¢, LAX NO 82¢, DEN YES 97¢;
+  all looked likely to win but SEA/DEN offered under 5¢ after-fee upside, and DEN's
+  model high disagreed with the ensemble mean by 8.5°F. Surface on executable net edge.
