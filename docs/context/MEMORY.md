@@ -56,3 +56,7 @@
 - 2026-10-27 — Oct 26 surface trades were SEA NO 95¢, LAX NO 82¢, DEN YES 97¢;
   all looked likely to win but SEA/DEN offered under 5¢ after-fee upside, and DEN's
   model high disagreed with the ensemble mean by 8.5°F. Surface on executable net edge.
+- 2026-10-27 — Oct 27 Seattle 56–57°F NO was auto-bought after passing ±1°F magnitude
+  stress; a +2°F replay puts substantial probability in the losing bin. Fit residual
+  sigma was only modestly worse than Houston (0.83°F vs 0.72°F), so curve-fit sigma is
+  diagnostic rather than a defensible hard gate on this sample.

@@ -125,7 +125,9 @@ AUTO_TRADE_ENABLED = True         # The current surfaced-opportunity entry path 
                                   # Live order placement still requires AUTO_EXIT_ARMED.
 AUTO_TRADE_DOLLARS = 1.00         # Fixed stake per contract; never read from UI controls.
 AUTO_TRADE_MIN_PROFIT_CENTS = 5   # Fixed after-fee maximum-profit threshold.
-AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 8  # Fixed worst-case model edge after cost + fee.
+AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 4  # Keep Houston-like 4–5¢ edges when independently
+                                     # confirmed; model-risk protection belongs in the
+                                     # stress tests below, not an overly tight price gate.
 AUTO_TRADE_LEDGER = os.path.join(DATADIR, "auto_trade_decisions.jsonl")
 AUTO_BUY_ENABLED = AUTO_TRADE_ENABLED  # compatibility for older status/config references
 # Kalshi changed daily-temperature settlement from NWS to The Weather Company
@@ -174,7 +176,12 @@ AUTO_BUY_TAIL_ENS_MARGIN_F = 1.0  # ensemble-in-bin gate (2026-07-07): the ensem
                                   # 0.5–1.5, degrades at 2.0 (starts killing winners).  Missing
                                   # ensemble = PASS (blocking starved entries in quota gaps:
                                   # 37→5 positions and it dropped the +$846 Seattle tail)
-AUTO_BUY_MAG_SWEEP_F = 1          # ±°F magnitude shift evaluated alongside the peak-time sweep
+AUTO_BUY_MAG_SWEEP_F = 2          # ±°F magnitude shift evaluated alongside the peak-time sweep.
+                                  # 2026-10-27 Seattle lost after a +1°F stress still assigned
+                                  # only 2.75% to the losing bin; +2°F moves the replay squarely
+                                  # into that bin and blocks the trade.  Houston's broad below-
+                                  # threshold winner survives, so this targets forecast miss risk
+                                  # without restoring the overly tight 8-point edge floor.
 MARKET_FOLLOW_MIN_EDGE = 0.08     # dashboard/auto-entry: minimum model-vs-market gap
                                   # (model_ps_up/model_ps_down in the payload).  The tail gate
                                   # takes the MIN P(YES) across unshifted/up/down — the model's
@@ -3172,7 +3179,7 @@ __CRITERIA__
 <ul>
   <li><b>Decision window:</b> station-local time is 12:00–19:00 and time to the ensemble peak is under 2.5 hours.</li>
   <li><b>Follow the market:</b> YES is favored when the YES midpoint is at least 50%; otherwise NO is favored.</li>
-  <li><b>Robust net edge:</b> after the executable ask and estimated taker fee, the favored side keeps at least <span id="surf-gap-rule">8</span> percentage points of model edge at every selected peak-time setting and under both +1°F and −1°F magnitude shifts.</li>
+  <li><b>Robust net edge:</b> after the executable ask and estimated taker fee, the favored side keeps at least <span id="surf-gap-rule">{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}</span> percentage points of model edge at every selected peak-time setting and under both +{AUTO_BUY_MAG_SWEEP_F}°F and −{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts.</li>
   <li><b>Minimum payoff:</b> the maximum profit after estimated fees is at least <span id="surf-profit-rule">5¢</span> per contract. This blocks very expensive contracts whose occasional full loss overwhelms many tiny wins.</li>
   <li><b>Independent agreement:</b> the ensemble-mean high selects the same side using half-degree rounding boundaries, and the model high is within max(2°F, 1.5 ensemble standard deviations) of that mean.</li>
   <li><b>Fail closed:</b> missing executable quotes, market, ensemble, peak-sweep, or magnitude-sweep data rejects the opportunity.</li>
@@ -3180,8 +3187,8 @@ __CRITERIA__
 <p><b>Research signal, not calibrated odds.</b> Fees are estimated with Kalshi's standard taker-fee formula and can differ because of rounding or fee changes. Check book depth, settlement source, and data freshness before considering a trade.</p>
 </details>
 <div class="surf-controls">
-  <div class="ctl"><span>Minimum robust gap <b id="surf-gap-lab">8 points</b></span>
-    <input type="range" id="surf-gap" min="-2" max="10" step="1" value="8"
+  <div class="ctl"><span>Minimum robust gap <b id="surf-gap-lab">{AUTO_TRADE_MIN_ROBUST_GAP_CENTS} points</b></span>
+    <input type="range" id="surf-gap" min="-2" max="10" step="1" value="{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}"
       title="minimum model win probability minus executable cost and estimated fee across every stress scenario, in percentage points"></div>
   <div class="ctl"><span>Minimum profit <b id="surf-profit-lab">5¢</b></span>
     <input type="range" id="surf-profit" min="-2" max="10" step="1" value="5"
@@ -3371,7 +3378,7 @@ function renderForecasts(){
   }).join('');
   $('fcast-meta').textContent=`— ${rows.length} stations`;
 }
-const MM_THRESH_PTS=8;
+const MM_THRESH_PTS={AUTO_TRADE_MIN_ROBUST_GAP_CENTS};
 const KALSHI_TAKER_RATE=0.07;
 const ENS_MIN_TOL_F=2.0, ENS_SD_MULT=1.5;
 const TZNAME={'-5':'Eastern','-6':'Central','-7':'Mountain','-8':'Pacific'};

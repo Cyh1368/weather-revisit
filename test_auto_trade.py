@@ -58,6 +58,36 @@ class AutoTradeTests(unittest.TestCase):
         with mock.patch.object(live, "AUTO_TRADE_MIN_PROFIT_CENTS", 5):
             self.assertEqual(live.evaluate_surface_auto_trades(payload), [])
 
+    def test_seattle_replay_is_rejected_by_two_degree_magnitude_stress(self):
+        """The Oct-27 auto trade passed ±1°F but a +2°F miss puts the high in-bin."""
+        payload = candidate_payload(yes_mid=0.315, yes_ask=32, yes_bid=31,
+                                    model=0.0, model_up=0.70, model_down=0.0)
+        row = payload["surfaced_sweep"][0]
+        row.update({"ticker": "KXHIGHTSEA-26OCT27-B56.5", "icao": "KSEA",
+                    "city": "Seattle", "subtitle": "56° to 57°", "floor": 56,
+                    "cap": 57, "local_min": 805, "pred_hi": 52.0,
+                    "yes_bid": 31})
+        payload["ensemble"] = [{"icao": "KSEA", "peak_wall_min": 880,
+                                "peak_sd_min": 39, "peak_temp_mean": 53.8,
+                                "peak_temp_sd": 1.3}]
+        with mock.patch.object(live, "AUTO_TRADE_MIN_ROBUST_GAP_CENTS", 4):
+            self.assertEqual(live.evaluate_surface_auto_trades(payload), [])
+
+    def test_houston_like_trade_can_pass_four_point_gap_after_wider_stress(self):
+        payload = candidate_payload(yes_mid=0.8, yes_ask=90, yes_bid=89,
+                                    model=0.97, model_up=0.96, model_down=0.98)
+        row = payload["surfaced_sweep"][0]
+        row.update({"ticker": "KXHIGHTHOU-26OCT27-B80.5", "icao": "KHOU",
+                    "city": "Houston", "subtitle": "80° or below", "floor": None,
+                    "cap": 80, "local_min": 840, "pred_hi": 75.0})
+        payload["ensemble"] = [{"icao": "KHOU", "peak_wall_min": 905,
+                                "peak_sd_min": 109, "peak_temp_mean": 77.3,
+                                "peak_temp_sd": 3.0}]
+        with mock.patch.object(live, "AUTO_TRADE_MIN_ROBUST_GAP_CENTS", 4):
+            out = live.evaluate_surface_auto_trades(payload)
+        self.assertEqual(len(out), 1)
+        self.assertGreaterEqual(out[0]["robust_gap_cents"], 4)
+
     def test_claims_are_persistent_and_ticker_scoped(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = os.path.join(tmp, "auto_trade_decisions.jsonl")

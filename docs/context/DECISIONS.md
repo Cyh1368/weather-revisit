@@ -83,3 +83,11 @@ Read this before proposing architectural or strategy changes.
   proofs for post-transition markets. The public TWC portal is free to view,
   but its terms restrict automated collection, so no portal poller was added.
   Status: active; source agreement needs longer prospective validation.
+
+- 2026-10-27 — **Surface entries use ±2°F magnitude stress and a 4-point net-edge
+  floor** — Seattle's auto-bought 56–57°F NO passed the former ±1°F stress with a
+  claimed 97.25% worst-case win probability, but a +2°F replay placed substantial
+  mass in the losing bin. Harmonic residual sigma (0.83°F Seattle vs 0.72°F Houston)
+  did not cleanly separate the trades, so it is not used as a hard gate. The wider
+  stress blocks Seattle while the looser price floor preserves Houston-like 4–5 point
+  opportunities that remain robust. Status: active, prospective validation required.
