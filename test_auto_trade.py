@@ -17,6 +17,10 @@ def candidate_payload(*, yes_mid=0.5, yes_ask=80, yes_bid=20,
             "icao": "KORD", "peak_wall_min": 900, "peak_sd_min": 60,
             "peak_temp_mean": 80.0, "peak_temp_sd": 1.0,
         }],
+        "weather": {
+            "KORD": {"status": "fresh", "label": "dry", "raw": None,
+                     "english": "dry/clear", "age_sec": 30, "is_precip": False},
+        },
         "surfaced_sweep": [{
             "ticker": "KXHIGHCHI-26OCT27-T80", "icao": "KORD", "city": "Chicago",
             "subtitle": "80-80", "floor": 80, "cap": 81, "local_min": 840,
@@ -38,6 +42,20 @@ class AutoTradeTests(unittest.TestCase):
         self.assertGreaterEqual(out[0]["robust_gap_cents"], 8)
         self.assertGreaterEqual(out[0]["max_profit_cents"], 5)
         self.assertEqual(out[0]["dollars"], live.AUTO_TRADE_DOLLARS)
+        self.assertEqual(out[0]["weather"]["label"], "dry")
+
+    def test_surface_candidate_records_rain_without_silently_losing_context(self):
+        payload = candidate_payload()
+        payload["weather"]["KORD"] = {
+            "status": "fresh", "label": "rain", "raw": "-RA",
+            "english": "light rain", "age_sec": 20, "is_precip": True,
+        }
+        with mock.patch.object(live, "AUTO_TRADE_MIN_ROBUST_GAP_CENTS", 8), \
+             mock.patch.object(live, "AUTO_TRADE_MIN_PROFIT_CENTS", 5):
+            out = live.evaluate_surface_auto_trades(payload)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["weather"]["label"], "rain")
+        self.assertTrue(out[0]["weather"]["is_precip"])
 
     def test_surface_rule_can_select_no_using_executable_no_cost(self):
         payload = candidate_payload(yes_mid=0.4, yes_ask=45, yes_bid=20,
@@ -51,6 +69,17 @@ class AutoTradeTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]["side"], "NO")
         self.assertEqual(out[0]["quote_cents"], 80)
+
+    def test_robust_gap_uses_worst_stress_probability_and_executable_cost(self):
+        payload = candidate_payload(yes_mid=0.67, yes_ask=80, yes_bid=54,
+                                    model=0.90, model_up=0.90, model_down=0.20)
+        with mock.patch.object(live, "AUTO_TRADE_MIN_ROBUST_GAP_CENTS", -70), \
+             mock.patch.object(live, "AUTO_TRADE_MIN_PROFIT_CENTS", 5):
+            out = live.evaluate_surface_auto_trades(payload)
+        self.assertEqual(len(out), 1)
+        # YES cost is the ask (80¢), not the midpoint (67¢); the worst stressed
+        # win probability is 20%; fee is 7% * 0.80 * 0.20 = 1.12¢.
+        self.assertAlmostEqual(out[0]["robust_gap_cents"], -61.12, places=2)
 
     def test_profit_floor_rejects_four_cent_trade(self):
         payload = candidate_payload(yes_mid=0.95, yes_ask=95, yes_bid=94,
@@ -100,7 +129,8 @@ class AutoTradeTests(unittest.TestCase):
         payload["ensemble"] = [{"icao": "KDEN", "peak_wall_min": 840,
                                 "peak_sd_min": 90, "peak_temp_mean": 56.7,
                                 "peak_temp_sd": 2.9}]
-        self.assertEqual(len(live.evaluate_surface_auto_trades(payload)), 1)
+        with mock.patch.object(live, "AUTO_TRADE_MIN_PROFIT_CENTS", 5):
+            self.assertEqual(len(live.evaluate_surface_auto_trades(payload)), 1)
 
     def test_market_confidence_floor_rejects_74_cent_side(self):
         payload = candidate_payload(yes_mid=0.70, yes_ask=74,
@@ -128,11 +158,36 @@ class AutoTradeTests(unittest.TestCase):
                                          "ticker": "KXHIGHCHI-26OCT27-T80"}) + "\n")
                 self.assertEqual(live._auto_trade_claims(), {"KXHIGHCHI-26OCT27-T80"})
 
+    def test_confirmed_zero_fill_releases_claim_but_a_fill_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = os.path.join(tmp, "auto_trade_decisions.jsonl")
+            rows = [
+                {"event": "auto_trade_claim", "ticker": "ZERO", "icao": "KORD",
+                 "event_date": "2026-10-27"},
+                {"event": "auto_trade_result", "ticker": "ZERO",
+                 "result": {"ok": True, "spent_dollars": 0, "fills": []}},
+                {"event": "auto_trade_claim", "ticker": "FILLED", "icao": "KORD",
+                 "event_date": "2026-10-27"},
+                {"event": "auto_trade_result", "ticker": "FILLED",
+                 "result": {"ok": True, "spent_dollars": 1, "fills": [{"filled": 1}]}},
+            ]
+            with open(ledger, "w") as fh:
+                for row in rows:
+                    fh.write(json.dumps(row) + "\n")
+            with mock.patch.object(live, "AUTO_TRADE_LEDGER", ledger):
+                self.assertEqual(live._auto_trade_claims(), {"FILLED"})
+                self.assertEqual(live._auto_trade_claimed_location_events(),
+                                 {("KORD", "2026-10-27")})
+
     def test_existing_position_blocks_order(self):
         payload = candidate_payload()
         payload["positions"] = [{"ticker": "KXHIGHCHI-26OCT27-T80"}]
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(live, "AUTO_TRADE_LEDGER", os.path.join(tmp, "ledger.jsonl")), \
+                 mock.patch.object(live, "AUTO_TRADE_CANDIDATE_LEDGER",
+                                   os.path.join(tmp, "candidates.jsonl")), \
+                 mock.patch.object(live, "AUTO_TRADE_REPLAY_LEDGER",
+                                   os.path.join(tmp, "replays.jsonl")), \
                  mock.patch.object(live, "AUTO_TRADE_ENABLED", True), \
                  mock.patch.object(live, "build_payload", return_value=payload), \
                  mock.patch.object(live, "buy_contract") as buy:
@@ -147,12 +202,92 @@ class AutoTradeTests(unittest.TestCase):
                 fh.write(json.dumps({"event": "auto_trade_claim",
                                      "ticker": "KXHIGHCHI-26OCT27-T80"}) + "\n")
             with mock.patch.object(live, "AUTO_TRADE_LEDGER", ledger), \
+                 mock.patch.object(live, "AUTO_TRADE_CANDIDATE_LEDGER",
+                                   os.path.join(tmp, "candidates.jsonl")), \
+                 mock.patch.object(live, "AUTO_TRADE_REPLAY_LEDGER",
+                                   os.path.join(tmp, "replays.jsonl")), \
                  mock.patch.object(live, "AUTO_TRADE_ENABLED", True), \
                  mock.patch.object(live, "AUTO_EXIT_ARMED", True), \
                  mock.patch.object(live, "build_payload", return_value=payload), \
                  mock.patch.object(live, "buy_contract") as buy:
                 live.auto_buy_check()
         buy.assert_not_called()
+
+    def test_only_one_auto_trade_per_location_event(self):
+        payload = candidate_payload()
+        payload["forecast_detail"] = {
+            "KORD": {"line": [[1000, 78.0], [1600, 80.5]],
+                     "band": [[1000, 76.0, 80.0], [1600, 78.0, 83.0]],
+                     "predicted_high_f": 80.5, "high_ci95_f": 2.5,
+                     "fit_inputs": [{"epoch": 900, "temp_f": 75.0, "half_width_f": 0.9}],
+                     "fit_window": {"from_epoch": 900, "to_epoch": 1600,
+                                    "peak_wall_min": 900, "n_obs": 1}}
+        }
+        second = dict(payload["surfaced_sweep"][0])
+        second.update({"ticker": "KXHIGHCHI-26OCT27-B80.5"})
+        payload["surfaced_sweep"].append(second)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = os.path.join(tmp, "ledger.jsonl")
+            candidates = os.path.join(tmp, "candidates.jsonl")
+            with mock.patch.object(live, "AUTO_TRADE_LEDGER", ledger), \
+                 mock.patch.object(live, "AUTO_TRADE_CANDIDATE_LEDGER", candidates), \
+                 mock.patch.object(live, "AUTO_TRADE_REPLAY_LEDGER",
+                                   os.path.join(tmp, "replays.jsonl")), \
+                 mock.patch.object(live, "AUTO_TRADE_ENABLED", True), \
+                 mock.patch.object(live, "AUTO_EXIT_ARMED", True), \
+                 mock.patch.object(live, "STATE", {**live.STATE,
+                     "ensemble": {"KORD": {"curve": [[1000, 78.0], [1600, 80.0]],
+                                            "band": [[1000, 76.0, 80.0], [1600, 77.0, 83.0]]}}}), \
+                 mock.patch.object(live, "build_payload", return_value=payload), \
+                 mock.patch.object(live, "buy_contract", return_value={"ok": True}) as buy:
+                live.auto_buy_check()
+            with open(ledger) as fh:
+                decisions = [json.loads(line) for line in fh]
+            with open(candidates) as fh:
+                snapshots = [json.loads(line) for line in fh]
+            with open(os.path.join(tmp, "replays.jsonl")) as fh:
+                replays = [json.loads(line) for line in fh]
+        self.assertEqual(buy.call_count, 1)
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(snapshots[0]["frozen_profit_thresholds_cents"], [5, 10, 15])
+        self.assertEqual(snapshots[0]["profit_threshold_pass"],
+                         {"5": True, "10": True, "15": True})
+        self.assertTrue(any(r.get("reason") == "location/event auto-trade limit reached"
+                            for r in decisions))
+        self.assertEqual(len(replays), 1)
+        self.assertEqual(replays[0]["event"], "auto_trade_replay_snapshot")
+        self.assertEqual(replays[0]["replay_schema_version"], 2)
+        self.assertEqual(replays[0]["model"]["surf_grid"], [840, 900, 960])
+        self.assertEqual(replays[0]["model"]["forecast_at_trade"]["predicted_high_f"], 80.5)
+        self.assertEqual(replays[0]["model"]["forecast_at_trade"]["band"][0], [1000, 76.0, 80.0])
+        self.assertEqual(replays[0]["model"]["ensemble_uncertainty_band"][0], [1000, 76.0, 80.0])
+        self.assertEqual(replays[0]["market"]["quote_count"], 0)
+        self.assertTrue(replays[0]["replay_id"])
+
+    def test_shadow_ledger_records_candidate_rejected_by_live_ten_cent_floor(self):
+        payload = candidate_payload(yes_mid=0.05, yes_ask=6, yes_bid=5,
+                                    model=0.0, model_up=0.0, model_down=0.0)
+        row = payload["surfaced_sweep"][0]
+        row.update({"floor": 82, "cap": 83, "pred_hi": 80.0})
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = os.path.join(tmp, "ledger.jsonl")
+            candidates = os.path.join(tmp, "candidates.jsonl")
+            with mock.patch.object(live, "AUTO_TRADE_LEDGER", ledger), \
+                 mock.patch.object(live, "AUTO_TRADE_CANDIDATE_LEDGER", candidates), \
+                 mock.patch.object(live, "AUTO_TRADE_REPLAY_LEDGER",
+                                   os.path.join(tmp, "replays.jsonl")), \
+                 mock.patch.object(live, "AUTO_TRADE_ENABLED", True), \
+                 mock.patch.object(live, "AUTO_EXIT_ARMED", True), \
+                 mock.patch.object(live, "build_payload", return_value=payload), \
+                 mock.patch.object(live, "buy_contract") as buy:
+                live.auto_buy_check()
+            with open(candidates) as fh:
+                snapshots = [json.loads(line) for line in fh]
+        buy.assert_not_called()
+        self.assertEqual(len(snapshots), 1)
+        self.assertFalse(snapshots[0]["active_trade_eligible"])
+        self.assertEqual(snapshots[0]["profit_threshold_pass"],
+                         {"5": False, "10": False, "15": False})
 
 
 if __name__ == "__main__":

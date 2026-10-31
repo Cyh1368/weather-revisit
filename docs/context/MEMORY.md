@@ -64,3 +64,11 @@
   favored-side price ≥75¢ separated all 5 winners from all 4 losers; Chicago was the
   lowest-cost retained winner at 76¢. Treat this as a prospective rule, not calibrated
   evidence—the sample is tiny and only one position was auto-placed.
+- 2026-10-28 — First prospective surface-v3 day placed seven $1 NO trades; live
+  mark at review was about +$0.27, with six near 99.5¢ and one Minneapolis 95¢
+  entry near 0.5¢. Avoid 4–5¢ after-fee payoff entries and multiple auto contracts
+  on one station/day; live entry remains paused pending TWC-regime calibration.
+- 2026-10-28 — Maintainer re-engaged surface-v3 auto-entry with a 10¢ after-fee
+  payoff floor and one entry per station/event date. Frozen 5¢/10¢/15¢ candidate
+  snapshots are stored in `data/auto_trade_candidates.jsonl`; live order events
+  remain in `data/auto_trade_decisions.jsonl`.

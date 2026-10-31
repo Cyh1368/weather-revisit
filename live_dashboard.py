@@ -121,17 +121,25 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 # it; docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md): cheap convex YES whose WORST-CASE model prob stays
 # high.  Every AUTO_BUY_CHECK_SEC, buy $AUTO_BUY_DOLLARS of any qualifying contract.
 # Live order placement shares the AUTO_EXIT_ARMED marker (dry-run otherwise).
-AUTO_TRADE_ENABLED = True         # The current surfaced-opportunity entry path is enabled.
-                                  # Live order placement still requires AUTO_EXIT_ARMED.
+AUTO_TRADE_ENABLED = True         # Live entry is enabled under the fixed controls below.
 AUTO_TRADE_DOLLARS = 1.00         # Fixed stake per contract; never read from UI controls.
-AUTO_TRADE_MIN_PROFIT_CENTS = 4   # Preserve Houston-like ~5¢ gross winners after fees.
+AUTO_TRADE_MIN_PROFIT_CENTS = 10  # Do not risk near-full stake for 4–5¢ after-fee upside.
 AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 4  # Keep Houston-like 4–5¢ edges when independently
                                      # confirmed; model-risk protection belongs in the
                                      # stress tests below, not an overly tight price gate.
 AUTO_TRADE_MIN_SIDE_PRICE_CENTS = 75  # Oct-24..27 replay: all four losers failed this
                                       # or ensemble direction; all five winners passed
                                       # both (Chicago was the boundary case at 76¢).
+AUTO_TRADE_MAX_PER_LOCATION_EVENT = 1  # Cap correlated exposure to one contract per
+                                       # station/event date, including across restarts.
 AUTO_TRADE_LEDGER = os.path.join(DATADIR, "auto_trade_decisions.jsonl")
+AUTO_TRADE_CANDIDATE_LEDGER = os.path.join(DATADIR, "auto_trade_candidates.jsonl")
+# A normalized, self-contained input snapshot for every live auto-trade attempt.
+# Keep this separate from the decision ledger: replay snapshots are deliberately
+# larger than the operational claim/result records and should not make claim
+# recovery depend on parsing model history.
+AUTO_TRADE_REPLAY_LEDGER = os.path.join(DATADIR, "auto_trade_replays.jsonl")
+AUTO_TRADE_RESEARCH_PROFIT_THRESHOLDS_CENTS = (5, 10, 15)
 AUTO_BUY_ENABLED = AUTO_TRADE_ENABLED  # compatibility for older status/config references
 # Kalshi changed daily-temperature settlement from NWS to The Weather Company
 # effective 2026-08-14.  The observation-floor and forecast rules below were
@@ -860,12 +868,182 @@ def _auto_trade_log(rec):
         return False
 
 
-def _auto_trade_claims():
-    """Return every ticker reserved by a prior live auto-trade attempt.
+def _auto_trade_candidate_log(rec):
+    """Append one otherwise-qualified candidate snapshot for threshold research."""
+    rec = dict(rec)
+    rec.setdefault("ts_utc", datetime.datetime.now(UTC).isoformat())
+    rec.setdefault("rule", "surface-v3")
+    rec.setdefault("candidate_ledger_version", 1)
+    try:
+        with _AUTO_TRADE_LEDGER_LOCK:
+            with open(AUTO_TRADE_CANDIDATE_LEDGER, "a") as fh:
+                fh.write(json.dumps(rec, default=str) + "\n")
+        return True
+    except Exception:
+        return False
 
-    Claims are intentionally permanent.  A timeout after an exchange request may leave
-    the fill unknown, so reserving before the request is the only safe at-most-once guard.
+
+def _auto_trade_replay_log(rec):
+    """Append one complete, immutable input snapshot for a live auto-trade attempt."""
+    rec = dict(rec)
+    rec.setdefault("ts_utc", datetime.datetime.now(UTC).isoformat())
+    rec.setdefault("event", "auto_trade_replay_snapshot")
+    rec.setdefault("replay_schema_version", 2)
+    try:
+        with _AUTO_TRADE_LEDGER_LOCK:
+            with open(AUTO_TRADE_REPLAY_LEDGER, "a") as fh:
+                fh.write(json.dumps(rec, default=str) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+def _replay_points(slots, value_key):
+    """Convert an epoch -> value map into stable, JSON-friendly replay points."""
+    return [{"ts_utc": _iso(ts), "epoch": ts, value_key: value}
+            for ts, value in sorted((slots or {}).items())]
+
+
+def _auto_trade_replay_snapshot(payload, candidate, replay_id, captured_at=None):
+    """Build the as-of input set needed to replay an auto-trade decision.
+
+    This intentionally copies all bins in the station's event, not only the bin
+    selected by the strategy.  It also captures the raw station-day observation
+    streams and the unabridged ensemble object, whose curve/member fields are not
+    exposed in the compact dashboard payload.
     """
+    captured_at = captured_at or datetime.datetime.now(UTC)
+    captured_ts = captured_at.timestamp()
+    icao = candidate.get("icao")
+    event_date = candidate.get("event_date")
+    series = dash.ICAO_TO_SERIES.get(icao)
+    with LOCK:
+        raw = dict(STATE["raw"].get(icao) or {})
+        metar = dict(STATE["metar"].get(icao) or {})
+        sixmax = dict(STATE["sixmax"].get(icao) or {})
+        wx = STATE["wx"].get(icao)
+        ensemble_raw = STATE["ensemble"].get(icao)
+        prices = [dict(p) for p in STATE["prices"]
+                  if p.get("series") == series and p.get("event_date") == event_date]
+        source_times = {
+            "last_madis": STATE.get("last_madis"),
+            "last_metar": STATE.get("last_metar"),
+            "last_sixmax": STATE.get("last_sixmax"),
+            "last_ensemble": STATE.get("last_ensemble"),
+            "last_prices": STATE.get("last_prices"),
+        }
+
+    def age(ts):
+        return round(captured_ts - ts, 3) if isinstance(ts, (int, float)) else None
+
+    quote_surface = []
+    for price in sorted(prices, key=lambda p: p.get("ticker", "")):
+        quote_ts = price.get("ts_utc")
+        quote = {k: v for k, v in price.items() if k not in ("ts_utc",)}
+        quote["quote_ts_utc"] = quote_ts
+        try:
+            quote["quote_age_sec"] = round(
+                captured_ts - datetime.datetime.fromisoformat(
+                    str(quote_ts).replace("Z", "+00:00")).timestamp(), 3)
+        except (TypeError, ValueError):
+            quote["quote_age_sec"] = None
+        quote_surface.append(quote)
+
+    model_markets = [g for g in payload.get("model_markets", [])
+                     if g.get("icao") == icao]
+    surfaced = [b for b in payload.get("surfaced_sweep", [])
+                if b.get("icao") == icao]
+    forecasts = [f for f in payload.get("forecasts", [])
+                 if f.get("icao") == icao]
+    ensemble_summary = [e for e in payload.get("ensemble", [])
+                        if e.get("icao") == icao]
+    weather = (payload.get("weather") or {}).get(icao)
+    settlement = [s for s in payload.get("settlement_sources", [])
+                  if s.get("icao") == icao]
+
+    return {
+        "event": "auto_trade_replay_snapshot",
+        "replay_schema_version": 2,
+        "replay_id": replay_id,
+        "captured_at_utc": captured_at.isoformat(),
+        "decision_as_of": {
+            "ticker": candidate.get("ticker"), "side": candidate.get("side"),
+            "event_date": event_date, "icao": icao,
+            "local_date": event_date, "series": series,
+            "candidate": candidate,
+            "source_refresh_epochs": source_times,
+            "source_ages_sec": {k: age(v) for k, v in source_times.items()},
+        },
+        "observations": {
+            "madis_5min_f": _replay_points(raw, "temp_f"),
+            "metar_hourly_f": _replay_points(metar, "temp_f"),
+            "six_hour_max_c": _replay_points(sixmax, "six_c"),
+            "present_weather": wx,
+        },
+        "model": {
+            "surf_grid": payload.get("surf_grid", []),
+            "forecast_summary": forecasts,
+            "forecast_at_trade": (payload.get("forecast_detail") or {}).get(icao),
+            "model_markets_all_bins": model_markets,
+            "surfaced_sweep_all_bins": surfaced,
+            "ensemble_summary": ensemble_summary,
+            "ensemble_raw": ensemble_raw,
+            "ensemble_uncertainty_band": (ensemble_raw or {}).get("band"),
+            "weather_snapshot": weather,
+            "settlement_source": settlement,
+        },
+        "market": {
+            "quote_surface_all_bins": quote_surface,
+            "quote_count": len(quote_surface),
+            "selected_ticker": candidate.get("ticker"),
+        },
+    }
+
+
+def _auto_trade_claims():
+    """Return tickers with an unresolved or filled live auto-trade attempt.
+
+    A pre-request claim protects an uncertain exchange request across a restart.  A
+    completed response that explicitly reports zero fills, however, is not an exposure
+    and must not suppress a later, still-qualified opportunity.
+    """
+    claims = set()
+    filled = set()
+    try:
+        with _AUTO_TRADE_LEDGER_LOCK:
+            with open(AUTO_TRADE_LEDGER) as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    ticker = rec.get("ticker")
+                    if not ticker:
+                        continue
+                    if rec.get("event") == "auto_trade_claim":
+                        claims.add(ticker)
+                    elif rec.get("event") == "auto_trade_result":
+                        result = rec.get("result")
+                        if not isinstance(result, dict):
+                            continue  # exception/unknown result remains blocked
+                        spent = result.get("spent_dollars") or 0
+                        fills = result.get("fills") or []
+                        if spent > 0 or fills:
+                            filled.add(ticker)
+                            claims.add(ticker)
+                        elif result.get("ok") is True and ticker not in filled:
+                            # An explicit, successful no-fill response is safe to retry.
+                            claims.discard(ticker)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    return claims
+
+
+def _auto_trade_claimed_location_events():
+    """Return locations with an unresolved or filled live auto-trade attempt."""
+    active_tickers = _auto_trade_claims()
     claims = set()
     try:
         with _AUTO_TRADE_LEDGER_LOCK:
@@ -875,11 +1053,11 @@ def _auto_trade_claims():
                         rec = json.loads(line)
                     except (TypeError, ValueError):
                         continue
-                    if rec.get("event") == "auto_trade_claim" and rec.get("ticker"):
-                        claims.add(rec["ticker"])
-    except FileNotFoundError:
-        pass
-    except OSError:
+                    if (rec.get("event") == "auto_trade_claim"
+                            and rec.get("ticker") in active_tickers and rec.get("icao")
+                            and rec.get("event_date")):
+                        claims.add((rec["icao"], rec["event_date"]))
+    except (FileNotFoundError, OSError):
         pass
     return claims
 
@@ -1378,6 +1556,7 @@ def buy_contract(ticker, side, dollars, max_cost=None, clamp_to_balance=False):
         ob = _KALSHI.req("GET", f"/markets/{ticker}/orderbook").get("orderbook_fp", {})
     except Exception as e:
         return {"ok": False, "error": f"orderbook: {e}"}
+    orderbook_captured_at = datetime.datetime.now(UTC).isoformat()
     # Available-balance guard: never try to spend more cash than the account holds.  Buying
     # contracts debits cash = count × price (+ Kalshi fees), so require the cash balance to
     # cover the target with a small fee buffer; otherwise refuse and report what's available.
@@ -1448,7 +1627,11 @@ def buy_contract(ticker, side, dollars, max_cost=None, clamp_to_balance=False):
         except Exception:
             pass
     return {"ok": True, "armed": AUTO_EXIT_ARMED, "side": side, "target_dollars": dollars,
-            "contracts": round(got, 2), "spent_dollars": round(spent, 2), "fills": fills}
+            "contracts": round(got, 2), "spent_dollars": round(spent, 2), "fills": fills,
+            # Preserve the exact depth snapshot used by the fill walker.  This is
+            # separate from the all-bin top-of-book surface in the replay record.
+            "orderbook_captured_at_utc": orderbook_captured_at,
+            "entry_orderbook_fp": ob}
 
 
 def auto_exit_check():
@@ -1592,6 +1775,37 @@ def _station_is_dry(icao):
     return st.get("label") == "dry"
 
 
+def _weather_snapshot(w, now_ts=None):
+    """Return the weather state captured alongside an auto-trade decision.
+
+    Weather remains an input to the forecast rather than a hard auto-entry veto: wet
+    conditions widen/cap the forecast in ``build_payload``.  Recording the fresh/stale
+    classification here makes that context auditable for every candidate and order.
+    """
+    now_ts = time.time() if now_ts is None else now_ts
+    if not w:
+        return {"status": "missing", "label": "unknown", "raw": None,
+                "english": "unknown", "age_sec": None, "is_precip": None}
+    ts = w.get("ts")
+    age = round(now_ts - ts) if ts else None
+    t_f, td_f = w.get("temp"), w.get("dewp")
+    spread = (t_f - td_f) if isinstance(t_f, (int, float)) \
+        and isinstance(td_f, (int, float)) else None
+    state = fetch_metar.classify_wx(w.get("wx"), w.get("precip_in"), w.get("visib"),
+                                    spread=spread)
+    fresh = age is not None and age <= WX_MAX_AGE_S
+    return {
+        "status": "fresh" if fresh else "stale",
+        "label": state.get("label", "unknown"),
+        "raw": w.get("wx"),
+        "english": dash.decode_wx(w.get("wx") or "") or "dry/clear",
+        "is_precip": dash.wx_has_precip(w.get("wx") or ""),
+        "precip_in": w.get("precip_in"), "visibility_mi": w.get("visib"),
+        "temp_f": t_f, "dewpoint_f": td_f,
+        "age_sec": age,
+    }
+
+
 def evaluate_buy_candidates(payload):
     """Return [{ticker, side:'YES', ...}] for every station-bin that meets the lotto-tail
     entry rule (2026-07-07 redesign — replaces the deleted model-edge NO leg, see the
@@ -1726,8 +1940,10 @@ def evaluate_guaranteed_buys(payload):
     return out
 
 
-def evaluate_surface_auto_trades(payload):
+def evaluate_surface_auto_trades(payload, min_profit_cents=None):
     """Evaluate the fixed auto-trade version of the newest opportunity surface rule."""
+    if min_profit_cents is None:
+        min_profit_cents = AUTO_TRADE_MIN_PROFIT_CENTS
     grid = payload.get("surf_grid", [])
     ens_by = {e.get("icao"): e for e in payload.get("ensemble", [])}
     out = []
@@ -1775,7 +1991,7 @@ def evaluate_surface_auto_trades(payload):
             continue
         if robust_gap < AUTO_TRADE_MIN_ROBUST_GAP_CENTS / 100.0:
             continue
-        if max_profit < AUTO_TRADE_MIN_PROFIT_CENTS / 100.0:
+        if max_profit < min_profit_cents / 100.0:
             continue
         try:
             event_date = str(_event_date(ticker))
@@ -1799,9 +2015,12 @@ def evaluate_surface_auto_trades(payload):
             "model_ps": [base[i] for i in idx], "model_ps_up": [up[i] for i in idx],
             "model_ps_down": [down[i] for i in idx],
             "min_robust_gap_cents": AUTO_TRADE_MIN_ROBUST_GAP_CENTS,
-            "min_profit_cents": AUTO_TRADE_MIN_PROFIT_CENTS,
+            "min_profit_cents": min_profit_cents,
             "min_side_price_cents": AUTO_TRADE_MIN_SIDE_PRICE_CENTS,
             "dollars": AUTO_TRADE_DOLLARS,
+            "weather": (payload.get("weather") or {}).get(ic, {
+                "status": "missing", "label": "unknown", "raw": None,
+                "english": "unknown", "age_sec": None, "is_precip": None}),
         })
     return out
 
@@ -1819,11 +2038,27 @@ def auto_buy_check():
         return
     held = {p.get("ticker") for p in payload.get("positions", []) if p.get("ticker")}
     claims = _auto_trade_claims()
-    candidates = evaluate_surface_auto_trades(payload)
+    claimed_location_events = _auto_trade_claimed_location_events()
+    research_candidates = evaluate_surface_auto_trades(payload, min_profit_cents=0)
+    for c in research_candidates:
+        passes = {str(t): c["max_profit_cents"] >= t
+                  for t in AUTO_TRADE_RESEARCH_PROFIT_THRESHOLDS_CENTS}
+        _auto_trade_candidate_log({**c, "event": "auto_trade_candidate_snapshot",
+                                   "profit_threshold_pass": passes,
+                                   "frozen_profit_thresholds_cents":
+                                       list(AUTO_TRADE_RESEARCH_PROFIT_THRESHOLDS_CENTS),
+                                   "active_min_profit_cents": AUTO_TRADE_MIN_PROFIT_CENTS,
+                                   "active_trade_eligible":
+                                       c["max_profit_cents"] >= AUTO_TRADE_MIN_PROFIT_CENTS})
+    candidates = [c for c in research_candidates
+                  if c["max_profit_cents"] >= AUTO_TRADE_MIN_PROFIT_CENTS]
+    candidates = sorted(candidates,
+                        key=lambda c: c.get("max_profit_cents", 0), reverse=True)
     _auto_trade_log({"event": "auto_trade_sweep", "n_candidates": len(candidates),
                      "held_tickers": sorted(held), "claimed_tickers": sorted(claims)})
     for c in candidates:
         tk = c["ticker"]
+        location_event = (c.get("icao"), c.get("event_date"))
         if tk in held:
             _auto_trade_log({**c, "event": "auto_trade_decision", "action": "skip",
                              "reason": "already holding contract"})
@@ -1832,30 +2067,47 @@ def auto_buy_check():
             _auto_trade_log({**c, "event": "auto_trade_decision", "action": "skip",
                              "reason": "permanent prior auto-trade claim"})
             continue
+        if (AUTO_TRADE_MAX_PER_LOCATION_EVENT <= 1
+                and location_event in claimed_location_events):
+            _auto_trade_log({**c, "event": "auto_trade_decision", "action": "skip",
+                             "reason": "location/event auto-trade limit reached"})
+            continue
         if not AUTO_EXIT_ARMED:
             _auto_trade_log({**c, "event": "auto_trade_decision", "action": "dry_run",
                              "reason": "live order arm is off"})
             continue
+        # Freeze every input before reserving/submitting the order.  If this write
+        # fails, do not place an order that cannot later be replayed.
+        replay_id = uuid.uuid4().hex
+        replay = _auto_trade_replay_snapshot(
+            payload, c, replay_id, captured_at=datetime.datetime.now(UTC))
+        if not _auto_trade_replay_log(replay):
+            _auto_exit_log({"event": "auto_trade_blocked", "ticker": tk,
+                            "reason": "could not persist replay snapshot",
+                            "replay_id": replay_id})
+            continue
+        trade_context = {**c, "replay_id": replay_id}
         # Reserve before the exchange request. A timeout after reaching the exchange must
         # not cause a restart to submit the same ticker a second time.
-        claim_written = _auto_trade_log({**c, "event": "auto_trade_claim", "action": "reserved",
+        claim_written = _auto_trade_log({**trade_context, "event": "auto_trade_claim", "action": "reserved",
                                          "reason": "at-most-once order guard"})
         if not claim_written:
             _auto_exit_log({"event": "auto_trade_blocked", "ticker": tk,
                             "reason": "could not persist permanent claim"})
             continue
         claims.add(tk)
+        claimed_location_events.add(location_event)
         order_started = datetime.datetime.now(UTC).isoformat()
         try:
             res = buy_contract(tk, c["side"], AUTO_TRADE_DOLLARS, max_cost=c["cost"])
-            _auto_trade_log({**c, "event": "auto_trade_result", "action": "order_result",
+            _auto_trade_log({**trade_context, "event": "auto_trade_result", "action": "order_result",
                              "order_started_at": order_started,
                              "order_completed_at": datetime.datetime.now(UTC).isoformat(),
                              "result": res})
             if isinstance(res, dict) and res.get("spent_dollars"):
                 _AUTO_BOUGHT_COST[tk] = _AUTO_BOUGHT_COST.get(tk, 0.0) + res["spent_dollars"]
         except Exception as ex:
-            _auto_trade_log({**c, "event": "auto_trade_result", "action": "exception",
+            _auto_trade_log({**trade_context, "event": "auto_trade_result", "action": "exception",
                              "order_started_at": order_started,
                              "order_completed_at": datetime.datetime.now(UTC).isoformat(),
                              "error": str(ex)})
@@ -2278,7 +2530,14 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             fc = {"series": hser or "", "line": r["line"], "band": r["band"],
                   "peak_time_epoch": r["peak_time_epoch"],
                   "predicted_high_f": r["predicted_high"],
-                  "wx_adj": r.get("wx_adj")}
+                  "wx_adj": r.get("wx_adj"),
+                  # Exact model inputs are retained for the trade-time replay record;
+                  # the live UI continues to consume the compact forecast table below.
+                  "fit_inputs": [{"epoch": ep, "temp_f": value, "half_width_f": hw}
+                                 for (ep, value), hw in zip(fit_pts, fit_hw)],
+                  "fit_window": {"from_epoch": lo, "to_epoch": hi,
+                                 "peak_wall_min": ph, "local_time": local_now.strftime("%H:%M"),
+                                 "n_obs": len(fit_pts)}}
             fc_map[ic] = {**fc, "day_max_f": round(dmax, 1),
                           "high_ci95_f": r["high_ci95"],
                           "peak_time_utc": pk.isoformat(),
@@ -2507,6 +2766,8 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
     positions.sort(key=lambda x: (x["city"] or "zz", x["floor"] if x["floor"] is not None else 0))
 
     obs_ages = [now_ts - m[-1][0] for m in merged.values()]
+    weather = {ic: _weather_snapshot(wx_raw.get(ic), now_ts=now_ts)
+               for ic in merged}
     return {
         "now": now.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "positions": positions,
@@ -2527,6 +2788,9 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         "fit_default_lo": fit_default_lo,            # default bar left edge (8am local) per station
         "errors": errors,
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
+        # Replay-only detail; existing display code ignores this additive field.
+        "forecast_detail": fc_map,
+        "weather": weather,
         "ensemble": ensemble, "ensemble_age_sec": ens_age,
         "contracts": contracts, "opportunities": opportunities,
         "model_markets": model_markets,
@@ -2628,7 +2892,14 @@ def api_data():
     # ?only=KDCA,KSAT  recompute just these stations (single-slider what-if); the
     # client patches the result into its cached payload by icao.
     only = [s for s in request.args.get("only", "").split(",") if s] or None
-    resp = jsonify(build_payload(windows=windows, peaks=peaks, only=only))
+    # Forecast curves/bands are captured internally for the pre-order replay
+    # snapshot, but are not part of the live display payload.  Keeping this
+    # archival detail out of the polling response preserves the existing browser
+    # payload contract and size while auto-trade_check() still receives it from
+    # its direct build_payload() call.
+    display_payload = build_payload(windows=windows, peaks=peaks, only=only)
+    display_payload.pop("forecast_detail", None)
+    resp = jsonify(display_payload)
     # 2026-07-10: gzip large payloads for faster first load on the dashboard's
     # async /api/data fetch; only worth the CPU above ~50KB, and only if the
     # client advertises gzip support.
@@ -2967,10 +3238,14 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   #ftable td a{color:#fff;text-decoration:none}
   .mm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:8px}
   .mm-card{padding:4px 0;background:transparent}
-  .mm-h{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:2px}
+  .mm-h{display:flex;justify-content:space-between;align-items:baseline;gap:4px;min-width:0;margin-bottom:2px}
+  .mm-h b,.mm-h .dim{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .mm-h a{color:#fff;text-decoration:none}.mm-h a:hover{text-decoration:underline}
-  table.mm-t{margin-top:2px;font-size:11px}
-  table.mm-t th{padding:2px 6px}table.mm-t td{padding:2px 6px}
+  table.mm-t{width:100%;table-layout:fixed;margin-top:2px;font-size:11px}
+  table.mm-t th{padding:2px 3px;overflow-wrap:anywhere}
+  table.mm-t td{padding:2px 3px;overflow:hidden;text-overflow:ellipsis}
+  table.mm-t th:first-child,table.mm-t td:first-child{width:29%;text-align:left}
+  table.mm-t th:not(:first-child),table.mm-t td:not(:first-child){width:17.75%}
   table.mm-t tr.mm-buy td{background:#10301c;color:#3fb950;font-weight:bold}
   table.mm-t tr.mm-sell td{background:#3a1418;color:#f85149;font-weight:bold}
   #surfaced tr.mm-buy td{background:#10301c;color:#3fb950;font-weight:bold}
@@ -3015,7 +3290,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   .tz-head{color:#6e7681;font-size:10px;font-weight:600;letter-spacing:0.5px;text-transform:uppercase;
            margin:12px 0 3px;padding-bottom:2px}
   .loc-grid{display:flex;flex-wrap:wrap;gap:12px}
-  .loc-cell{display:flex;gap:8px;flex:1 1 620px;align-items:flex-start;
+  .loc-cell{display:flex;gap:8px;flex:0 1 calc(50% - 6px);min-width:0;align-items:stretch;
             padding-bottom:6px;margin-bottom:4px}
   /* while the model is recomputing after a slider drag: dim the whole grid and
      block all pointer input so sliders can't be dragged mid-calculation */
@@ -3023,8 +3298,12 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
   #loc-rows.recalc::after{content:"recalculating model…";position:sticky;top:4px;
     display:block;text-align:center;color:#bc8cff;font-family:monospace;font-size:11px;
     pointer-events:none}
-  .loc-chart{flex:0 0 440px}.loc-chart svg{width:100%;height:auto}
-  .loc-mm{flex:1 1 auto;min-width:170px}
+  .loc-chart{display:flex;flex:0 1 52%;min-width:0;flex-direction:column}
+  .loc-chart svg{width:100%;height:auto;flex:1 1 auto;min-height:0}
+  .loc-mm{flex:1 1 48%;min-width:0;overflow:hidden}
+  @media (max-width:1100px){
+    .loc-cell{flex-basis:100%}
+  }
   /* "likely daily-high settle window" caption under each chart */
   .peakrange{font-size:9px;color:#8b949e;font-family:monospace;margin:3px 0 0 38px;width:342px}
   .peakrange b{color:#d2a8ff}
@@ -3133,7 +3412,7 @@ HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Weather Live (
 <div class="source-alert">Kalshi's current daily-temperature rules cite The Weather Company.
   The airport readings below are intraday proxies. They are not the final daily value,
   and current bins are no longer marked impossible from those readings.
-  Automatic buying remains blocked.</div>
+  Automatic entry is enabled under the fixed controls below; this remains uncalibrated research.</div>
 <div class="sec">Settlement source and proxy <span class="dim" id="source-meta"></span></div>
 <p class="dim">Kalshi rule source is read from each event. The Weather Company's
   <a href="https://weather.com/kalshi" target="_blank" rel="noopener">Daily Climate page</a>
@@ -3383,7 +3662,7 @@ function renderForecasts(){
   }).join('');
   $('fcast-meta').textContent=`— ${rows.length} stations`;
 }
-const MM_THRESH_PTS={AUTO_TRADE_MIN_ROBUST_GAP_CENTS};
+const MM_THRESH_PTS=4;
 const KALSHI_TAKER_RATE=0.07;
 const ENS_MIN_TOL_F=2.0, ENS_SD_MULT=1.5;
 const TZNAME={'-5':'Eastern','-6':'Central','-7':'Mountain','-8':'Pacific'};
@@ -3394,15 +3673,21 @@ function binLabel(r){
   if(r.floor!=null) return `≥${r.floor+1}`;
   return r.subtitle||'';
 }
+function compactBinLabel(r){
+  if(r.floor!=null&&r.cap!=null) return `${r.floor}-${r.cap}`;
+  if(r.cap!=null) return `<${r.cap}`;
+  if(r.floor!=null) return `>${r.floor}`;
+  return r.subtitle||'';
+}
 // ── Robust market-following opportunity surface (client-side). ──
 // The server computes probabilities over peak-time and ±1°F magnitude sweeps. The
 // client re-slices the selected peak window and applies the user-selected net edge
 // after executable cost and estimated fees across every stress scenario, plus
 // independent ensemble agreement and a minimum after-fee payout.
-const SURF_DEF={rwLo:720,rwHi:1140,ttp:2.5,gapPts:MM_THRESH_PTS,payoutCents:{AUTO_TRADE_MIN_PROFIT_CENTS}};
+const SURF_DEF={rwLo:720,rwHi:1140,ttp:2.5,gapPts:MM_THRESH_PTS,payoutCents:10};
 let surfC=Object.assign({},SURF_DEF,JSON.parse(localStorage.getItem('surfCriteria')||'{}'));
 surfC.gapPts=clampNum(surfC.gapPts,-2,10,MM_THRESH_PTS);
-surfC.payoutCents=clampNum(surfC.payoutCents,-2,10,{AUTO_TRADE_MIN_PROFIT_CENTS});
+surfC.payoutCents=clampNum(surfC.payoutCents,-2,10,10);
 function saveSurf(){ localStorage.setItem('surfCriteria',JSON.stringify({gapPts:surfC.gapPts,payoutCents:surfC.payoutCents})); }
 let surfSort=localStorage.getItem('surfSort')||'edge';            // 'edge' | 'tz'
 function setSurfSort(m){ surfSort=m; localStorage.setItem('surfSort',m); renderSurfaced(); }
@@ -3505,7 +3790,7 @@ function marketFollowStats(b){
   const worstWin=marketSide==='YES'?robustLo:1-robustHi;
   const netEdge=worstWin-cost-fee, maxProfit=1-cost-fee;
   const ens=ensembleCheck(b,marketSide);
-  const robust=cost>={AUTO_TRADE_MIN_SIDE_PRICE_CENTS}/100
+  const robust=cost>=75/100
     &&netEdge>=surfC.gapPts/100&&maxProfit>=surfC.payoutCents/100;
   const side=robust&&ens.ok?marketSide:null;
   return {side,marketSide,med,mpLo,mpHi,robustLo,robustHi,edge:netEdge,
@@ -3748,7 +4033,7 @@ function renderSurfaced(){
     }).join('');
   }).join('');
   posSwFills();
-  $('surf-meta').textContent=`— ${nSurf} opportunities / ${rows.length} cities · favored side ≥ {AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢ · robust gap ≥ ${surfC.gapPts} points · profit ≥ ${surfC.payoutCents}¢ · ensemble direction confirmed · sort: ${surfSort}`;
+  $('surf-meta').textContent=`— ${nSurf} opportunities / ${rows.length} cities · favored side ≥ 75¢ · robust gap ≥ ${surfC.gapPts} points · profit ≥ ${surfC.payoutCents}¢ · ensemble direction confirmed · sort: ${surfSort}`;
 }
 // place the coloured fill on every per-row sweep slider after a (re)render
 function posSwFills(){ document.querySelectorAll('#surfaced .swmini').forEach(d=>{
@@ -3763,17 +4048,23 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag,ensByIcao){
   if(g&&g.rows&&g.rows.length){
     const rows=g.rows.map(r=>{
       if(r.impossible){                                  // ruled out by the 6h-max floor
-        return `<tr class="mm-imp"><td class="txt">${r.subtitle||''}</td>`
-          +`<td>${pct(r.kalshi_p)}</td><td>0%</td><td>—</td></tr>`;
+        return `<tr class="mm-imp"><td class="txt">${compactBinLabel(r)}</td>`
+          +`<td>${pct(r.kalshi_p)}</td><td>0%</td><td>—</td><td>—</td></tr>`;
       }
-      let edge='—',cls='';
+      let modelEdge='—',netEdge='—',modelTitle='',netTitle='',cls='';
       if(r.misprice!=null){
+        const me=100*r.misprice;
+        modelEdge=(me>0?'+':'')+me.toFixed(0);
+        modelTitle=`model ${pct(r.model_p)} − YES midpoint ${pct(r.kalshi_p)} = ${modelEdge} points`;
         const b=(DATA.surfaced_sweep||[]).find(x=>x.ticker===r.ticker);
         const st=b?marketFollowStats(b):null;
-        if(st){ const e=100*st.edge; edge=(e>0?'+':'')+e.toFixed(0); }
+        if(st){
+          const e=100*st.edge; netEdge=(e>0?'+':'')+e.toFixed(0);
+          netTitle=`worst stressed win ${pct(st.worstWin)} − executable ${pct(st.cost)} − fee ${pct(st.fee)} = ${netEdge} points`;
+        }
         if(st&&st.side){ cls=st.side==='YES'?'mm-buy':'mm-sell'; onFlag(); } }
-      return `<tr class="${cls}"><td class="txt">${r.subtitle||''}</td>`
-        +`<td>${pct(r.kalshi_p)}</td><td>${pct(r.model_p)}</td><td>${edge}</td></tr>`;
+      return `<tr class="${cls}"><td class="txt">${compactBinLabel(r)}</td>`
+        +`<td>${pct(r.kalshi_p)}</td><td>${pct(r.model_p)}</td><td title="${modelTitle}">${modelEdge}</td><td title="${netTitle}">${netEdge}</td></tr>`;
     }).join('');
     const name=g.kalshi_url?`<a href="${g.kalshi_url}" target="_blank" rel="noopener">${g.city}</a>`:g.city;
     const om=g.obs_max==null?'':`MADIS-max ${g.obs_max}°`;
@@ -3782,7 +4073,9 @@ function locCell(c,mmByIcao,cityByIcao,sixByIcao,onFlag,ensByIcao){
     const sx=sm==null?'':` · 6hr-max ${sm}°`;
     right=`<div class="mm-h"><b>${name}</b><span class="dim">${om}${ph}${sx}</span></div>`
       +`<table class="mm-t"><thead><tr><th class="txt">Bin</th><th title="YES bid/ask midpoint, used only to determine the market-favored side">YES mid</th>`
-      +`<th title="Uncalibrated Monte Carlo probability conditional on model assumptions">Model</th><th title="Worst-case model win probability minus executable ask and estimated taker fee">Net edge</th></tr></thead><tbody>${rows}</tbody></table>`;
+      +`<th title="Uncalibrated Monte Carlo probability conditional on model assumptions">Model</th>`
+      +`<th title="Model probability minus the YES midpoint">Model edge</th>`
+      +`<th title="Worst-case model win probability across the selected peak and ±1°F stress scenarios, minus executable cost and estimated taker fee">Robust net edge</th></tr></thead><tbody>${rows}</tbody></table>`;
   } else {
     right=`<div class="mm-h"><b>${cityByIcao[c.icao]||c.icao}</b></div>`
       +`<p class="dim">No daily-high bins yet (needs ≥6 obs &amp; open contracts).</p>`;
@@ -4132,14 +4425,17 @@ ${AUTO_TRADE_DOLLARS:.2f} on the market-favored side: YES when the YES midpoint 
   <li>The independent ensemble mean must select the same contract side. Absolute temperature
       disagreement is retained as a diagnostic, not a veto.</li>
   <li>No order is placed when a position already exists for the ticker.</li>
+  <li>At most <b>{AUTO_TRADE_MAX_PER_LOCATION_EVENT}</b> automatic entry is allowed per station and event date.</li>
 </ul>
-<p><b>At-most-once guard:</b> before a live order request, the ticker is permanently recorded in
-<code>{AUTO_TRADE_LEDGER}</code>. A later cancellation, manual intervention, timeout, restart, or
-changed market data cannot cause the code to submit that ticker again. Manual operator actions remain
-separate.</p>
+<p><b>At-most-once guard:</b> before a live order request, the ticker is recorded in
+<code>{AUTO_TRADE_LEDGER}</code>. A filled or uncertain request stays blocked across a restart; an
+explicit exchange response with zero fills releases the reservation so a still-qualified opportunity
+may be retried. Manual operator actions remain separate.</p>
 <p><b>Audit:</b> every surfaced candidate decision records its timestamp, ticker, side, event date,
 bin, model probability arrays, predicted high, observed high, ensemble values, executable quote,
 fee, robust gap, maximum profit, thresholds, and order result or skip reason in the local ledger.</p>
+<p><b>Frozen-threshold research:</b> otherwise-qualified candidates are appended every sweep to
+<code>{AUTO_TRADE_CANDIDATE_LEDGER}</code> with fixed 5¢, 10¢, and 15¢ payoff pass/fail fields.</p>
 <p class="dim">The dashboard's robust-gap and minimum-profit sliders only change what is displayed.
 Auto-trade always uses a {AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢ favored-side floor,
 {AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢ robust gap, and {AUTO_TRADE_MIN_PROFIT_CENTS}¢ remaining profit.</p>

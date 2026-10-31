@@ -244,6 +244,12 @@ The methodology is self-correcting by procedure:
   archived per-tick CSVs at any past moment, with **no look-ahead**, and calls
   the *same* `build_payload` — so any trade, signal, or rule change can be
   inspected exactly as the live system would have seen it.
+- Each live auto-trade attempt also writes one immutable, versioned record to
+  `data/auto_trade_replays.jsonl`. It contains the station-day MADIS/METAR/
+  six-hour temperature history, full model/ensemble inputs and bin probabilities,
+  all event-bin bid/ask quotes with their capture ages, and the selected
+  contract's order-book depth. The matching `replay_id` is included in
+  `data/auto_trade_decisions.jsonl` claim/result records.
 - Every loss gets a dated review (e.g.
   [`TRADE_REVIEW_2026-06-29.md`](docs/research/strategy/TRADE_REVIEW_2026-06-29.md)); the conclusions
   land as constants whose comments carry the date and incident that set them.

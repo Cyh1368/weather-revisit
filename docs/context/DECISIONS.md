@@ -101,3 +101,18 @@ Read this before proposing architectural or strategy changes.
   absolute-distance veto wrongly rejects Denver. Small-sample result: prospective
   validation required; see `../research/strategy/SURFACE_RULE_REVIEW_2026-10-27.md`.
   Status: active.
+
+- 2026-10-28 — **Pause surfaced auto-entry after the first prospective day and
+  tighten re-enable controls** — seven $1 NO entries marked approximately +$0.27
+  at review time, but one 95¢ Minneapolis loss erased the payoff from many small
+  winners and the engine took two correlated contracts on the same station/day.
+  Automatic entry is disabled pending TWC-regime calibration; any future re-enable
+  requires at least 10¢ after-fee maximum profit and permits only one automatic
+  contract per station/event date. Existing positions are unchanged. Status: active.
+
+- 2026-10-28 — **Re-engage surfaced auto-entry with prospective threshold logging** —
+  keep the 10¢ live after-fee payoff floor and one-entry-per-station/event-date cap.
+  Record every candidate that passes the non-payoff gates against frozen 5¢, 10¢,
+  and 15¢ thresholds in `data/auto_trade_candidates.jsonl` before applying the live
+  10¢ gate. This supersedes the pause above; current TWC calibration caveats remain.
+  Status: active by maintainer direction.

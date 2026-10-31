@@ -2,6 +2,23 @@
 
 =====
 
+2026-10-28 21:06:36
+Re-engaged auto-entry with a 10¢ live payoff bound and frozen-threshold candidate logging.
+- Kept the 10¢ after-fee maximum-profit floor and one-entry-per-station/event-date cap.
+- Enabled automatic entry under the persistent live-order arm.
+- Added `data/auto_trade_candidates.jsonl` snapshots for otherwise-qualified candidates on every sweep.
+- Frozen 5¢, 10¢, and 15¢ threshold pass/fail fields are recorded before the active 10¢ gate is applied.
+- Added root `AGENTS.md` guidance and verified 13 auto-trade tests plus the full repository check.
+=====
+
+2026-10-28
+Reviewed prospective auto trades and paused entry.
+- Reconciled seven filled $1 surface-v3 NO orders against current executable-side marks: approximately $7.27 value on $7.00 cost at review time.
+- Disabled new automatic entries pending calibration under current Weather Company settlement.
+- Raised the future after-fee payoff floor from 4¢ to 10¢ and added a persistent one-entry-per-station/event-date guard.
+- Existing positions and automatic exits were left untouched.
+=====
+
 2026-10-27 16:24:04
 Clarified the dashboard's split auto-trade status.
 - Kept automatic entry enabled.
