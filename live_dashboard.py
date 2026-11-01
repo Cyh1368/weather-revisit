@@ -20,7 +20,7 @@ half is replaced.
 Persistence (the "data collection"):
   data/temp5min_<LSTdate>.csv   5-minute series  (ts_utc,icao,temp5_f,day_max5_f,day_min5_f)
 """
-import csv, os, json, time, datetime, threading, random, uuid, math, re
+import csv, os, json, time, datetime, threading, random, uuid, math, re, queue
 from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
@@ -29,6 +29,7 @@ from flask import Flask, jsonify, render_template_string, request, Response
 
 import dashboard as dash
 import forecast
+import forecast_calibration
 import asos_temp
 import fetch_madis
 import fetch_metar
@@ -39,6 +40,22 @@ import kalshi_auth
 app = Flask(__name__)
 DATADIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 SNAPSHOT = os.path.join(DATADIR, "snapshot.json")
+
+# Daily-high model selection.  Harmonic is the live trading baseline.  The
+# Kalman option remains available for research once a sufficiently broad,
+# recent archive of forecast/outcome pairs has accumulated.
+FORECAST_MODEL = "harmonic"
+FORECAST_MODELS = ("harmonic", "harmonic-kalman-bias")
+# New live snapshots and the corresponding daily labels both live in DATADIR.
+# The older data/history archive is retained for research and the visualizer.
+KALMAN_BIAS_HISTORY_DIR = DATADIR
+KALMAN_BIAS_MIN_HISTORY_DAYS = 5
+KALMAN_BIAS_MAX_HISTORY_DAYS = 30
+KALMAN_BIAS_REFRESH_SEC = 300
+# Archive one baseline-harmonic snapshot per station per five-minute interval.
+# This is deliberately independent of trade eligibility, orders, and model choice.
+FORECAST_SNAPSHOT_INTERVAL_SEC = 5 * 60
+FORECAST_SNAPSHOT_QUEUE_SIZE = 4096
 
 STATIONS = sorted(asos_temp.ICAO_TO_LST_OFFSET)
 REFRESH_SEC = 20            # MADIS poll cadence (< 30 s -> displayed age < 30 s)
@@ -320,6 +337,21 @@ _OFFSET_TO_TZLABEL = {-5: "ET", -6: "CT", -7: "MT", -8: "PT"}
 ICAO_TO_TZLABEL = {ic: _OFFSET_TO_TZLABEL.get(off, "Z")
                    for ic, off in asos_temp.ICAO_TO_LST_OFFSET.items()}
 
+if FORECAST_MODEL not in FORECAST_MODELS:
+    raise ValueError(f"FORECAST_MODEL must be one of {FORECAST_MODELS}, got {FORECAST_MODEL!r}")
+KALMAN_BIAS_ARCHIVE = forecast_calibration.KalmanBiasArchive(
+    KALMAN_BIAS_HISTORY_DIR, ICAO_TO_TZ, refresh_sec=KALMAN_BIAS_REFRESH_SEC)
+
+
+def apply_selected_forecast_model(raw_forecast, icao, asof, running_max_f):
+    """Apply the configured live daily-high model without changing the harmonic fit seam."""
+    if raw_forecast is None or FORECAST_MODEL == "harmonic":
+        return raw_forecast
+    estimate = KALMAN_BIAS_ARCHIVE.estimate(
+        icao, asof, min_history_days=KALMAN_BIAS_MIN_HISTORY_DAYS,
+        max_history_days=KALMAN_BIAS_MAX_HISTORY_DAYS)
+    return forecast_calibration.apply_kalman_bias(raw_forecast, estimate, running_max_f)
+
 UTC = datetime.timezone.utc
 
 # Kalshi series we quote: HIGH (model-vs-market + opportunities) and LOW (chart bin
@@ -393,6 +425,99 @@ def _write(path, cols, rows):
         w.writeheader()
         w.writerows(rows)
     os.replace(tmp, path)
+
+
+FORECAST_SNAPSHOT_FIELDS = (
+    "ts_utc", "icao", "event_date", "predicted_high_f", "high_ci95_f",
+    "peak_time_utc", "model", "running_max_f", "n_obs", "high_dist_json",
+)
+_forecast_snapshot_queue = queue.Queue(maxsize=FORECAST_SNAPSHOT_QUEUE_SIZE)
+_forecast_snapshot_seen = set()
+_forecast_snapshot_seen_lock = threading.Lock()
+
+
+def make_forecast_snapshot(icao, event_date, asof, raw_forecast, running_max_f, n_obs):
+    """Build the baseline-harmonic record used for future calibration.
+
+    ``raw_forecast`` is intentionally captured before the optional Kalman layer:
+    future residuals must measure the harmonic model's error, not feed a prior
+    correction back into its own training label.
+    """
+    peak = raw_forecast.get("peak_time_epoch")
+    return {
+        "ts_utc": asof.astimezone(UTC).isoformat(),
+        "icao": icao,
+        "event_date": event_date,
+        "predicted_high_f": raw_forecast.get("predicted_high"),
+        "high_ci95_f": raw_forecast.get("high_ci95"),
+        "peak_time_utc": _iso(peak) if isinstance(peak, (int, float)) else "",
+        "model": raw_forecast.get("model", "harmonic"),
+        "running_max_f": round(running_max_f, 2),
+        "n_obs": n_obs,
+        "high_dist_json": json.dumps(raw_forecast.get("high_dist") or {},
+                                    sort_keys=True, separators=(",", ":")),
+    }
+
+
+def queue_forecast_snapshot(snapshot):
+    """Queue a snapshot without delaying a chart, decision, or order path.
+
+    A station can contribute at most one record for each five-minute bucket.
+    If the archival worker is unavailable or its bounded queue is full, the
+    snapshot is dropped; forecasting and trading continue unchanged.
+    """
+    try:
+        stamp = datetime.datetime.fromisoformat(snapshot["ts_utc"]).timestamp()
+        key = (snapshot["event_date"], snapshot["icao"],
+               int(stamp // FORECAST_SNAPSHOT_INTERVAL_SEC))
+    except (KeyError, TypeError, ValueError):
+        return False
+    with _forecast_snapshot_seen_lock:
+        if key in _forecast_snapshot_seen:
+            return False
+        try:
+            _forecast_snapshot_queue.put_nowait(snapshot)
+        except queue.Full:
+            return False
+        _forecast_snapshot_seen.add(key)
+    return True
+
+
+def write_forecast_snapshot_batch(snapshots, directory=DATADIR):
+    """Append already-computed forecasts, grouped by local settlement date."""
+    grouped = {}
+    for snapshot in snapshots:
+        event_date = snapshot.get("event_date")
+        if not isinstance(event_date, str):
+            continue
+        grouped.setdefault(event_date, []).append(snapshot)
+    for event_date, rows in grouped.items():
+        path = os.path.join(directory, f"forecasts_{event_date}.csv")
+        exists = os.path.exists(path) and os.path.getsize(path) > 0
+        with open(path, "a", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=FORECAST_SNAPSHOT_FIELDS,
+                                    extrasaction="ignore")
+            if not exists:
+                writer.writeheader()
+            writer.writerows(rows)
+
+
+def forecast_snapshot_writer_loop():
+    """Best-effort asynchronous writer; never runs on a trading thread."""
+    while True:
+        first = _forecast_snapshot_queue.get()
+        batch = [first]
+        while len(batch) < 256:
+            try:
+                batch.append(_forecast_snapshot_queue.get_nowait())
+            except queue.Empty:
+                break
+        try:
+            write_forecast_snapshot_batch(batch)
+        except Exception:
+            # Persistence is research-only.  In particular, never surface an
+            # archival failure as a trade failure or retry an order because of it.
+            pass
 
 
 def reload_today():
@@ -2288,6 +2413,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
     line, the running max, or signals' settlement data — only what the forecast fits.
     ``peaks`` maps icao -> peak wall-clock minutes-after-midnight (e.g. 960 = 4pm local);
     overrides where the diurnal peak is pinned for that station (the 11am-7pm slider)."""
+    archive_live_snapshots = now is None and not windows and not peaks and only is None
     windows = windows or {}
     peaks = peaks or {}
     # ``only`` (optional) restricts the expensive per-station work (fit, Monte-Carlo
@@ -2429,6 +2555,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
     gx1 = (max(last) + dash.HORIZON_SEC) if last else None
 
     charts, metar_table, fc_map, forecasts = [], [], {}, []
+    forecast_snapshots = []
     tzoff_s = {}
     fit_default_lo = {}                  # per-station default left edge (8am local, epoch)
     sweep_dists = {}                     # icao -> {peak_wall_min: high_dist} (surfaced sweep)
@@ -2518,13 +2645,17 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                   if ens_pk is not None else default_peak_wall(ic, tzoff_s[ic]))
         peak_sec = (local_now.replace(hour=ph // 60, minute=ph % 60, second=0,
                                       microsecond=0).timestamp() - local_mid)
-        r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
-                                      halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
-                                      wx_state=wx_state, peak_sec=peak_sec,
-                                      rng=random.Random(f"{ic}:main"),
-                                      running_max_temps=full_day_pts,
-                                      running_max_halfwidths=full_day_hw)
-             if awake and len(fit_pts) >= 6 else None)
+        raw_r = (forecast.fit_and_predict(fit_pts, day_end_epoch=day_end_epoch,
+                                          halfwidths=fit_hw, peak_end_epoch=peak_end_epoch,
+                                          wx_state=wx_state, peak_sec=peak_sec,
+                                          rng=random.Random(f"{ic}:main"),
+                                          running_max_temps=full_day_pts,
+                                          running_max_halfwidths=full_day_hw)
+                 if awake and len(fit_pts) >= 6 else None)
+        if archive_live_snapshots and raw_r:
+            forecast_snapshots.append(make_forecast_snapshot(
+                ic, d_lst.isoformat(), now, raw_r, dmax, len(fit_pts)))
+        r = apply_selected_forecast_model(raw_r, ic, now, dmax) if raw_r else None
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
             fc = {"series": hser or "", "line": r["line"], "band": r["band"],
@@ -2537,7 +2668,8 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                                  for (ep, value), hw in zip(fit_pts, fit_hw)],
                   "fit_window": {"from_epoch": lo, "to_epoch": hi,
                                  "peak_wall_min": ph, "local_time": local_now.strftime("%H:%M"),
-                                 "n_obs": len(fit_pts)}}
+                                 "n_obs": len(fit_pts)},
+                  "kalman_bias": r.get("kalman_bias")}
             fc_map[ic] = {**fc, "day_max_f": round(dmax, 1),
                           "high_ci95_f": r["high_ci95"],
                           "peak_time_utc": pk.isoformat(),
@@ -2560,13 +2692,14 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             for pm in SURF_GRID:
                 ps = (local_now.replace(hour=pm // 60, minute=pm % 60, second=0,
                                         microsecond=0).timestamp() - local_mid)
-                rs = forecast.fit_and_predict(
+                raw_rs = forecast.fit_and_predict(
                     fit_pts, day_end_epoch=day_end_epoch, halfwidths=fit_hw,
                     peak_end_epoch=peak_end_epoch, wx_state=wx_state,
                     peak_sec=ps, n_sims=SURF_N_SIMS,
                     rng=random.Random(sum(map(ord, ic)) * 10000 + pm),
                     running_max_temps=full_day_pts,
                     running_max_halfwidths=full_day_hw)
+                rs = apply_selected_forecast_model(raw_rs, ic, now, dmax) if raw_rs else None
                 dists[pm] = (rs.get("high_dist") if rs else None) or {}
             sweep_dists[ic] = dists
 
@@ -2588,6 +2721,13 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
             "obs": last_dt.strftime("%H:%M"), "obs_age_sec": obs_age,
             "n_obs": len(obs),
         })
+
+    # Snapshot persistence is deliberately after all model work and only queues
+    # immutable baseline results.  The bounded, asynchronous writer cannot delay
+    # a trade evaluation or alter the payload used by it.
+    if archive_live_snapshots:
+        for snapshot in forecast_snapshots:
+            queue_forecast_snapshot(snapshot)
 
     for ic, f in fc_map.items():
         pk = f.get("peak_time_utc", "") or ""
@@ -3148,12 +3288,13 @@ def api_forecast():
             result[ic] = {**base, "status": "no_forecast",
                           "reason": f"fewer than 6 observations in the fit window ({len(fit_pts)})"}
             continue
-        r = forecast.fit_and_predict(fit_pts, day_end_epoch=day_end, halfwidths=fit_hw,
-                                     peak_end_epoch=peak_end, wx_state=wx_state,
-                                     peak_sec=peak_sec, n_sims=n_sims,
-                                     rng=random.Random(f"{ic}:main"),
-                                     running_max_temps=full_day_pts,
-                                     running_max_halfwidths=full_day_hw)
+        raw_r = forecast.fit_and_predict(fit_pts, day_end_epoch=day_end, halfwidths=fit_hw,
+                                         peak_end_epoch=peak_end, wx_state=wx_state,
+                                         peak_sec=peak_sec, n_sims=n_sims,
+                                         rng=random.Random(f"{ic}:main"),
+                                         running_max_temps=full_day_pts,
+                                         running_max_halfwidths=full_day_hw)
+        r = apply_selected_forecast_model(raw_r, ic, now, dmax) if raw_r else None
         if r is None:
             result[ic] = {**base, "status": "no_forecast", "reason": "fit failed (singular/insufficient)"}
             continue
@@ -3175,6 +3316,7 @@ def api_forecast():
                               "local": pk.astimezone(ZoneInfo(ICAO_TO_TZ.get(ic, "UTC"))).strftime("%H:%M"),
                               "reached": bool(r["peak_reached"])},
                 "model": r["model"], "sigma_f": r["sigma"], "rho1": r["rho1"],
+                "kalman_bias": r.get("kalman_bias"),
                 "wx_adjustment": r.get("wx_adj"),
             },
             "curve": [{"ts_utc": _iso(t), "temp_f": v} for t, v in r["line"]],
@@ -4456,6 +4598,7 @@ def start_background():
     refresh_sixmax()                    # prime the NWS 6-hour-max proxy
     refresh_prices()                    # prime live Kalshi quotes
     refresh_positions()                 # prime your open Kalshi positions (also for the first exit check)
+    threading.Thread(target=forecast_snapshot_writer_loop, daemon=True).start()
     threading.Thread(target=refresher_loop, daemon=True).start()
     threading.Thread(target=nws_cli_loop, daemon=True).start()
     threading.Thread(target=auto_exit_loop, daemon=True).start()

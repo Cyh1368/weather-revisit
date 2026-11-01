@@ -116,3 +116,26 @@ Read this before proposing architectural or strategy changes.
   and 15¢ thresholds in `data/auto_trade_candidates.jsonl` before applying the live
   10¢ gate. This supersedes the pause above; current TWC calibration caveats remain.
   Status: active by maintainer direction.
+
+- 2026-11-01 — **Default the live daily-high output to harmonic plus local Kalman
+  bias correction, with a one-line harmonic rollback** — a station/local-lead-time
+  walk-forward comparison on the archived six-hour proxy labels reduced high MAE
+  from 3.63°F to 1.98°F and improved 80% interval coverage from 35% to 84%.
+  `live_dashboard.py::FORECAST_MODEL` defaults to `harmonic-kalman-bias`; set it to
+  `harmonic` to restore the uncalibrated output. The calibration falls back to harmonic
+  when fewer than five completed prior station-days exist. This is a model-calibration
+  change only; frozen auto-trade thresholds and the Weather Company settlement caveat
+  are unchanged. Details and reproduction: `../research/forecast/HARMONIC_KALMAN_BIAS_2026-11-01.md`.
+  Status: active locally; deploy only after review.
+
+- 2026-11-01 — **Restore harmonic as the live forecast and begin collecting
+  calibration records asynchronously** — review showed that the Kalman result is
+  concentrated in a small June–July proxy-label sample and does not yet validate
+  live trading. `live_dashboard.py::FORECAST_MODEL` is therefore `harmonic` again.
+  The dashboard now saves raw harmonic forecast snapshots to append-only
+  `data/forecasts_YYYY-MM-DD.csv` files (one per station per five-minute interval),
+  independently of trade checks and order placement. Its bounded background writer
+  drops archival work rather than delaying trading. Existing `sixmax` persistence
+  supplies proxy labels; verified settlement labels and a larger recent holdout are
+  required before reconsidering Kalman for live use. This supersedes the default
+  decision immediately above. Status: collection enabled when the live dashboard runs.
