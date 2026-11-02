@@ -70,8 +70,9 @@ POSITIONS_REFRESH_SEC = 60  # live Kalshi portfolio-positions poll cadence (1 mi
 # LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
 # log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
 AUTO_EXIT_CHECK_SEC = 60          # exit-criteria sweep cadence (1 minute)
-AUTO_EXIT_ENABLED = False         # Auto-exit remains disabled; auto-entry is independently
-                                  # controlled by AUTO_TRADE_ENABLED below.
+AUTO_EXIT_ENABLED = True          # Live auto-exit is limited to observation invalidation
+                                  # below; auto-entry is independently controlled by
+                                  # AUTO_TRADE_ENABLED.
 # Armed = env AUTO_EXIT_ARMED set, OR the per-host marker file data/AUTO_EXIT_ARMED exists.
 # The marker is per-host (data/ is local, not in git), so "armed by default" persists across
 # restarts on the host that has it WITHOUT arming the other host — running both armed would
@@ -185,7 +186,8 @@ AUTO_BUY_TAIL_MAX_PRICE = 0.60    # max YES ask.  2026-07-07 sweep WITH the ense
 AUTO_BUY_TAIL_MIN_EDGE = 0.25     # worst-case P(YES) − ask ≥ this: never pay near fair value.
                                   # Inactive at the 2026-07-07 optimum (flat 0.10–0.40) — kept
                                   # as a guard so a mid-priced ask still needs real model edge
-AUTO_BUY_TAIL_LOCAL_MIN = (600, 1080)  # entry window, STATION-LOCAL minutes [10:00, 18:00).
+AUTO_TRADE_LOCAL_MIN = (660, 1080)     # active decision window, station-local [11:00, 18:00).
+AUTO_BUY_TAIL_LOCAL_MIN = AUTO_TRADE_LOCAL_MIN  # legacy tail-rule compatibility.
                                   # 2026-07-07 window sweep (11d): replaces the launch 18-23 UTC
                                   # gate — a fixed UTC window cut west-coast mornings while the
                                   # winners fill cheaper on the late-morning rise.  Same-day
@@ -1420,6 +1422,37 @@ def evaluate_position_exits(payload):
     return out
 
 
+def evaluate_observation_invalidations(payload):
+    """Return positions whose held side is invalidated by the observed running high.
+
+    This is deliberately the only live auto-exit predicate. A YES position is
+    invalidated when the observation floor puts the contract's entire YES range
+    below the already observed high. NO positions are never returned here:
+    intraday observations cannot prove that a NO contract will settle outside
+    its YES range. Model bands, price moves, take-profit, and data-availability
+    fallbacks do not trigger this path.
+    """
+    out = []
+    for p in payload.get("positions", []):
+        obs_max = p.get("obs_max")
+        if not isinstance(obs_max, (int, float)):
+            continue
+        floor, cap = p.get("floor"), p.get("cap")
+        lo, hi = _bin_bounds(floor, cap)
+        side = p.get("side")
+        reason = None
+        if side == "YES" and hi != float("inf"):
+            # A sampled high just below the boundary is not proof, so retain the
+            # same conservative measurement allowance used by observation floors.
+            if float(obs_max) - MADIS_HW_F >= hi:
+                reason = "observation invalidates YES range"
+        if reason:
+            out.append({"position": p, "reasons": [reason], "trim_keep": None,
+                        "ctx": {"obs_max": obs_max, "floor": floor, "cap": cap,
+                                "side": side}})
+    return out
+
+
 def _station_declining(icao):
     """True when the station's afternoon rise is confirmed over: the last
     AUTO_EXIT_DECLINE_N MADIS readings are non-rising, the latest reading is fresh
@@ -1762,13 +1795,10 @@ def buy_contract(ticker, side, dollars, max_cost=None, clamp_to_balance=False):
 def auto_exit_check():
     """One exit-criteria sweep over all live positions; liquidate any that trigger.
 
-    Two safeguards against acting on bad/transient data (a wrong liquidation is
-    irreversible): (a) skip the whole sweep unless the data is fully ready — ensemble
-    loaded and observations fresh — so we evaluate the same complete picture the dashboard
-    shows; (b) debounce — a position must trigger on TWO consecutive sweeps before it is
-    liquidated, except the monotonic 6h-max rule, the signal-armed stops (the price move
-    through the stop is itself the confirmation) and the size-only risk-cap trim, which
-    act immediately."""
+    Only an observation invalidation can trigger this sweep. The observation itself is
+    the confirmation; model signals, price moves, take-profit, risk caps, and data-issue
+    fallbacks are intentionally ignored.
+    """
     global _last_exit_tickers
     if not AUTO_EXIT_ENABLED:                 # 2026-07-10 manual-trading pause: evaluate
         with LOCK:                            # nothing, liquidate nothing, keep UI health
@@ -1782,85 +1812,20 @@ def auto_exit_check():
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("auto_exit")] \
                               + [f"auto_exit: {e}"]
         return
-    # (a) data-readiness gate
-    n_ens = len(payload.get("ensemble", []))
-    obs_age = payload.get("obs_age_sec")
-    ready = n_ens >= 15 and obs_age is not None and obs_age <= 900
     with LOCK:
         STATE["last_position_check"] = time.time()
-    if not ready:
-        # Data not trustworthy: skip the model-based rules but still run the price-only
-        # fallback (take-profit + capital-protection) so a blind period can't trap us in a
-        # losing position or make us miss a near-certain payout.
-        exits = evaluate_data_issue_exits(payload)
-        triggered = {e["position"].get("ticker"): e for e in exits}
-        _auto_exit_log({"event": "check_skip", "reason": "data not ready",
-                        "n_ensemble": n_ens, "obs_age_sec": obs_age,
-                        "n_data_issue_exits": len(exits),
-                        "exits": [{"ticker": t, "side": e["position"].get("side"),
-                                   "reasons": e["reasons"]} for t, e in triggered.items()]})
-    else:
-        exits = evaluate_position_exits(payload)
-        triggered = {e["position"].get("ticker"): e for e in exits}
-        _auto_exit_log({"event": "check", "n_positions": len(payload.get("positions", [])),
-                        "n_exits": len(exits),
-                        "exits": [{"ticker": t, "side": e["position"].get("side"),
-                                   "reasons": e["reasons"]} for t, e in triggered.items()]})
-    # A contract claimed by the auto-trade ledger is permanently outside all automated
-    # follow-up actions. Manual operator endpoints remain available if intervention is
-    # needed after an order or cancellation.
-    claimed = _auto_trade_claims()
-    for tk in sorted(set(triggered) & claimed):
-        _auto_exit_log({"event": "auto_trade_followup_skip", "ticker": tk,
-                        "reason": "permanent auto-trade claim"})
-    triggered = {tk: e for tk, e in triggered.items() if tk not in claimed}
-    # (b) debounce: act only on tickers confirmed this sweep AND last sweep, or with an
-    # immediate (6h-max) reason.
+    exits = evaluate_observation_invalidations(payload)
+    triggered = {e["position"].get("ticker"): e for e in exits}
+    _auto_exit_log({"event": "check", "n_positions": len(payload.get("positions", [])),
+                    "n_exits": len(exits),
+                    "exits": [{"ticker": t, "side": e["position"].get("side"),
+                               "reasons": e["reasons"]} for t, e in triggered.items()]})
     for tk, e in triggered.items():
         p = e["position"]
-        # Immediate (no debounce): monotonic 6h-max, the signal-armed stops (the price
-        # move through the stop IS the confirmation — a debounce is how a 37¢ exit
-        # becomes a 23¢ one, LAX 2026-07-06), and the risk-cap trim (which only ever
-        # reduces size, never fully exits).
-        immediate = any("6h-max" in r or r.startswith("stop:") or r.startswith("risk-cap")
-                        for r in e["reasons"])
-        confirmed = tk in _last_exit_tickers
-        if not (immediate or confirmed):
-            _auto_exit_log({"event": "exit_pending", "ticker": tk, "city": p.get("city"),
-                            "reasons": e["reasons"], "note": "awaiting 2nd confirmation"})
-            continue
-        # Executable-quote confirmation for price-triggered exits: the trigger rules
-        # compare the payload price, but liquidation fills into the held-side bid — a
-        # phantom mid (one-sided/thin book) can satisfy a rule at a price no order could
-        # realize.  Re-verify against the live top-of-book before acting; if it no longer
-        # satisfies the trigger, skip this sweep (the ticker stays armed/debounce-confirmed
-        # for the next).  Obs-triggered exits (6h-max) don't depend on price — no check.
-        price_reasons = [r for r in e["reasons"]
-                         if r.startswith(("take-profit", "stop:"))
-                         or ("price<" in r and "entry" in r)]
-        if price_reasons and len(price_reasons) == len(e["reasons"]):
-            ex = _exec_exit_price(tk, p.get("side"))
-            qty = p.get("qty") or 0
-            entry = ((p.get("cost") or 0) / qty) if qty else None
-            arms = (e.get("ctx") or {}).get("arms") or {}
-            ok = ex is not None and (
-                any(r.startswith("take-profit") for r in price_reasons)
-                and ex >= AUTO_EXIT_TAKE_PROFIT
-                # a stop fire must still be executable through its stop level
-                or any(r.startswith("stop:") for r in price_reasons)
-                and ("weak" in arms and ex <= arms["weak"] - AUTO_EXIT_STOP_WEAK)
-                # data-issue catastrophic floor (only price<..entry reason left)
-                or any("price<" in r and "entry" in r for r in price_reasons)
-                and entry and ex < AUTO_EXIT_PRICE_FLOOR * entry)
-            if not ok:
-                _auto_exit_log({"event": "exit_abort_quote", "ticker": tk,
-                                "exec_price": ex, "reasons": e["reasons"],
-                                "note": "executable top-of-book no longer satisfies trigger"})
-                continue
         keep = e.get("trim_keep") or 0.0
         _auto_exit_log({"event": "exit_trigger", "ticker": tk, "city": p.get("city"),
                         "side": p.get("side"), "qty": p.get("qty"), "reasons": e["reasons"],
-                        "confirm": "immediate" if immediate else "2nd-sweep",
+                        "confirm": "observation",
                         **({"trim_keep": keep} if keep else {}),
                         "ctx": e.get("ctx")})
         try:
@@ -2074,7 +2039,7 @@ def evaluate_surface_auto_trades(payload, min_profit_cents=None):
     out = []
     for b in payload.get("surfaced_sweep", []):
         ticker, ic, lmin = b.get("ticker"), b.get("icao"), b.get("local_min")
-        if not ticker or ic is None or lmin is None or not (720 <= lmin <= 1140):
+        if not ticker or ic is None or lmin is None or not (AUTO_TRADE_LOCAL_MIN[0] <= lmin < AUTO_TRADE_LOCAL_MIN[1]):
             continue
         ens = ens_by.get(ic) or {}
         peak = ens.get("peak_wall_min")
@@ -4519,32 +4484,16 @@ at every threshold). A contract qualifies only when <i>all</i> hold:</p>
       <b>station-local</b> (entering on the late-morning rise fills eventual winners cheaper;
       a per-station gate treats coasts consistently — 2026-07-07 window sweep).</li>
 </ul>
-<p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s):</b> <i>the model may only arm;
-observations and price fire.</i> Lotto-tail <b>YES</b> positions are hold-to-settlement — no
-arm or stop ever touches them; only take-profit (and the 6h-max rule once the bin is already
-objectively dead) applies. All rules below are NO-side (guaranteed-win leg / manual buys). Model/obs signals record the held-side exit value as a
-<b>mark</b> and arm a stop; the position is liquidated only when the price drops through the
-stop (immediate — the move is the confirmation), or a direct rule fires. A
-<b>physically-locked</b> position (post-peak, {AUTO_EXIT_DECLINE_N} obs confirm a decline, and
-the bin sits ≥ {AUTO_EXIT_PHYS_LOCK_F}°F above the observed day-max — the temperature would
-have to re-rise past its own peak) never arms; direct rules still apply.</p>
+<p><b>Exit (auto-exit — checked every {AUTO_EXIT_CHECK_SEC}s):</b> only <b>YES positions</b>
+can auto-exit. A YES is invalidated when the observation floor puts the entire YES range
+behind the observed high. NO positions have no auto-exit guard: an intraday observation
+cannot prove that a NO contract will settle outside its YES range. Model bands, price moves,
+take-profit, risk caps, and stale-data fallbacks never trigger auto-exit.</p>
 <ul>
-  <li><b>Weak arm</b> <i>(the only model arm)</i> — the +{AUTO_BUY_MAG_SWEEP_F}°F-shifted band ≥
-      {AUTO_EXIT_ARM_WEAK_C:.0%}, or the observed day-max within {AUTO_EXIT_ARM_OBS_GAP_F}°F of the
-      bin bottom → stop {AUTO_EXIT_STOP_WEAK*100:.0f}¢ below the mark (skipped when the station has
-      no live ensemble).</li>
-  <li><b>Historical 6h-max invalidation</b> <i>(pre-transition only)</i> — this rule needs
-      source-matched proof, so current TWC bins are not marked impossible from NWS observations.</li>
-  <li><b>Take-profit</b> <i>(direct)</i> — held-side price ≥ {AUTO_EXIT_TAKE_PROFIT:.0%} exits
-      unconditionally (executable-quote confirmed).</li>
-  <li><b>Risk-cap trim</b> <i>(immediate, partial)</i> — any arm active and the auto-bought cost
-      basis (= max loss for a NO) exceeds ${AUTO_EXIT_MAX_RISK_DOLLARS:g}: shrink the
-      auto-attributed portion back under the cap. Manual top-ups are never trimmed.</li>
+  <li>YES observation invalidation is acted on immediately; no second sweep or quote confirmation is required.</li>
+  <li>An auto-exited contract remains permanently claimed in the auto-trade ledger, so it
+      cannot be bought again and the one-entry-per-station/event-date cap remains intact.</li>
 </ul>
-<p class="dim">When the data is not trustworthy (ensemble missing or obs &gt; 15 min stale), arming
-is skipped and only the price-only fallback runs — take-profit and the catastrophic
-&lt;{AUTO_EXIT_PRICE_FLOOR:.0%}-of-entry stop — so a blind period can neither trap a loser nor miss
-a near-certain payout.</p>
 <p class="dim">Live order placement is {"<b>ARMED</b>" if AUTO_EXIT_ARMED else "in dry-run"} on this host.</p>
 </div></details>"""
 CRITERIA_HTML = f"""
@@ -4558,7 +4507,8 @@ CRITERIA_HTML = f"""
 ${AUTO_TRADE_DOLLARS:.2f} on the market-favored side: YES when the YES midpoint is at least
 50%, otherwise NO. The executable quote is YES ask for YES and 100% minus YES bid for NO.</p>
 <ul>
-  <li>Station-local decision time is 12:00–19:00, with less than 2.5 hours to the ensemble peak.</li>
+  <li>Station-local decision time is {AUTO_TRADE_LOCAL_MIN[0]//60:02d}:00–{AUTO_TRADE_LOCAL_MIN[1]//60:02d}:00,
+      with less than 2.5 hours to the ensemble peak.</li>
   <li>The model probability must remain robust across the ensemble peak ±1 standard deviation
       sweep and both ±{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts.</li>
   <li>The executable favored side must cost at least <b>{AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢</b>.</li>

@@ -44,6 +44,29 @@ class AutoTradeTests(unittest.TestCase):
         self.assertEqual(out[0]["dollars"], live.AUTO_TRADE_DOLLARS)
         self.assertEqual(out[0]["weather"]["label"], "dry")
 
+    def test_surface_rule_uses_11_to_18_station_local_window(self):
+        for local_min, expected in ((659, 0), (660, 1), (1079, 1), (1080, 0)):
+            payload = candidate_payload()
+            payload["surfaced_sweep"][0]["local_min"] = local_min
+            payload["ensemble"][0]["peak_wall_min"] = local_min + 120
+            with mock.patch.object(live, "AUTO_TRADE_MIN_ROBUST_GAP_CENTS", 8), \
+                 mock.patch.object(live, "AUTO_TRADE_MIN_PROFIT_CENTS", 5), \
+                 mock.patch.object(live, "_exit_sweep_window", return_value=(0, 2000)):
+                self.assertEqual(len(live.evaluate_surface_auto_trades(payload)), expected,
+                                 f"unexpected result at local minute {local_min}")
+
+    def test_observation_invalidation_is_yes_only(self):
+        base = {"ticker": "T", "floor": 80, "cap": 81, "obs_max": 83.0,
+                "side": "YES", "side_price": 0.2}
+        self.assertEqual(len(live.evaluate_observation_invalidations({"positions": [base]})), 1)
+
+        # NO positions have no automatic observation exit, even when the observed
+        # high is currently inside the contract's YES range.
+        no = {**base, "side": "NO"}
+        self.assertEqual(live.evaluate_observation_invalidations({"positions": [no]}), [])
+        no["obs_max"] = 80.0
+        self.assertEqual(live.evaluate_observation_invalidations({"positions": [no]}), [])
+
     def test_surface_candidate_records_rain_without_silently_losing_context(self):
         payload = candidate_payload()
         payload["weather"]["KORD"] = {
