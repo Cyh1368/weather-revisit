@@ -129,10 +129,10 @@ The recorded model metadata includes the correction, standard deviation, number 
 Run the focused checks:
 
 ```bash
-.venv/bin/python test_kalman_bias.py
-.venv/bin/python test_model_comparison.py
-.venv/bin/python test_forecast_probabilities.py
-.venv/bin/python test_auto_trade.py
+.venv/bin/python scripts/test_kalman_bias.py
+.venv/bin/python scripts/test_model_comparison.py
+.venv/bin/python scripts/test_forecast_probabilities.py
+.venv/bin/python scripts/test_auto_trade.py
 ```
 
 The new tests verify that future records cannot leak into an estimate, the correction moves the chart/point forecast/PMF together, the PMF remains normalized and respects the running maximum, and changing `FORECAST_MODEL` to `harmonic` is a true escape hatch.

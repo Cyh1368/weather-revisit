@@ -9,10 +9,8 @@ automatic entry and automatic exit disabled as of 2026-07-10. A developer must
 make an explicit reviewed decision before enabling either switch or creating an
 arming marker.
 
-The active implementation remains at the repository root because its modules
-import one another directly and share a root `data/` runtime directory. Moving
-those files into a Python package would be a separate behavior-affecting
-refactor, not cleanup. Research documentation and the self-contained hourly
+The active implementation lives in `scripts/`. Its modules import one another
+directly and share the repository-root `data/` runtime directory. Research documentation and the self-contained hourly
 NYC experiment have been grouped away from the root.
 
 ## Timeline of previous attempts
@@ -36,8 +34,7 @@ NYC experiment have been grouped away from the root.
 
 | Location | Status | Contents |
 | --- | --- | --- |
-| Root `*.py` | Maintained daily-high system | `live_dashboard.py`, `collector.py`, `forecast.py`, fetchers, replay, auth, and tests. See `docs/context/ARCHITECTURE.md`. |
-| `scripts/` | Maintained | Check, replay, and deployment entry points. |
+| `scripts/` | Maintained | Dashboard, collector, forecasting modules, fetchers, tests, and check, replay, and deployment entry points. |
 | `docs/context/` | Maintained | Architecture, decisions, constraints, conventions, task recipes, durable memory. |
 | `docs/research/forecast/` | Historical evidence, still relevant | Quantization, forecast, Monte Carlo, ensemble, and peak-timing work. |
 | `docs/research/strategy/` | Historical evidence | Strategy reviews, trade review, settlement-lag and arbitrage documentation. |
@@ -87,8 +84,8 @@ NYC experiment have been grouped away from the root.
 3. For model or strategy work, replay a known day with `replayer.py` and read
    the relevant dated report under `docs/research/strategy/`. Do not infer
    forecast probabilities from `signals_*.csv`; the memory file explains why.
-4. Keep live modules import-safe and memory-safe. Preserve the root layout
-   unless undertaking an explicitly tested package migration.
+4. Keep live modules import-safe and memory-safe. Run the entry points
+   from the repository root.
 5. Never create `data/AUTO_EXIT_ARMED` locally, never enable trading as part of
    cleanup, and deploy only through the documented deployment path.
 6. Put new durable operational facts in `docs/context/MEMORY.md`, new decisions

@@ -8,7 +8,7 @@
 - 2026-07-07 — Maintainer prefers rare big wins over scalps (low-freq lotto-tail
   direction); don't propose high-frequency scalping strategies.
 - 2026-07-07 — `scripts/check.sh` is the single verification entry point; tests
-  are plain python (`python3 test_asos_temp.py`), no pytest installed.
+  are plain python (`python3 scripts/test_asos_temp.py`), no pytest installed.
 - 2026-07-07 — The ASOS rolling-5-min pipeline exists and is tested but the live
   `collector.py` on Lightsail does not use it yet.
 - 2026-07-07 — Weak-arm backtest (backtest_exit_params.py, 24 positions Jun30–Jul6):

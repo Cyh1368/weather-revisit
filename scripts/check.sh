@@ -10,6 +10,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 PYTHON="${PYTHON:-python3}"
+export PYTHONPATH="$PWD/scripts${PYTHONPATH:+:$PYTHONPATH}"
 
 echo "[1/3] byte-compile all repository Python files"
 # Use the working tree rather than Git's index so a staged or unstaged directory
@@ -26,6 +27,6 @@ asos_temp, fetch_madis, fetch_metar, fetch_ensemble, kalshi_auth"
 echo "      OK"
 
 echo "[3/3] unit tests (test_asos_temp.py)"
-"$PYTHON" test_asos_temp.py
+"$PYTHON" scripts/test_asos_temp.py
 
 echo "ALL CHECKS PASSED"

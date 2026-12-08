@@ -12,7 +12,11 @@ import live_dashboard as live
 def candidate_payload(*, yes_mid=0.5, yes_ask=80, yes_bid=20,
                       model=0.9, model_up=0.9, model_down=0.9):
     return {
+        "now_ts": 1000,
         "surf_grid": [840, 900, 960],
+        "forecast_detail": {
+            "KORD": {"line": [[1000, 78.0], [1600, 80.5]]},
+        },
         "ensemble": [{
             "icao": "KORD", "peak_wall_min": 900, "peak_sd_min": 60,
             "peak_temp_mean": 80.0, "peak_temp_sd": 1.0,
@@ -43,6 +47,40 @@ class AutoTradeTests(unittest.TestCase):
         self.assertGreaterEqual(out[0]["max_profit_cents"], 5)
         self.assertEqual(out[0]["dollars"], live.AUTO_TRADE_DOLLARS)
         self.assertEqual(out[0]["weather"]["label"], "dry")
+
+    def test_candidate_records_exact_forecast_input_cutoff_and_age(self):
+        payload = candidate_payload()
+        payload["now_ts"] = 1900  # exactly the 15-minute freshness limit
+        with mock.patch.object(live, "AUTO_TRADE_MIN_ROBUST_GAP_CENTS", 8), \
+             mock.patch.object(live, "AUTO_TRADE_MIN_PROFIT_CENTS", 5):
+            out = live.evaluate_surface_auto_trades(payload)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["forecast_cutoff_epoch"], 1000.0)
+        self.assertEqual(out[0]["forecast_input_age_sec"], 900.0)
+        self.assertTrue(out[0]["forecast_input_fresh"])
+
+    def test_stale_forecast_input_is_logged_but_never_ordered(self):
+        payload = candidate_payload()
+        payload["now_ts"] = 1901
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = os.path.join(tmp, "ledger.jsonl")
+            candidates = os.path.join(tmp, "candidates.jsonl")
+            with mock.patch.object(live, "AUTO_TRADE_LEDGER", ledger), \
+                 mock.patch.object(live, "AUTO_TRADE_CANDIDATE_LEDGER", candidates), \
+                 mock.patch.object(live, "AUTO_TRADE_REPLAY_LEDGER",
+                                   os.path.join(tmp, "replays.jsonl")), \
+                 mock.patch.object(live, "AUTO_TRADE_ENABLED", True), \
+                 mock.patch.object(live, "AUTO_EXIT_ARMED", True), \
+                 mock.patch.object(live, "build_payload", return_value=payload), \
+                 mock.patch.object(live, "buy_contract") as buy:
+                live.auto_buy_check()
+            with open(candidates) as fh:
+                snapshots = [json.loads(line) for line in fh]
+        buy.assert_not_called()
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]["forecast_input_age_sec"], 901.0)
+        self.assertFalse(snapshots[0]["forecast_input_fresh"])
+        self.assertFalse(snapshots[0]["active_trade_eligible"])
 
     def test_surface_rule_uses_11_to_18_station_local_window(self):
         for local_min, expected in ((659, 0), (660, 1), (1079, 1), (1080, 0)):
@@ -284,6 +322,9 @@ class AutoTradeTests(unittest.TestCase):
         self.assertEqual(replays[0]["model"]["forecast_at_trade"]["predicted_high_f"], 80.5)
         self.assertEqual(replays[0]["model"]["forecast_at_trade"]["band"][0], [1000, 76.0, 80.0])
         self.assertEqual(replays[0]["model"]["ensemble_uncertainty_band"][0], [1000, 76.0, 80.0])
+        self.assertEqual(replays[0]["decision_as_of"]["forecast_cutoff_epoch"], 1000.0)
+        self.assertEqual(replays[0]["decision_as_of"]["forecast_input_age_sec"], 0.0)
+        self.assertTrue(replays[0]["decision_as_of"]["forecast_input_fresh"])
         self.assertEqual(replays[0]["market"]["quote_count"], 0)
         self.assertTrue(replays[0]["replay_id"])
 
@@ -301,6 +342,7 @@ class AutoTradeTests(unittest.TestCase):
                                    os.path.join(tmp, "replays.jsonl")), \
                  mock.patch.object(live, "AUTO_TRADE_ENABLED", True), \
                  mock.patch.object(live, "AUTO_EXIT_ARMED", True), \
+                 mock.patch.object(live, "AUTO_TRADE_RESEARCH_MIN_ROBUST_GAP_CENTS", 0), \
                  mock.patch.object(live, "build_payload", return_value=payload), \
                  mock.patch.object(live, "buy_contract") as buy:
                 live.auto_buy_check()

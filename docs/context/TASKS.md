@@ -12,8 +12,8 @@ Skill: `deploy-lightsail` (wraps `scripts/deploy_lightsail.sh`: commit-gated
 deploy + pm2 restart + health check). Never scp files to the box.
 
 ## Post-mortem a trade / replay a past day
-Skill: `replay-day`. Fetch data (`./fetch_data.sh --weather`), stage into
-`data/replay/`, run `python3 replayer.py` (:8100), step to the tick in question.
+Skill: `replay-day`. Fetch data (`./scripts/fetch_data.sh --weather`), stage into
+`data/replay/`, run `python3 scripts/replayer.py` (:8100), step to the tick in question.
 
 ## Model change (forecast.py)
 Edit → `bash scripts/check.sh` → replay a known day (2026-06-29 is the canonical
@@ -21,7 +21,7 @@ hard case) and compare predicted vs settled highs → commit → deploy.
 
 ## Dashboard UI change
 Edit the `HTML` string in `live_dashboard.py` → `check.sh` →
-`python3 live_dashboard.py --port 8099` and eyeball the panel. Rule values must
+`python3 scripts/live_dashboard.py --port 8099` and eyeball the panel. Rule values must
 render from constants, never hard-coded text.
 
 ## New data source / fetcher change

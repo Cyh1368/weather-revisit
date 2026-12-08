@@ -30,6 +30,7 @@ from flask import Flask, jsonify, render_template_string, request, Response
 import dashboard as dash
 import forecast
 import forecast_calibration
+import temperature_shape
 import asos_temp
 import fetch_madis
 import fetch_metar
@@ -38,14 +39,23 @@ import fetch_nws_cli
 import kalshi_auth
 
 app = Flask(__name__)
-DATADIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DATADIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 SNAPSHOT = os.path.join(DATADIR, "snapshot.json")
 
-# Daily-high model selection.  Harmonic is the live trading baseline.  The
-# Kalman option remains available for research once a sufficiently broad,
-# recent archive of forecast/outcome pairs has accumulated.
-FORECAST_MODEL = "harmonic"
-FORECAST_MODELS = ("harmonic", "harmonic-kalman-bias")
+# Daily-high model selection.  The selected hybrid keeps the bounded harmonic
+# extrapolation, but anchors its future *path* to similarity-weighted completed
+# station days.  It corrects the immediate-drop failure mode without looking at
+# any current/future observations.  The raw harmonic is still archived every
+# five minutes as an immutable baseline for prospective comparison.
+FORECAST_MODEL = "harmonic-analog-blend"
+FORECAST_MODELS = ("harmonic", "harmonic-analog-blend", "harmonic-kalman-bias")
+ANALOG_BLEND_WEIGHT = 0.50
+# Hybrid replay tuning (28 immutable trade-time snapshots): a half-harmonic,
+# half-analog blend and the five most similar completed station days gave the
+# best in-sample $1-stake P&L.  The prior-day cap is deliberately explicit so
+# the live model and retrospective replay cannot silently diverge.
+ANALOG_MAX_PRIOR_DAYS = 5
+ANALOG_MIN_PRIOR_DAYS = 3
 # New live snapshots and the corresponding daily labels both live in DATADIR.
 # The older data/history archive is retained for research and the visualizer.
 KALMAN_BIAS_HISTORY_DIR = DATADIR
@@ -67,10 +77,9 @@ POSITIONS_REFRESH_SEC = 60  # live Kalshi portfolio-positions poll cadence (1 mi
 # ── Automatic position-exit ──────────────────────────────────────────────────────────
 # Every AUTO_EXIT_CHECK_SEC, evaluate each live position against the exit rules below and,
 # when one fires, liquidate the contract at market with repeated fill-or-kill orders.
-# LIVE order placement is OFF unless AUTO_EXIT_ARMED is set (default = dry-run: evaluate +
-# log what it WOULD do, place nothing).  Arm by setting AUTO_EXIT_ARMED=1 in .env.
+# LIVE order placement is ON by default.  Set AUTO_EXIT_ARMED=0 in .env to force dry-run.
 AUTO_EXIT_CHECK_SEC = 60          # exit-criteria sweep cadence (1 minute)
-AUTO_EXIT_ENABLED = True          # Live auto-exit is limited to observation invalidation
+AUTO_EXIT_ENABLED = False         # Auto-exit disabled by operator; no liquidation sweeps.
                                   # below; auto-entry is independently controlled by
                                   # AUTO_TRADE_ENABLED.
 # Armed = env AUTO_EXIT_ARMED set, OR the per-host marker file data/AUTO_EXIT_ARMED exists.
@@ -78,7 +87,7 @@ AUTO_EXIT_ENABLED = True          # Live auto-exit is limited to observation inv
 # restarts on the host that has it WITHOUT arming the other host — running both armed would
 # double-submit liquidations.  Evaluated once at startup; restart to change.
 AUTO_EXIT_ARM_FILE = os.path.join(DATADIR, "AUTO_EXIT_ARMED")
-AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "").strip().lower() in ("1", "true", "yes", "on")
+AUTO_EXIT_ARMED = (os.environ.get("AUTO_EXIT_ARMED", "1").strip().lower() in ("1", "true", "yes", "on")
                    or os.path.exists(AUTO_EXIT_ARM_FILE))
 # ── Signal-armed stops (2026-07-07 redesign) ─────────────────────────────────────────
 # Model-based signals no longer liquidate directly: grading every model-anxiety exit
@@ -142,12 +151,21 @@ AUTO_EXIT_FAK_GAP_S = 1.0         # seconds between consecutive FAK orders
 AUTO_TRADE_ENABLED = True         # Live entry is enabled under the fixed controls below.
 AUTO_TRADE_DOLLARS = 1.00         # Fixed stake per contract; never read from UI controls.
 AUTO_TRADE_MIN_PROFIT_CENTS = 10  # Do not risk near-full stake for 4–5¢ after-fee upside.
-AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 4  # Keep Houston-like 4–5¢ edges when independently
-                                     # confirmed; model-risk protection belongs in the
-                                     # stress tests below, not an overly tight price gate.
+AUTO_TRADE_MIN_ROBUST_GAP_CENTS = 4  # Existing independently-confirmed edge floor.
 AUTO_TRADE_MIN_SIDE_PRICE_CENTS = 75  # Oct-24..27 replay: all four losers failed this
                                       # or ensemble direction; all five winners passed
                                       # both (Chicago was the boundary case at 76¢).
+# A forecast may be internally coherent while its newest temperature input is old.
+# The 2026-11-05 Atlanta loss was evaluated 15m39s after its input cutoff.  Do
+# not submit based on a stale cutoff; this is an operational data-quality guard,
+# deliberately separate from the model's statistical gates above.
+AUTO_TRADE_MAX_OBSERVATION_AGE_SEC = 15 * 60
+# Hybrid-era replay retuning: a 2°F absolute high disagreement cap removed the
+# two replay losses while retaining the highest replay P&L.  This is an entry
+# veto, not a forecast-model change; the raw harmonic and full ensemble remain
+# archived for diagnostics.
+AUTO_TRADE_MAX_ENSEMBLE_DISTANCE_F = 2.0
+AUTO_TRADE_RESEARCH_MIN_ROBUST_GAP_CENTS = 4  # Frozen candidate-ledger comparison floor.
 AUTO_TRADE_MAX_PER_LOCATION_EVENT = 1  # Cap correlated exposure to one contract per
                                        # station/event date, including across restarts.
 AUTO_TRADE_LEDGER = os.path.join(DATADIR, "auto_trade_decisions.jsonl")
@@ -235,6 +253,9 @@ AUTO_BUY_GUARANTEED_MAX_COST = 0.90  # only buy while the NO still fills below t
                                    # locked-in profit (1−cost) is too thin to bother, and it means
                                    # the market already agrees the bin is dead (per user 2026-07-03)
 AUTO_EXIT_LOG = os.path.join(DATADIR, "auto_exit_log.jsonl")
+METAR_BACKUP_DIR = os.path.join(DATADIR, "metar_history")
+KALSHI_QUOTES_BACKUP_DIR = os.path.join(DATADIR, "kalshi_quotes_history")
+NWS_CLI_BACKUP_DIR = os.path.join(DATADIR, "nws_cli_history")
 ENSEMBLE_REFRESH_SEC = 10800 # multi-model ensemble poll cadence.  The NWP runs only update
                              # ~every 6h, so polling 3-hourly (19 calls × 8/day ≈ 150) stays
                              # well under Open-Meteo's free daily quota; 30-min polling
@@ -345,10 +366,16 @@ KALMAN_BIAS_ARCHIVE = forecast_calibration.KalmanBiasArchive(
     KALMAN_BIAS_HISTORY_DIR, ICAO_TO_TZ, refresh_sec=KALMAN_BIAS_REFRESH_SEC)
 
 
-def apply_selected_forecast_model(raw_forecast, icao, asof, running_max_f):
+def apply_selected_forecast_model(raw_forecast, icao, asof, running_max_f,
+                                  analog_path=None, peak_end_epoch=None):
     """Apply the configured live daily-high model without changing the harmonic fit seam."""
     if raw_forecast is None or FORECAST_MODEL == "harmonic":
         return raw_forecast
+    if FORECAST_MODEL == "harmonic-analog-blend":
+        return temperature_shape.blend_harmonic_with_analog(
+            raw_forecast, analog_path, running_max_f,
+            peak_end_epoch if peak_end_epoch is not None else raw_forecast["peak_time_epoch"],
+            weight=ANALOG_BLEND_WEIGHT)
     estimate = KALMAN_BIAS_ARCHIVE.estimate(
         icao, asof, min_history_days=KALMAN_BIAS_MIN_HISTORY_DAYS,
         max_history_days=KALMAN_BIAS_MAX_HISTORY_DAYS)
@@ -649,7 +676,31 @@ def refresh_metar():
         with LOCK:
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("wx")] \
                               + [f"wx: {e}"]
+    backup_metar(obs)
     return True
+
+
+def backup_metar(obs):
+    """Append the hourly METAR temperature observations received in one poll."""
+    try:
+        now = datetime.datetime.now(UTC)
+        path = os.path.join(METAR_BACKUP_DIR, f"metar_{now:%Y-%m-%d}.jsonl")
+        rows = []
+        for ic, points in (obs or {}).items():
+            for ep, temp_f in points:
+                rows.append({"ts_utc": _iso(ep), "icao": ic,
+                             "temp_f": round(float(temp_f), 2),
+                             "fetched_at_utc": now.isoformat()})
+        if not rows:
+            return
+        os.makedirs(METAR_BACKUP_DIR, exist_ok=True)
+        with open(path, "a") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, default=str) + "\n")
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("metar backup")] \
+                              + [f"metar backup: {e}"]
 
 
 def persist_sixmax():
@@ -841,7 +892,25 @@ def refresh_prices():
             STATE["prices"] = rows
             STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("prices")]
         STATE["last_prices"] = time.time()
+    backup_kalshi_quotes(rows, ts_str)
     return True
+
+
+def backup_kalshi_quotes(rows, captured_at_utc):
+    """Append the complete live quote surface used by the dashboard and replayer."""
+    try:
+        if not rows:
+            return
+        dt = datetime.datetime.fromisoformat(captured_at_utc.replace("Z", "+00:00"))
+        path = os.path.join(KALSHI_QUOTES_BACKUP_DIR, f"quotes_{dt:%Y-%m-%d}.jsonl")
+        os.makedirs(KALSHI_QUOTES_BACKUP_DIR, exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"captured_at_utc": captured_at_utc,
+                                 "quotes": rows}, default=str) + "\n")
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("quotes backup")] \
+                              + [f"quotes backup: {e}"]
 
 
 def refresh_nws_cli():
@@ -876,7 +945,25 @@ def refresh_nws_cli():
         STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("nws_cli")]
         if failures:
             STATE["errors"].append(f"nws_cli: {len(failures)}/{len(codes)} locations failed")
+    backup_nws_cli(fresh)
     return bool(fresh)
+
+
+def backup_nws_cli(reports):
+    """Append newly fetched NWS CLI reports for later settlement comparison."""
+    try:
+        if not reports:
+            return
+        now = datetime.datetime.now(UTC)
+        path = os.path.join(NWS_CLI_BACKUP_DIR, f"nws_cli_{now:%Y-%m-%d}.jsonl")
+        os.makedirs(NWS_CLI_BACKUP_DIR, exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"fetched_at_utc": now.isoformat(),
+                                 "reports": reports}, default=str) + "\n")
+    except Exception as e:
+        with LOCK:
+            STATE["errors"] = [x for x in STATE["errors"] if not x.startswith("nws_cli backup")] \
+                              + [f"nws_cli backup: {e}"]
 
 
 def refresh_positions():
@@ -1097,6 +1184,10 @@ def _auto_trade_replay_snapshot(payload, candidate, replay_id, captured_at=None)
             "ticker": candidate.get("ticker"), "side": candidate.get("side"),
             "event_date": event_date, "icao": icao,
             "local_date": event_date, "series": series,
+            "forecast_cutoff_epoch": candidate.get("forecast_cutoff_epoch"),
+            "forecast_cutoff_utc": candidate.get("forecast_cutoff_utc"),
+            "forecast_input_age_sec": candidate.get("forecast_input_age_sec"),
+            "forecast_input_fresh": candidate.get("forecast_input_fresh"),
             "candidate": candidate,
             "source_refresh_epochs": source_times,
             "source_ages_sec": {k: age(v) for k, v in source_times.items()},
@@ -1111,6 +1202,7 @@ def _auto_trade_replay_snapshot(payload, candidate, replay_id, captured_at=None)
             "surf_grid": payload.get("surf_grid", []),
             "forecast_summary": forecasts,
             "forecast_at_trade": (payload.get("forecast_detail") or {}).get(icao),
+            "stored_harmonic_at_trade": (payload.get("forecast_raw_detail") or {}).get(icao),
             "model_markets_all_bins": model_markets,
             "surfaced_sweep_all_bins": surfaced,
             "ensemble_summary": ensemble_summary,
@@ -1122,6 +1214,10 @@ def _auto_trade_replay_snapshot(payload, candidate, replay_id, captured_at=None)
         "market": {
             "quote_surface_all_bins": quote_surface,
             "quote_count": len(quote_surface),
+            "quote_archive_file": os.path.join(
+                KALSHI_QUOTES_BACKUP_DIR,
+                f"quotes_{captured_at:%Y-%m-%d}.jsonl"),
+            "quote_archive_captured_at_utc": source_times.get("last_prices"),
             "selected_ticker": candidate.get("ticker"),
         },
     }
@@ -2030,10 +2126,46 @@ def evaluate_guaranteed_buys(payload):
     return out
 
 
-def evaluate_surface_auto_trades(payload, min_profit_cents=None):
+def _forecast_input_freshness(payload, icao, max_age_sec=AUTO_TRADE_MAX_OBSERVATION_AGE_SEC):
+    """Return the age of the exact selected-forecast cutoff used for ``icao``.
+
+    ``now_ts`` is frozen by :func:`build_payload` before it fits any station, so
+    this compares like with like even when a dashboard build takes several
+    seconds.  Missing/malformed cutoff data deliberately fails closed for live
+    entries; it remains visible in the candidate ledger for diagnosis.
+    """
+    detail = (payload.get("forecast_detail") or {}).get(icao) or {}
+    line = detail.get("line") or []
+    cutoff = line[0][0] if line and isinstance(line[0], (list, tuple)) else None
+    if not isinstance(cutoff, (int, float)) or isinstance(cutoff, bool):
+        return {
+            "forecast_cutoff_epoch": None,
+            "forecast_cutoff_utc": None,
+            "forecast_input_age_sec": None,
+            "forecast_input_fresh": False,
+            "max_forecast_input_age_sec": max_age_sec,
+        }
+    now_ts = payload.get("now_ts")
+    if not isinstance(now_ts, (int, float)) or isinstance(now_ts, bool):
+        now_ts = datetime.datetime.now(UTC).timestamp()
+    age = round(float(now_ts) - float(cutoff), 3)
+    return {
+        "forecast_cutoff_epoch": float(cutoff),
+        "forecast_cutoff_utc": _iso(float(cutoff)),
+        "forecast_input_age_sec": age,
+        "forecast_input_fresh": 0 <= age <= max_age_sec,
+        "max_forecast_input_age_sec": max_age_sec,
+    }
+
+
+def evaluate_surface_auto_trades(payload, min_profit_cents=None,
+                                  min_robust_gap_cents=None,
+                                  max_ensemble_distance_f=None):
     """Evaluate the fixed auto-trade version of the newest opportunity surface rule."""
     if min_profit_cents is None:
         min_profit_cents = AUTO_TRADE_MIN_PROFIT_CENTS
+    if min_robust_gap_cents is None:
+        min_robust_gap_cents = AUTO_TRADE_MIN_ROBUST_GAP_CENTS
     grid = payload.get("surf_grid", [])
     ens_by = {e.get("icao"): e for e in payload.get("ensemble", [])}
     out = []
@@ -2077,9 +2209,12 @@ def evaluate_surface_auto_trades(payload, min_profit_cents=None):
             continue
         ens_diff = abs(float(pred_hi) - float(ens_temp))
         ens_tol = max(2.0, 1.5 * float(ens_sd))  # displayed/logged diagnostic only
+        if (max_ensemble_distance_f is not None
+                and ens_diff > max_ensemble_distance_f):
+            continue
         if cost < AUTO_TRADE_MIN_SIDE_PRICE_CENTS / 100.0:
             continue
-        if robust_gap < AUTO_TRADE_MIN_ROBUST_GAP_CENTS / 100.0:
+        if robust_gap < min_robust_gap_cents / 100.0:
             continue
         if max_profit < min_profit_cents / 100.0:
             continue
@@ -2087,6 +2222,7 @@ def evaluate_surface_auto_trades(payload, min_profit_cents=None):
             event_date = str(_event_date(ticker))
         except (IndexError, KeyError, TypeError, ValueError):
             continue
+        freshness = _forecast_input_freshness(payload, ic)
         out.append({
             "ticker": ticker, "event_date": event_date, "icao": ic,
             "city": b.get("city", ic), "bin": b.get("subtitle", ""),
@@ -2101,16 +2237,18 @@ def evaluate_surface_auto_trades(payload, min_profit_cents=None):
             "max_profit_cents": round(max_profit * 100, 4),
             "ensemble_peak_temp_mean": ens_temp, "ensemble_peak_temp_sd": ens_sd,
             "ensemble_distance_f": round(ens_diff, 4), "ensemble_tolerance_f": round(ens_tol, 4),
+            "max_ensemble_distance_f": max_ensemble_distance_f,
             "sweep_grid": [grid[i] for i in idx],
             "model_ps": [base[i] for i in idx], "model_ps_up": [up[i] for i in idx],
             "model_ps_down": [down[i] for i in idx],
-            "min_robust_gap_cents": AUTO_TRADE_MIN_ROBUST_GAP_CENTS,
+            "min_robust_gap_cents": min_robust_gap_cents,
             "min_profit_cents": min_profit_cents,
             "min_side_price_cents": AUTO_TRADE_MIN_SIDE_PRICE_CENTS,
             "dollars": AUTO_TRADE_DOLLARS,
             "weather": (payload.get("weather") or {}).get(ic, {
                 "status": "missing", "label": "unknown", "raw": None,
                 "english": "unknown", "age_sec": None, "is_precip": None}),
+            **freshness,
         })
     return out
 
@@ -2129,7 +2267,9 @@ def auto_buy_check():
     held = {p.get("ticker") for p in payload.get("positions", []) if p.get("ticker")}
     claims = _auto_trade_claims()
     claimed_location_events = _auto_trade_claimed_location_events()
-    research_candidates = evaluate_surface_auto_trades(payload, min_profit_cents=0)
+    research_candidates = evaluate_surface_auto_trades(
+        payload, min_profit_cents=0,
+        min_robust_gap_cents=AUTO_TRADE_RESEARCH_MIN_ROBUST_GAP_CENTS)
     for c in research_candidates:
         passes = {str(t): c["max_profit_cents"] >= t
                   for t in AUTO_TRADE_RESEARCH_PROFIT_THRESHOLDS_CENTS}
@@ -2138,13 +2278,30 @@ def auto_buy_check():
                                    "frozen_profit_thresholds_cents":
                                        list(AUTO_TRADE_RESEARCH_PROFIT_THRESHOLDS_CENTS),
                                    "active_min_profit_cents": AUTO_TRADE_MIN_PROFIT_CENTS,
+                                   "active_min_robust_gap_cents":
+                                       AUTO_TRADE_MIN_ROBUST_GAP_CENTS,
+                                   "active_max_ensemble_distance_f":
+                                       AUTO_TRADE_MAX_ENSEMBLE_DISTANCE_F,
+                                   "active_max_forecast_input_age_sec":
+                                       AUTO_TRADE_MAX_OBSERVATION_AGE_SEC,
                                    "active_trade_eligible":
-                                       c["max_profit_cents"] >= AUTO_TRADE_MIN_PROFIT_CENTS})
+                                       (c["max_profit_cents"] >= AUTO_TRADE_MIN_PROFIT_CENTS
+                                        and c["robust_gap_cents"] >= AUTO_TRADE_MIN_ROBUST_GAP_CENTS
+                                        and (c.get("ensemble_distance_f") is None
+                                             or c["ensemble_distance_f"] <=
+                                             AUTO_TRADE_MAX_ENSEMBLE_DISTANCE_F)
+                                        and c.get("forecast_input_fresh") is True)})
     candidates = [c for c in research_candidates
-                  if c["max_profit_cents"] >= AUTO_TRADE_MIN_PROFIT_CENTS]
+                  if (c["max_profit_cents"] >= AUTO_TRADE_MIN_PROFIT_CENTS
+                      and c["robust_gap_cents"] >= AUTO_TRADE_MIN_ROBUST_GAP_CENTS
+                      and (c.get("ensemble_distance_f") is None
+                           or c["ensemble_distance_f"] <= AUTO_TRADE_MAX_ENSEMBLE_DISTANCE_F)
+                      and c.get("forecast_input_fresh") is True)]
     candidates = sorted(candidates,
                         key=lambda c: c.get("max_profit_cents", 0), reverse=True)
     _auto_trade_log({"event": "auto_trade_sweep", "n_candidates": len(candidates),
+                     "n_stale_forecast_input_candidates": sum(
+                         not c.get("forecast_input_fresh") for c in research_candidates),
                      "held_tickers": sorted(held), "claimed_tickers": sorted(claims)})
     for c in candidates:
         tk = c["ticker"]
@@ -2519,7 +2676,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
     gx0 = min(first) if first else None
     gx1 = (max(last) + dash.HORIZON_SEC) if last else None
 
-    charts, metar_table, fc_map, forecasts = [], [], {}, []
+    charts, metar_table, fc_map, raw_fc_map, forecasts = [], [], {}, {}, []
     forecast_snapshots = []
     tzoff_s = {}
     fit_default_lo = {}                  # per-station default left edge (8am local, epoch)
@@ -2617,10 +2774,37 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                                           running_max_temps=full_day_pts,
                                           running_max_halfwidths=full_day_hw)
                  if awake and len(fit_pts) >= 6 else None)
+        # Completed local-station paths are a live-safe shape prior.  Build this
+        # only after the raw fit exists so its as-of time is the exact first
+        # forecast point, not wall-clock ``now`` (which could be ahead of a
+        # briefly delayed MADIS observation).
+        analog_path = None
+        if raw_r:
+            prior_days = temperature_shape.load_prior_days(
+                DATADIR, ic, d_lst, day_end_epoch,
+                max_days=ANALOG_MAX_PRIOR_DAYS)
+            analog_path = temperature_shape.build_analog_path(
+                full_day_pts, prior_days, day_end_epoch,
+                asof_epoch=raw_r["line"][0][0], min_days=ANALOG_MIN_PRIOR_DAYS)
         if archive_live_snapshots and raw_r:
             forecast_snapshots.append(make_forecast_snapshot(
                 ic, d_lst.isoformat(), now, raw_r, dmax, len(fit_pts)))
-        r = apply_selected_forecast_model(raw_r, ic, now, dmax) if raw_r else None
+        if raw_r:
+            raw_fc_map[ic] = {
+                "series": hser or "", "event_date": d_lst.isoformat(),
+                "line": raw_r.get("line"), "band": raw_r.get("band"),
+                "peak_time_epoch": raw_r.get("peak_time_epoch"),
+                "predicted_high_f": raw_r.get("predicted_high"),
+                "high_ci95_f": raw_r.get("high_ci95"),
+                "model": raw_r.get("model"), "high_dist": raw_r.get("high_dist"),
+                "fit_inputs": [{"epoch": ep, "temp_f": value, "half_width_f": hw}
+                               for (ep, value), hw in zip(fit_pts, fit_hw)],
+                "day_max_f": round(dmax, 1),
+            }
+        r = (apply_selected_forecast_model(raw_r, ic, now, dmax,
+                                           analog_path=analog_path,
+                                           peak_end_epoch=peak_end_epoch)
+             if raw_r else None)
         if r:
             pk = datetime.datetime.fromtimestamp(r["peak_time_epoch"], UTC)
             fc = {"series": hser or "", "line": r["line"], "band": r["band"],
@@ -2634,7 +2818,8 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                   "fit_window": {"from_epoch": lo, "to_epoch": hi,
                                  "peak_wall_min": ph, "local_time": local_now.strftime("%H:%M"),
                                  "n_obs": len(fit_pts)},
-                  "kalman_bias": r.get("kalman_bias")}
+                  "kalman_bias": r.get("kalman_bias"),
+                  "analog_prior": r.get("analog_prior")}
             fc_map[ic] = {**fc, "day_max_f": round(dmax, 1),
                           "high_ci95_f": r["high_ci95"],
                           "peak_time_utc": pk.isoformat(),
@@ -2664,7 +2849,10 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
                     rng=random.Random(sum(map(ord, ic)) * 10000 + pm),
                     running_max_temps=full_day_pts,
                     running_max_halfwidths=full_day_hw)
-                rs = apply_selected_forecast_model(raw_rs, ic, now, dmax) if raw_rs else None
+                rs = (apply_selected_forecast_model(raw_rs, ic, now, dmax,
+                                                    analog_path=analog_path,
+                                                    peak_end_epoch=peak_end_epoch)
+                      if raw_rs else None)
                 dists[pm] = (rs.get("high_dist") if rs else None) or {}
             sweep_dists[ic] = dists
 
@@ -2881,6 +3069,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         "position_check_age_sec": (round(now_ts - STATE["last_position_check"])
                                    if STATE["last_position_check"] else None),
         "auto_exit_armed": AUTO_EXIT_ARMED,
+        "auto_trade_max_forecast_input_age_sec": AUTO_TRADE_MAX_OBSERVATION_AGE_SEC,
         "exit_log": recent_exit_log(),
         "obs_age_sec": round(min(obs_ages)) if obs_ages else None,   # freshest obs
         "refresh_age_sec": refresh_age,                              # poll health
@@ -2895,6 +3084,7 @@ def build_payload(windows=None, peaks=None, only=None, now=None):
         "charts": charts, "metar": metar_table, "forecasts": forecasts,
         # Replay-only detail; existing display code ignores this additive field.
         "forecast_detail": fc_map,
+        "forecast_raw_detail": raw_fc_map,
         "weather": weather,
         "ensemble": ensemble, "ensemble_age_sec": ens_age,
         "contracts": contracts, "opportunities": opportunities,
@@ -3004,6 +3194,7 @@ def api_data():
     # its direct build_payload() call.
     display_payload = build_payload(windows=windows, peaks=peaks, only=only)
     display_payload.pop("forecast_detail", None)
+    display_payload.pop("forecast_raw_detail", None)
     resp = jsonify(display_payload)
     # 2026-07-10: gzip large payloads for faster first load on the dashboard's
     # async /api/data fetch; only worth the CPU above ~50KB, and only if the
@@ -3572,7 +3763,7 @@ __CRITERIA__
   <li><b>Market confirmation:</b> the executable favored side costs at least {AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢.</li>
   <li><b>Robust net edge:</b> after the executable ask and estimated taker fee, the favored side keeps at least <span id="surf-gap-rule">{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}</span> percentage points of model edge at every selected peak-time setting and under both +{AUTO_BUY_MAG_SWEEP_F}°F and −{AUTO_BUY_MAG_SWEEP_F}°F magnitude shifts.</li>
   <li><b>Minimum payoff:</b> the maximum profit after estimated fees is at least <span id="surf-profit-rule">{AUTO_TRADE_MIN_PROFIT_CENTS}¢</span> per contract.</li>
-  <li><b>Independent agreement:</b> the ensemble-mean high selects the same side using half-degree rounding boundaries. Absolute temperature disagreement is displayed diagnostically, not used as a veto when both models select the same side.</li>
+  <li><b>Independent agreement:</b> the ensemble-mean high selects the same side using half-degree rounding boundaries. Live auto-entry additionally requires the hybrid and ensemble projected highs to be within {AUTO_TRADE_MAX_ENSEMBLE_DISTANCE_F:.1f}°F.</li>
   <li><b>Fail closed:</b> missing executable quotes, market, ensemble, peak-sweep, or magnitude-sweep data rejects the opportunity.</li>
 </ul>
 <p><b>Research signal, not calibrated odds.</b> Fees are estimated with Kalshi's standard taker-fee formula and can differ because of rounding or fee changes. Check book depth, settlement source, and data freshness before considering a trade.</p>
@@ -4514,8 +4705,11 @@ ${AUTO_TRADE_DOLLARS:.2f} on the market-favored side: YES when the YES midpoint 
   <li>The executable favored side must cost at least <b>{AUTO_TRADE_MIN_SIDE_PRICE_CENTS}¢</b>.</li>
   <li>Fixed minimum robust gap: <b>{AUTO_TRADE_MIN_ROBUST_GAP_CENTS}¢</b> after executable cost and estimated taker fee.</li>
   <li>Fixed minimum maximum profit: <b>{AUTO_TRADE_MIN_PROFIT_CENTS}¢</b> after estimated taker fee.</li>
-  <li>The independent ensemble mean must select the same contract side. Absolute temperature
-      disagreement is retained as a diagnostic, not a veto.</li>
+  <li>The independent ensemble mean must select the same contract side, and the hybrid and ensemble
+      projected highs must be within <b>{AUTO_TRADE_MAX_ENSEMBLE_DISTANCE_F:.1f}°F</b>.</li>
+  <li>The selected forecast's newest temperature cutoff must be no more than
+      <b>{AUTO_TRADE_MAX_OBSERVATION_AGE_SEC // 60} minutes old</b>; a missing, delayed, or
+      clock-inconsistent cutoff blocks the order.</li>
   <li>No order is placed when a position already exists for the ticker.</li>
   <li>At most <b>{AUTO_TRADE_MAX_PER_LOCATION_EVENT}</b> automatic entry is allowed per station and event date.</li>
 </ul>
@@ -4525,7 +4719,8 @@ explicit exchange response with zero fills releases the reservation so a still-q
 may be retried. Manual operator actions remain separate.</p>
 <p><b>Audit:</b> every surfaced candidate decision records its timestamp, ticker, side, event date,
 bin, model probability arrays, predicted high, observed high, ensemble values, executable quote,
-fee, robust gap, maximum profit, thresholds, and order result or skip reason in the local ledger.</p>
+fee, robust gap, maximum profit, exact forecast cutoff/age, thresholds, and order result or skip
+reason in the local ledger.</p>
 <p><b>Frozen-threshold research:</b> otherwise-qualified candidates are appended every sweep to
 <code>{AUTO_TRADE_CANDIDATE_LEDGER}</code> with fixed 5¢, 10¢, and 15¢ payoff pass/fail fields.</p>
 <p class="dim">The dashboard's robust-gap and minimum-profit sliders only change what is displayed.

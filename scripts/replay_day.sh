@@ -8,7 +8,7 @@
 #   scripts/replay_day.sh 2026-06-29 --no-serve  # stage only
 #
 # Source files come from data/history/ (the Lightsail archive). If the day is
-# missing there, run ./fetch_data.sh --weather first.
+# missing there, run ./scripts/fetch_data.sh --weather first.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -30,7 +30,7 @@ for f in prices temp5min metar sixmax forecasts; do
   else
     case "$f" in
       prices|temp5min)
-        echo "MISSING (required): $src — run ./fetch_data.sh --weather and retry"
+        echo "MISSING (required): $src — run ./scripts/fetch_data.sh --weather and retry"
         missing_required=1 ;;
       *) echo "missing (optional): $src — replay proceeds without it" ;;
     esac
@@ -59,8 +59,8 @@ for sub in ensemble_history wx_history; do
 done
 
 if [[ "${2:-}" == "--no-serve" ]]; then
-  echo "Staged. Serve with: REPLAY_DATE=$DATE python3 replayer.py   (-> http://localhost:8100)"
+  echo "Staged. Serve with: REPLAY_DATE=$DATE python3 scripts/replayer.py   (-> http://localhost:8100)"
 else
   echo "Starting replayer for $DATE at http://localhost:8100 (Ctrl-C to stop)"
-  REPLAY_DATE="$DATE" exec python3 replayer.py
+  REPLAY_DATE="$DATE" exec python3 scripts/replayer.py
 fi

@@ -46,7 +46,7 @@ Line numbers drift; the names don't — `grep -n` for them.
 1. Edit the constant(s) / rule code per the map above.
 2. `bash scripts/check.sh` — must pass (the byte-compile step catches syntax
    errors deep in this 3.6k-line file that a partial read misses).
-3. Start the dashboard locally, `python3 live_dashboard.py --port 8099`, open
+3. Start the dashboard locally, `python3 scripts/live_dashboard.py --port 8099`, open
    http://localhost:8099 and expand "Auto-trade criteria" under Current
    positions — confirm the panel shows the new values/wording. (Ctrl-C after.)
 4. Optional but strong: replay a relevant past day (skill `replay-day`) and

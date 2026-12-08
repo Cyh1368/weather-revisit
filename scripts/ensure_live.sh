@@ -11,12 +11,13 @@
 # pgrep -f works correctly from cron (the watchdog's own argv does not contain
 # the target patterns).  Install with:  crontab ensure_live.cron
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR" || exit 1
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+cd "$REPO_DIR" || exit 1
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-PYTHON="$SCRIPT_DIR/.venv/bin/python"
+PYTHON="$REPO_DIR/.venv/bin/python"
 [[ -x "$PYTHON" ]] || PYTHON="$(command -v python3)"
-LOG_DIR="$SCRIPT_DIR/logs"
+LOG_DIR="$REPO_DIR/logs"
 mkdir -p "$LOG_DIR"
 
 SYNC_PID_FILE="$LOG_DIR/sync_live.pid"

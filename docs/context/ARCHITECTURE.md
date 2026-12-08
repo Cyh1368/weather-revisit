@@ -48,5 +48,5 @@ kalshi_auth.py            signed Kalshi API client (creds in .env)
 ## Runtime state (gitignored)
 
 `data/` — CSVs, snapshot.json, logs, ARMED marker. `data/history/` = archive synced
-from Lightsail (`./fetch_data.sh --weather`); `data/replay/` = replayer input.
+from Lightsail (`./scripts/fetch_data.sh --weather`); `data/replay/` = replayer input.
 Root `*.out` files are process logs; `*:Zone.Identifier` is Windows noise.

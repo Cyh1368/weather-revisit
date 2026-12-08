@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Today's pre-lock trade scan — shows both open event dates."""
-import sys, datetime, collections, requests
-sys.path.insert(0, '/home/chengyou1368/weather-revisit')
+import datetime, collections, requests
 from kalshi_auth import Kalshi
 from zoneinfo import ZoneInfo
 

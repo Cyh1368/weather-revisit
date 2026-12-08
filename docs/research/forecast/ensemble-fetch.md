@@ -46,7 +46,7 @@ fetch sequentially, so the API spaces the calls out. This is why:
 ### 1. From the command line (smoke test)
 
 ```bash
-python3 fetch_ensemble.py
+python3 scripts/fetch_ensemble.py
 ```
 
 Prints, per station: member count, peak temp (mean ± σ), peak clock time (± σ).

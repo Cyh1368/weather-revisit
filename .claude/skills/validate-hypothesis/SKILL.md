@@ -23,7 +23,7 @@ gate on M would have improved P&L") — that's what Step 4 tests.
 ## Step 2 — Map the claim to data sources
 
 Available historical data (all under `data/history/`, synced via
-`./fetch_data.sh --weather`; check file dates cover the period first):
+`./scripts/fetch_data.sh --weather`; check file dates cover the period first):
 
 | file | contents | gotchas |
 |---|---|---|

@@ -15,7 +15,7 @@ dashboard, only the clock rolled back.
 1. Get the day's data locally (skip if `data/history/prices_<DATE>.csv` exists):
 
    ```bash
-   ./fetch_data.sh --weather
+   ./scripts/fetch_data.sh --weather
    ```
 
    Expect an rsync transfer and a final list of archive days including your

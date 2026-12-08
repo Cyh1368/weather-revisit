@@ -27,7 +27,7 @@ def load_api_key():
     key = os.environ.get("SYNOPTIC_API_KEY")
     if key:
         return key.strip()
-    env = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    env = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
     try:
         with open(env) as f:
             for line in f:

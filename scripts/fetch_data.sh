@@ -7,15 +7,15 @@
 # rather than overwrite.
 #
 # Usage:
-#   ./fetch_data.sh            # sync everything (all daily CSVs + snapshot)
-#   ./fetch_data.sh --weather  # Kalshi weather only (skip the huge poly_* files)
+#   ./scripts/fetch_data.sh            # sync everything (all daily CSVs + snapshot)
+#   ./scripts/fetch_data.sh --weather  # Kalshi weather only (skip the huge poly_* files)
 #
 # Archive location (the "same location" every fetch writes to):
 #   <repo>/data/history/
 #
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARCHIVE="$REPO_DIR/data/history"
 
 # ── Lightsail connection (see the lightsail-ssh skill) ───────────────────────

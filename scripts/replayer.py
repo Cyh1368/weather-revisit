@@ -33,7 +33,7 @@ import live_dashboard as L          # reuse the real dashboard's compute + front
 import asos_temp                    # noqa: F401
 
 UTC = timezone.utc
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATADIR = os.path.join(HERE, "data", "replay")
 PORT = 8100
 

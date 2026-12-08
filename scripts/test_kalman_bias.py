@@ -76,8 +76,18 @@ class KalmanBiasTests(unittest.TestCase):
             adjusted = live.apply_selected_forecast_model(raw, "KAUS", asof, 70.0)
         self.assertEqual(adjusted["predicted_high"], 75.0)
 
-    def test_live_default_is_harmonic_and_forecasts_archive_asynchronously_compatible_rows(self):
-        self.assertEqual(live.FORECAST_MODEL, "harmonic")
+    def test_dashboard_analog_model_uses_the_explicit_escape_hatch_without_prior(self):
+        raw = {"predicted_high": 74.0, "high_ci95": 1.0, "peak_time_epoch": 200.0,
+               "model": "harmonic-2a", "line": [[100.0, 70.0], [200.0, 74.0]],
+               "band": [], "high_dist": {74: 1.0}}
+        asof = dt.datetime(2026, 7, 6, 18, tzinfo=dt.timezone.utc)
+        with mock.patch.object(live, "FORECAST_MODEL", "harmonic-analog-blend"):
+            # The live model is unable to invent an analog before it has three
+            # complete prior days, so it must retain the raw harmonic result.
+            self.assertIs(live.apply_selected_forecast_model(raw, "KAUS", asof, 70.0), raw)
+
+    def test_live_default_is_analog_hybrid_and_archives_raw_compatible_rows(self):
+        self.assertEqual(live.FORECAST_MODEL, "harmonic-analog-blend")
         raw = {"predicted_high": 74.0, "high_ci95": 1.0, "peak_time_epoch": 200.0,
                "model": "harmonic-2a", "high_dist": {74: 1.0}}
         asof = dt.datetime(2026, 11, 1, 18, 0, tzinfo=dt.timezone.utc)

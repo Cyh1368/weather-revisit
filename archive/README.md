@@ -9,7 +9,7 @@ Run historical backtests from the repository root with the project virtualenv
 and the repository root on the import path. For example:
 
 ```sh
-PYTHONPATH=. .venv/bin/python archive/backtests/backtest_lotto_live.py
+PYTHONPATH=scripts .venv/bin/python archive/backtests/backtest_lotto_live.py
 ```
 
 Historical inputs live under `data/` and research outputs live under `results/`.

@@ -137,7 +137,7 @@ def main():
     ap.add_argument("date", help="LST climate date YYYY-MM-DD")
     ap.add_argument("--icao", help="single station ICAO (default: all)")
     ap.add_argument("--datadir", default=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "data", "history"))
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "history"))
     args = ap.parse_args()
 
     icaos = [args.icao] if args.icao else sorted(ICAO_TO_IEM)

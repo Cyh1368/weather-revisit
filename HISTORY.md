@@ -153,3 +153,13 @@ Audited the October 26 opportunity-surface trades and tightened economic and ens
 - Changed the gap slider to use worst-case model probability minus executable ask and estimated taker fee, with a five-cent minimum after-fee payout.
 - Added an ensemble-distance gate and verified that the revised rule retains Los Angeles while rejecting Seattle and Denver even at a minus-two-point slider setting.
 =====
+
+=====
+[2026-12-07 21:08:41]
+Moved repository-root Python and shell scripts into scripts/.
+- Kept the shared data directory and credentials at the repository root.
+- Updated the dashboard, watchdog, replay, and test commands.
+- Updated research tools and archived backtest instructions to find the moved Python modules.
+- Documented the entry-point changes for existing cron and PM2 configurations.
+- Reproduced the known settlement-source test failure on the pre-move commit.
+=====

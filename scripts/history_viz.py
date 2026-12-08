@@ -3,7 +3,7 @@
 
 Run with::
 
-    .venv/bin/python history_viz.py --port 8101
+    .venv/bin/python scripts/history_viz.py --port 8101
 
 The implementation is kept in ``history-viz.py`` so existing tooling that already
 uses that filename continues to work.  This wrapper never imports live_dashboard.py.

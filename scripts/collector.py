@@ -20,7 +20,7 @@ from forecast import fit_and_predict
 from fetch_metar import parse_6h_max_c, classify_wx, wx_from_raw, dewp_f_from_raw
 
 # ── Config ────────────────────────────────────────────────────────────────────
-HERE   = os.path.dirname(os.path.abspath(__file__))
+HERE   = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATADIR = os.path.join(HERE, "data")
 os.makedirs(DATADIR, exist_ok=True)
 

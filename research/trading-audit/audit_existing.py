@@ -7,7 +7,7 @@ import csv, json, sys, datetime, statistics
 from pathlib import Path
 from collections import defaultdict, Counter
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT))
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from archive.backtests import backtest_lotto_live as b
 def main():
     H=ROOT/'data/history'

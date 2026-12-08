@@ -20,7 +20,7 @@ Each of these has caused a real incident.
 - **Open-Meteo quota**: `fetch_ensemble.py` cadence is tuned to stay under the free
   daily 429 quota. Don't shorten it (paid bypass: `OPEN_METEO_KEY`).
 - **Python versions**: local 3.14, Lightsail 3.12 — no 3.13+-only syntax.
-- **No pytest**: tests run as plain `python3 test_asos_temp.py`.
+- **No pytest**: tests run as plain `python3 scripts/test_asos_temp.py`.
 - **NYC is gone**: the NYC market was removed everywhere; live dashboard is
   MADIS-only (no Synoptic, no KNYC).
 - **A local-only change does not affect trading** — nothing is live until deployed

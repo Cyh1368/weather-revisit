@@ -4,7 +4,7 @@
 # small per-tick weather files every INTERVAL seconds (skips the huge poly_* and
 # full prices/signals logs — the dashboard reads snapshot.json + metar only).
 set -uo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 KEY=/home/chengyou1368/polymarket-bot/keys/LightsailDefaultKey-eu-west-1.pem
 HOST=ubuntu@52.208.3.202
 REMOTE=/home/ubuntu/weather-revisit/data/

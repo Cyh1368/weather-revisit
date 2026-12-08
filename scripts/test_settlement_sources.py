@@ -56,17 +56,18 @@ class SettlementSourceTests(unittest.TestCase):
 
     def test_cli_refresh_uses_rule_code_and_keeps_report_date(self):
         price = {"settlement_source": "The Weather Company", "climate_id": "CLIMDW"}
-        report = {"date": "2026-10-24", "high_f": 70, "coverage": "full_day"}
+        prior_day = (datetime.datetime.now(datetime.timezone.utc).date() - datetime.timedelta(days=1)).isoformat()
+        report = {"date": prior_day, "high_f": 70, "coverage": "full_day"}
         with live.LOCK:
             old_prices, old_cli = live.STATE["prices"], live.STATE["nws_cli"]
             old_timestamp, old_errors = live.STATE["last_nws_cli"], live.STATE["errors"]
             live.STATE["prices"], live.STATE["nws_cli"] = [price], {}
         try:
-            with mock.patch.object(live.fetch_nws_cli, "fetch_recent",
-                                   return_value={"2026-10-24": report}) as fetch:
+            with mock.patch.object(live, "backup_nws_cli"), mock.patch.object(live.fetch_nws_cli, "fetch_recent",
+                                   return_value={prior_day: report}) as fetch:
                 self.assertTrue(live.refresh_nws_cli())
             fetch.assert_called_once_with("CLIMDW", max_products=6)
-            self.assertEqual(live.STATE["nws_cli"]["CLIMDW"]["2026-10-24"]["high_f"], 70)
+            self.assertEqual(live.STATE["nws_cli"]["CLIMDW"][prior_day]["high_f"], 70)
         finally:
             with live.LOCK:
                 live.STATE["prices"], live.STATE["nws_cli"] = old_prices, old_cli
