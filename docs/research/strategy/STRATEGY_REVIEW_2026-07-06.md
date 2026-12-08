@@ -87,5 +87,5 @@ Same-period actual trading (manual + auto) made ≈ +$93.
 3. Fix `forecast.py` sigma collapse / `peak_reached` (already diagnosed) — it directly
    sets this strategy's entry quality.
 
-Reproduce: `python3 backtest_lowfreq.py` (needs `data/history/` synced and network for
+Reproduce: `python3 archive/backtests/backtest_lowfreq.py` (needs `data/history/` synced and network for
 the one-time settlement-results fetch, cached in `data/market_results_cache.json`).

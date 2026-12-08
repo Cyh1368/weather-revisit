@@ -33,8 +33,8 @@ from zoneinfo import ZoneInfo
 
 import asos_temp  # safe: no network I/O at import (per CLAUDE.md)
 
-HIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "history")
-CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "market_results_cache.json")
+HIST = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "history")
+CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "market_results_cache.json")
 ENS_DIR = os.path.join(HIST, "ensemble_history")
 
 # ── live ruleset constants (live_dashboard.py, 2026-07-10) ──────────────────

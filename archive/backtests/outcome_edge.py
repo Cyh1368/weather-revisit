@@ -14,7 +14,7 @@ This is purely data-driven, no weather model.
 """
 import sys, json, re, statistics, time
 from collections import defaultdict
-sys.path.insert(0, '/home/chengyou1368/weather-revisit')
+
 from kalshi_auth import Kalshi
 
 k = Kalshi()

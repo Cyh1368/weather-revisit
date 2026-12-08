@@ -20,7 +20,7 @@ NYC experiment have been grouped away from the root.
 | Date | Attempt | Outcome / durable lesson |
 | --- | --- | --- |
 | 2026-06-24 | Kalshi settlement-lag trader (`weather_trader.py`) | Found a deterministic lock edge after observations cross a boundary, but it was rare and usually corrected within a minute. Parked; source and findings are retained. |
-| 2026-06-24 | Polymarket weather settlement-lag implementation (`poly_*`) | Parallel implementation and collector were built. It is parked and documented in `docs/archive/`. |
+| 2026-06-24 | Polymarket weather settlement-lag implementation (`poly_*`) | Parallel implementation and collector were built. It is parked and documented in `archive/docs/`. |
 | 2026-06-24 | Survey of other Kalshi settlement-lag markets | No comparable scalable edge was found outside weather. |
 | 2026-06-25 | Cross-bucket Kalshi arbitrage (`arb_scanner.py`) | Mathematical arb exists in principle, but fees and non-atomic fills destroyed thin apparent profits. Parked. |
 | 2026-06-25–27 | Collector, dashboard, forecast fair-value prototype | Naive ensemble/forecast edges were rejected: station bias and realized observations beat the model. |
@@ -36,14 +36,15 @@ NYC experiment have been grouped away from the root.
 
 | Location | Status | Contents |
 | --- | --- | --- |
-| Root `*.py` | Maintained daily-high system plus retained legacy tools | `live_dashboard.py`, `collector.py`, `forecast.py`, fetchers, replay, auth, tests, and historical standalone scripts. See `docs/context/ARCHITECTURE.md`. |
+| Root `*.py` | Maintained daily-high system | `live_dashboard.py`, `collector.py`, `forecast.py`, fetchers, replay, auth, and tests. See `docs/context/ARCHITECTURE.md`. |
 | `scripts/` | Maintained | Check, replay, and deployment entry points. |
 | `docs/context/` | Maintained | Architecture, decisions, constraints, conventions, task recipes, durable memory. |
 | `docs/research/forecast/` | Historical evidence, still relevant | Quantization, forecast, Monte Carlo, ensemble, and peak-timing work. |
 | `docs/research/strategy/` | Historical evidence | Strategy reviews, trade review, settlement-lag and arbitrage documentation. |
 | `docs/research/intraday-weather/` | Research backlog | Longer model-design dossier. |
 | `research/hourly-nyc/` | Isolated experiment | Dry-run hourly NYC nowcast; no order placement. |
-| `docs/archive/` | Archive | Old instructions and parked Polymarket strategy material. |
+| `archive/` | Archive | Parked trading tools, backtests, and historical notes. |
+| `results/` | Research outputs | Backtest results, replay outputs, reports, and plots. |
 | `data/`, root `*.json*`, `*.out`, `logs/` | Runtime evidence, gitignored | Local/live snapshots, archives, logs, and state. Preserve unless a specifically scoped retention decision is made. |
 | `loop/` | Agent-process infrastructure | Harness code is tracked; its mutable memory and work orders are intentionally ignored. |
 

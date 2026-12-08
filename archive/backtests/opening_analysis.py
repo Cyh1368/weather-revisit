@@ -11,7 +11,7 @@ settled markets, we do three things:
      resolution outcomes vs what market prices implied.
 """
 import sys, json, datetime, statistics, re, time
-sys.path.insert(0, '/home/chengyou1368/weather-revisit')
+
 from kalshi_auth import Kalshi
 import requests
 
@@ -356,6 +356,6 @@ if all_edges:
         print(f"  {r['series']:20} {r['subtitle']:22} mid={r['mid']:.0f}c  fair={r['fair']}c  edge={r['edge']:+.0f}c")
 
 # Save
-with open("/home/chengyou1368/weather-revisit/opening_analysis_results.json", "w") as f:
+with open("results/opening_analysis_results.json", "w") as f:
     json.dump({"live_edges": all_edges, "settled": settled_analysis}, f, indent=2, default=str)
-print("\nResults saved to opening_analysis_results.json")
+print("\nResults saved to results/opening_analysis_results.json")

@@ -8,7 +8,7 @@ from pathlib import Path
 from collections import defaultdict, Counter
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
-import backtest_lotto_live as b
+from archive.backtests import backtest_lotto_live as b
 def main():
     H=ROOT/'data/history'
     results=json.loads((ROOT/'data/market_results_cache.json').read_text())
@@ -63,7 +63,9 @@ def main():
     daily=defaultdict(float)
     for p,tk in pnls: daily[tk.split('-')[1]]+=p
     out={'method':'Offline audit of historical artifacts, not live MC calibration or executable P&L.', 'inventory':inventory,'market_result_cache_count':len(results),'metadata_markets':len(metadata),'missing_result_markets':sum(t not in results for t in metadata),'ten_minute_join':dict(future)|{'max_future_seconds':max(age,default=0),'median_future_seconds':statistics.median(age) if age else None},'historical_interval_coverage_conservative':dict(coverage),'definite_interval_misses':errors,'existing_lotto_proxy':{'positions':len(pnls),'wins':sum(p>0 for p,t in pnls),'pnl':sum(p for p,t in pnls),'minus_top2':sum(p for p,t in pnls)-sum(sorted((p for p,t in pnls),reverse=True)[:2]),'daily':dict(daily),'positions_detail':[{'ticker':t,'pnl':p} for p,t in pnls]},'june29_cached_results':{t:v for t,v in results.items() if t in ['KXHIGHTMIN-26JUN29-T94','KXHIGHTLV-26JUN29-B93.5','KXHIGHTSFO-26JUN29-B74.5','KXHIGHTPHX-26JUN29-B102.5']}}
-    path=Path(__file__).with_name('audit_results.json');path.write_text(json.dumps(out,indent=2)+'\n')
+    path = ROOT / "results" / "trading-audit" / "audit_results.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps({k:v for k,v in out.items() if k not in ('inventory','definite_interval_misses','existing_lotto_proxy')},indent=2));print('proxy', {k:v for k,v in out['existing_lotto_proxy'].items() if k!='positions_detail'});print('Saved',path)
 
 

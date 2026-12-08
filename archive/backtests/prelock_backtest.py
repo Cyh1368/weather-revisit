@@ -19,7 +19,7 @@ Backtest: time-split 60/40 (chronological), buy NO when P > breakeven price.
 Anti-overfitting checks: calibration plot, ROI sensitivity to threshold.
 """
 import sys, json, datetime, time, statistics, collections
-sys.path.insert(0, '/home/chengyou1368/weather-revisit')
+
 from kalshi_auth import Kalshi
 import requests
 from zoneinfo import ZoneInfo

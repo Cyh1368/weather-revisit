@@ -58,3 +58,6 @@ monitor_claude_log.txt
 loop/memory/
 loop/work-order.json
 wt-*/
+
+# macOS Finder metadata
+.DS_Store

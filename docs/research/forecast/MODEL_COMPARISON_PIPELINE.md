@@ -7,7 +7,7 @@ Run it with:
 ```bash
 python3 research/model_comparison.py \
   --data-root data/history \
-  --output research/results/model_comparison.csv
+  --output results/replays/model_comparison.csv
 ```
 
 It creates fixed local-time forecast cases, applies an as-of cutoff to the 5-minute observations, selects the latest ensemble snapshot available by that cutoff, and evaluates the daily high using a walk-forward training window. The initial model set is:

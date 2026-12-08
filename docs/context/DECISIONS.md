@@ -26,7 +26,7 @@ Read this before proposing architectural or strategy changes.
   stop to replace exit rules 2/6/7/4; implement only when asked. Status: deferred.
 - 2026-07-07 — **Context reorg**: lean CLAUDE.md + `docs/context/` + skills;
   historical docs (`WEATHER.md`, `POLYMARKET_STRATEGY.md`,
-  `monitor_instructions.md`) moved to `docs/archive/`. Status: active.
+  `monitor_instructions.md`) moved to `archive/docs/`. Status: active.
 - 2026-07-07 — **Model-edge NO leg DELETED; lotto-tail YES leg is the live
   auto-buy** — corrected 11-day backtest (entries rebuilt from
   `forecasts_`/`prices_` history; the earlier `signals_` p_model sweep was
@@ -72,7 +72,7 @@ Read this before proposing architectural or strategy changes.
   enable flag is switched on. The YES order price ceiling also preserves the
   candidate's stated minimum gross edge at every fill. Status: active pending
   source reconciliation and prospective validation (see
-  `../../reports/Weather trading evidence review.md`).
+  `../../results/Weather trading evidence review.md`).
 
 - 2026-10-25 — **Show event-specific TWC provenance with a public NWS proxy** —
   Kalshi's market-list API carries `rules_primary` and a CLI climate code for

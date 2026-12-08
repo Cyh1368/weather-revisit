@@ -9,7 +9,7 @@ the maximum six-hour report, falling back to the maximum 5-minute observation.
 Example::
 
     python3 research/model_comparison.py --data-root data/history \
-        --output research/results/model_comparison.csv
+        --output results/replays/model_comparison.csv
 
 The output is case-level CSV, suitable for aggregating by model, station, lead
 time, and weather regime without rerunning the forecasts.
@@ -415,7 +415,7 @@ def write_csv(rows: list[dict], path: str | os.PathLike[str]) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data-root", default="data/history")
-    ap.add_argument("--output", default="research/results/model_comparison.csv")
+    ap.add_argument("--output", default="results/replays/model_comparison.csv")
     ap.add_argument("--hours", default="10,12,14", help="local forecast hours")
     ap.add_argument("--min-train-days", type=int, default=5)
     args = ap.parse_args(argv)

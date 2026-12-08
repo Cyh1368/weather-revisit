@@ -13,7 +13,7 @@ import random
 from pathlib import Path
 
 
-OUT = Path(__file__).parent
+OUT = Path(__file__).resolve().parents[2] / "results" / "theoretical-position-sizing"
 PLOTS = OUT / "plots"
 SEED = 20261029
 NSIM = 100_000

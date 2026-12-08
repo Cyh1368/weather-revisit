@@ -36,7 +36,7 @@ event's source code from Kalshi's rules, a direct link to that page, and NWS
 CLI/ASOS values labeled as proxies. The old automatic entry rules remain
 blocked. The strategy discussion below describes the pre-August research and
 must not be read as a current validated trading plan. See
-[`Weather Company settlement data`](reports/Weather%20Company%20settlement%20data.md).
+[`Weather Company settlement data`](results/Weather%20Company%20settlement%20data.md).
 
 Historically, the NWS Climatological Report (Daily) supplied the daily-high
 maximum, rounded to a whole °F and grouped
@@ -289,9 +289,9 @@ memory constraint) is documented in [`CLAUDE.md`](CLAUDE.md).
 ## Parked strategies
 
 Two earlier deterministic-edge strategies are kept runnable but inactive — the
-settlement-lag lock trader (`weather_trader.py`, buys bins that realized
+settlement-lag lock trader (`archive/legacy/weather_trader.py`, buys bins that realized
 observations have already decided; see
 [`SETTLEMENT_LAG_STRATEGY.md`](docs/research/strategy/SETTLEMENT_LAG_STRATEGY.md)) and the
-cross-bucket arbitrage scanner (`arb_scanner.py`; see
+cross-bucket arbitrage scanner (`archive/legacy/arb_scanner.py`; see
 [`ARB_SCANNER.md`](docs/research/strategy/ARB_SCANNER.md)). Everything `poly_*` (Polymarket) is
 likewise parked. Do not modify these unless explicitly asked.

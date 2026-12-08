@@ -6,7 +6,7 @@ For each weather series, fetch recent events/markets, get their earliest
 candlestick prices, and compare to fair value from open-meteo ensemble.
 """
 import sys, json, datetime, statistics, time
-sys.path.insert(0, '/home/chengyou1368/weather-revisit')
+
 from kalshi_auth import Kalshi
 import requests
 

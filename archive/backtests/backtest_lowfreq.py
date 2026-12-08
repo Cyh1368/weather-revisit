@@ -16,8 +16,8 @@ Usage: python3 backtest_lowfreq.py
 import csv, glob, json, math, os
 from collections import defaultdict
 
-HIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "history")
-CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "market_results_cache.json")
+HIST = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "history")
+CACHE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "market_results_cache.json")
 
 # Strategy constants (2026-07-06 sweep over Jun-26..Jul-06 tick history; see
 # docs/research/strategy/STRATEGY_REVIEW_2026-07-06.md for the full grid and the per-knob sensitivity)

@@ -6,7 +6,7 @@ import csv
 import random
 from pathlib import Path
 
-OUT = Path(__file__).parent
+OUT = Path(__file__).resolve().parents[2] / "results" / "theoretical-hyperparameter-sensitivity"
 SEED, CANDIDATES = 314159, 300_000
 LOWER_PRICES = [.50, .55, .60, .65, .70, .75, .80]
 MIN_GAPS = [.00, .02, .04, .06, .08, .10, .12]
