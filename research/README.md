@@ -1,5 +1,7 @@
 # Research code
 
+The [daily-high strategy validation](../results/Daily%20high%20strategy%20validation.md) covers the candidate and fill ledgers, later-period weather and price backtests, and commands for running the paper strategies.
+
 `hourly-nyc/` is a self-contained, dry-run experiment for Kalshi's hourly NYC
 temperature market. It is separate from the daily-high system and is not
 deployed. Its README describes the data sources, model, commands, and open

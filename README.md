@@ -295,3 +295,153 @@ observations have already decided; see
 cross-bucket arbitrage scanner (`archive/legacy/arb_scanner.py`; see
 [`ARB_SCANNER.md`](docs/research/strategy/ARB_SCANNER.md)). Everything `poly_*` (Polymarket) is
 likewise parked. Do not modify these unless explicitly asked.
+
+## Weekly walk-forward daily-high strategy
+
+The weekly model uses the 19:00 UTC Kalshi midpoint as its starting
+probability. A ridge-regularized logistic regression adjusts its log odds
+using the current midpoint, the change since 18:00 UTC, and the difference
+between the market and the station's empirical remaining-warming forecast.
+That forecast adds historical station-specific temperature rises to the
+current day's observed maximum through 17:00 UTC. The model updates both
+components every seven days using the trailing 29 calendar days, omitting the
+immediately preceding day and requiring finalized labels before the refit cutoff.
+
+The strategy selects the highest modeled edge per city-day when it clears the
+ask, rounded taker fee and 1¢ execution allowance by 3¢. Each order is for **one
+contract with a $1 maximum modeled cost including fees and allowance**.
+Before submission, it rechecks settlement rules, price and displayed depth,
+then sends a fill-or-kill limit order. Positions are held through settlement.
+
+| Schedule | Trades | October net | Nov 1–Dec 6 net | Combined net |
+|---|---:|---:|---:|---:|
+| Frozen September | 84 | +$1.16 | −$1.79 | −$0.63 |
+| Weekly, trailing 29 days | 52 | −$0.41 | +$1.40 | +$0.99 |
+| Every 28 days, trailing 29 days | 69 | +$1.16 | −$1.68 | −$0.52 |
+| Weekly, expanding | 57 | +$0.26 | +$0.99 | +$1.25 |
+
+The selected weekly rolling schedule improved modeled P&L by $1.62, with a
+paired 95% day-block interval of −$4.77 to +$8.10. The replay uses candle closes
+and modeled costs. Actual fills depend on available liquidity after the close.
+[Research report and replay](results/Daily%20high%20strategy%20validation.md#does-retraining-improve-profit)
+
+Run the autonomous process from the repository root. It wakes daily between
+19:00:20 and 19:05 UTC, snapshots the public inputs, fits or reuses that week's
+model, and evaluates entries. Omit `--loop` for a single invocation inside
+that window. Paper mode is the default. Explicit `--live` uses the repository
+Kalshi credentials. Use it as the sole auto-entry process for the account and
+these markets, since the dashboard has its own independent entry engine.
+
+```sh
+.venv/bin/python research/trade_weekly_weather.py --loop
+.venv/bin/python research/trade_weekly_weather.py --loop --live
+```
+
+The dated captures under `data/weekly_weather/{paper,live}` retain both hourly
+books, weather inputs, exchange settlement timestamps, model coefficients and
+station distributions, selected signals, and live quote checks and order
+responses. Later runs refresh settlement outcomes in their own captures.
+Retain the directory across restarts. Per-event claims and stable client
+order IDs prevent duplicate attempts, including after an ambiguous exchange
+response. Use the client order ID to locate the exchange record in that case.
+The hourly archive records candle prices and volume. The IEM archive provides
+observation timestamps, while historical publication and revision timing is
+approximated by the observation cutoff.
+
+The collection and fitting stages also run independently. For example, the
+following saves an input capture and fits the scheduled week for December 8.
+
+```sh
+.venv/bin/python research/collect_weekly_weather.py 2026-12-08 data/weekly_capture
+.venv/bin/python research/train_weekly_weather.py 2026-12-08 data/weekly_capture data/weekly_capture/model.json
+```
+
+### Run on an always-awake computer
+
+Use a Linux host or Mac with continuous power and internet access. Disable
+system sleep while plugged in. The display can sleep. Keep the host clock
+synchronized. The trading window uses UTC regardless of the host time zone.
+
+```sh
+git clone https://github.com/Cyh1368/weather-revisit.git
+cd weather-revisit
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python research/trade_weekly_weather.py --loop
+```
+
+Use Python 3.11 or later. The command above runs in paper mode and takes
+its first capture during the next 19:00 UTC decision window.
+
+#### Kalshi credentials
+
+In your Kalshi production account, create a trading API key and save its API
+key ID and downloaded RSA private key. From the repository root, create a
+private `.env` using the template, then edit it locally.
+
+```sh
+umask 077
+test -e .env || cp .env.example .env
+chmod 600 .env
+${EDITOR:-vi} .env
+```
+
+Set `KALSHI_API_KEY` to the key ID. Put the full multiline PEM on
+`KALSHI_PRIVATE_KEY`, with the opening line starting immediately after the
+equals sign. Keep the original header, footer and line breaks.
+
+```dotenv
+KALSHI_API_KEY=your-production-api-key-id
+KALSHI_PRIVATE_KEY=-----BEGIN RSA PRIVATE KEY-----
+paste-the-original-key-body-here
+-----END RSA PRIVATE KEY-----
+```
+
+The runner reads `.env` from the checkout root. Git ignores that file.
+To confirm the credentials without submitting an order, run a read-only
+balance request and print only a success message.
+
+```sh
+PYTHONPATH=scripts .venv/bin/python -c 'from kalshi_auth import Kalshi; Kalshi().balance(); print("Kalshi authentication OK")'
+```
+
+#### Linux service with automatic restart
+
+Create `~/.config/systemd/user/weather-weekly.service` with the following
+contents. These paths assume the repository is in your home directory.
+Adjust both paths if you cloned it elsewhere.
+
+```ini
+[Unit]
+Description=Kalshi weekly daily-high strategy
+
+[Service]
+WorkingDirectory=%h/weather-revisit
+ExecStart=%h/weather-revisit/.venv/bin/python -u research/trade_weekly_weather.py --loop
+Restart=on-failure
+RestartSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+sudo loginctl enable-linger "$(id -un)"
+systemctl --user daemon-reload
+systemctl --user enable --now weather-weekly.service
+journalctl --user -u weather-weekly.service -f
+```
+
+After verifying a paper capture, append `--live` to the service's `ExecStart`
+line to enable real orders. Run `systemctl --user daemon-reload` and
+`systemctl --user restart weather-weekly.service` after editing. Stop it with
+`systemctl --user stop weather-weekly.service`. Keep
+`data/weekly_weather/live` across restarts so the runner retains its order
+claims. Check that the dashboard's independent auto-entry process is stopped
+before enabling live mode on the same account.
+
+On macOS, a foreground run with
+`caffeinate -i .venv/bin/python -u research/trade_weekly_weather.py --loop`
+keeps the computer awake while the command runs. Keep that terminal session
+open. Use the Linux service setup above for unattended restart after a reboot.
